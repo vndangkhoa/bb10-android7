@@ -209,9 +209,37 @@ typedef struct {
     int32_t version_code;
     int32_t min_sdk;
     int32_t target_sdk;
+    int dex_count;
+    int permission_count;
+    int so_count_arm;
+    int so_count_x86;
+    int so_count_arm64;
+    char abi_summary[64];
+    uint32_t file_size_kb;
+    int from_downloads;
     uint32_t accent_color;
     int is_synthetic;
 } android_package_info_t;
+
+/* Compatibility Inspector diagnostics for real-world APKs */
+typedef struct {
+    int is_compat_inspector;
+    char version_name[64];
+    int32_t version_code;
+    int32_t min_sdk;
+    int32_t target_sdk;
+    int dex_count;
+    size_t loaded_classes;
+    int permission_count;
+    int so_count_arm;
+    int so_count_x86;
+    int so_count_arm64;
+    char abi_summary[96];
+    char launch_stage[64];
+    char runtime_error[512];
+    char missing_details[512];
+    int scroll_y;
+} android_compat_info_t;
 
 /* Activity instance on the back-stack */
 typedef struct {
@@ -230,6 +258,8 @@ typedef struct {
     android_view_t *root_view;
     android_view_t *focused_view;
     android_view_t *pressed_view;
+
+    android_compat_info_t compat;
 
     /* Track all allocated views owned by this activity for clean teardown */
     android_view_t **owned_views;
@@ -278,9 +308,28 @@ typedef struct {
 /* Screen mode */
 typedef enum {
     ASCREEN_LAUNCHER = 0,
-    ASCREEN_ACTIVITY,
-    ASCREEN_DIAGNOSTICS
+    ASCREEN_DOWNLOADS,
+    ASCREEN_DIAGNOSTICS,
+    ASCREEN_ACTIVITY
 } android_screen_mode_t;
+
+/* BB10 Cascades overlay drawer state */
+typedef enum {
+    ADRAWER_NONE = 0,
+    ADRAWER_LEFT,   /* Left Tab Sidebar (#F5141414) */
+    ADRAWER_RIGHT   /* Right ActionSet Overflow Menu (#F5141414) */
+} android_drawer_mode_t;
+
+/* BB10 Cascades Bottom ActionBar hit slots */
+typedef enum {
+    ABAR_NONE          = -1,
+    ABAR_LEFT_SLANT    = 0,  /* [ ≡ / ] on root tabs, [ < Back / ] in Activity */
+    ABAR_RESCAN        = 1,  /* Left On-Bar Action: Rescan */
+    ABAR_SIGNATURE     = 2,  /* Elevated Circular Signature Button (( N7 )) */
+    ABAR_LOGS          = 3,  /* Right On-Bar Action: Logs */
+    ABAR_OVERFLOW      = 4,  /* Right Overflow Button [ ⋮ ] */
+    ABAR_FLOATING_BACK = 5   /* Compact bottom-left FloatingBackBtn (when auto-hidden) */
+} android_actionbar_slot_t;
 
 /* Main runtime structure */
 struct android_runtime {
@@ -296,6 +345,13 @@ struct android_runtime {
 
     android_screen_mode_t screen_mode;
     android_screen_mode_t prev_screen_mode;
+    android_drawer_mode_t drawer_mode;
+    int drawer_pressed_item;
+
+    /* BB10 Cascades ActionBar auto-hide & top 3dp loading indicator */
+    int actionbar_hidden;
+    int scroll_accum_dy;
+    unsigned int loading_frames;
 
     /* PackageManager */
     android_package_info_t packages[ANDROID_MAX_PACKAGES];
@@ -304,7 +360,8 @@ struct android_runtime {
     size_t extra_apk_dir_count;
     int launcher_pressed_card;
     int launcher_scroll_y;
-    int nav_pressed_idx; /* -1 none, 0 back, 1 home, 2 info */
+    int downloads_scroll_y;
+    int nav_pressed_idx; /* android_actionbar_slot_t */
 
     /* Touch tracking for tap & scroll */
     int touch_down;
@@ -368,13 +425,19 @@ android_view_t *aview_hit_test(android_view_t *root, int px, int py);
 android_view_t *aview_find_scroll_ancestor(android_view_t *v);
 int aview_handle_key(android_view_t *focused, int flags, int sym);
 
-/* Launcher, Activity chrome, Toast & Diagnostics rendering (android_views.c) */
+/* BB10 Cascades Shell, Lists, Drawers, Compat Inspector & Hit-Testing (android_views.c) */
 void aui_render_frame(android_runtime_t *rt);
 int aui_launcher_card_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out);
 int aui_launcher_hit_card(const android_runtime_t *rt, int x, int y);
-int aui_launcher_hit_rescan(const android_runtime_t *rt, int x, int y);
-int aui_nav_bar_hit(const android_runtime_t *rt, int x, int y);
-int aui_appbar_close_hit(const android_runtime_t *rt, int x, int y);
+int aui_downloads_row_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out);
+int aui_downloads_hit_row(const android_runtime_t *rt, int x, int y);
+int aui_actionbar_hit(const android_runtime_t *rt, int x, int y);
+int aui_left_drawer_hit(const android_runtime_t *rt, int x, int y);
+int aui_right_drawer_hit(const android_runtime_t *rt, int x, int y);
+int aui_launcher_max_scroll(const android_runtime_t *rt);
+int aui_downloads_max_scroll(const android_runtime_t *rt);
+int aui_compat_max_scroll(const android_runtime_t *rt);
+int aui_diag_max_scroll(const android_runtime_t *rt);
 void aui_activity_viewport(const android_runtime_t *rt, canvas_rect_t *out);
 
 /* --- Framework Internal Helpers (src/framework/android_framework.c) --- */

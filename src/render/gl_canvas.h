@@ -53,10 +53,16 @@ void canvas_stroke_rect(canvas_t *c, int x, int y, int w, int h, int thickness, 
 void canvas_stroke_round_rect(canvas_t *c, int x, int y, int w, int h, int radius, int thickness, uint32_t color);
 void canvas_draw_line(canvas_t *c, int x0, int y0, int x1, int y1, int thickness, uint32_t color);
 void canvas_fill_circle(canvas_t *c, int cx, int cy, int radius, uint32_t color);
+void canvas_stroke_circle(canvas_t *c, int cx, int cy, int radius, int thickness, uint32_t color);
+void canvas_fill_trapezoid(canvas_t *c, int y_top, int h,
+                           int x_tl, int x_tr, int x_bl, int x_br, uint32_t color);
+void canvas_draw_slanted_edge(canvas_t *c, int y_top, int h,
+                              int x_top, int x_bot, int thickness, uint32_t color);
 void canvas_fill_vgradient(canvas_t *c, int x, int y, int w, int h, uint32_t top_color, uint32_t bot_color);
 
-/* Bitmap text rendering (8x16 integer-scaled font) */
+/* Bitmap text rendering (8x16 integer-scaled font, UTF-8 bullet/dash aware) */
 void canvas_draw_text(canvas_t *c, int x, int y, const char *text, int scale, uint32_t color);
+void canvas_draw_text_bold(canvas_t *c, int x, int y, const char *text, int scale, uint32_t color);
 int canvas_draw_text_wrapped(canvas_t *c, int x, int y, int max_w, int max_h,
                              const char *text, int scale, int line_gap, uint32_t color);
 void canvas_measure_text(const char *text, int scale, int *out_w, int *out_h);
