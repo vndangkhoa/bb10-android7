@@ -310,18 +310,18 @@ int main(int argc, char **argv) {
     int running = 1;
     int active = 1;
     int pointer_down = 0;
-    int other_ev_logged = 0;
     unsigned int frame = 0;
 
     while (running) {
         bps_event_t *ev = NULL;
-        while (bps_get_event(&ev, active ? 16 : -1) == BPS_SUCCESS && ev != NULL) {
+        while (running && bps_get_event(&ev, active ? 16 : -1) == BPS_SUCCESS && ev != NULL) {
             int domain = bps_event_get_domain(ev);
             if (domain == navigator_get_domain()) {
                 unsigned int code = bps_event_get_code(ev);
                 if (code == NAVIGATOR_EXIT) {
                     log_line("[Host] NAVIGATOR_EXIT received");
                     running = 0;
+                    break;
                 } else if (code == NAVIGATOR_WINDOW_INACTIVE) {
                     active = 0;
                     pointer_down = 0;
@@ -392,11 +392,9 @@ int main(int argc, char **argv) {
                         if (sym == 'q' || sym == 'Q' || sym == 0x11) {
                             log_line("[Host] Q pressed -> exiting cleanly");
                             running = 0;
+                            break;
                         }
                     }
-                } else if (stype != SCREEN_EVENT_MTOUCH_PRETOUCH && stype != 0 && other_ev_logged < 5) {
-                    other_ev_logged++;
-                    log_line("[Input/Screen] unhandled event type=%d", stype);
                 }
             }
         }
