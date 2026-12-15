@@ -39,11 +39,14 @@
 
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
+#define PT_TLS 7
 
 #define SHN_UNDEF 0
+#define SHN_ABS 0xfff1U
 #define STB_LOCAL 0
 #define STB_GLOBAL 1
 #define STB_WEAK 2
+#define STT_GNU_IFUNC 10
 #define ELF32_ST_BIND(i) ((uint8_t)((i) >> 4))
 #define ELF32_ST_TYPE(i) ((uint8_t)((i) & 0xf))
 
@@ -54,10 +57,14 @@
 #define R_ARM_NONE 0
 #define R_ARM_ABS32 2
 #define R_ARM_REL32 3
+#define R_ARM_TLS_DTPMOD32 17
+#define R_ARM_TLS_DTPOFF32 18
+#define R_ARM_TLS_TPOFF32 19
 #define R_ARM_COPY 20
 #define R_ARM_GLOB_DAT 21
 #define R_ARM_JUMP_SLOT 22
 #define R_ARM_RELATIVE 23
+#define R_ARM_IRELATIVE 160
 
 /* x86 relocation types */
 #define R_386_NONE 0
@@ -67,6 +74,10 @@
 #define R_386_GLOB_DAT 6
 #define R_386_JMP_SLOT 7
 #define R_386_RELATIVE 8
+#define R_386_TLS_TPOFF 14
+#define R_386_TLS_DTPMOD32 35
+#define R_386_TLS_DTPOFF32 36
+#define R_386_IRELATIVE 42
 
 #define DT_NULL 0
 #define DT_NEEDED 1
@@ -89,14 +100,25 @@
 #define DT_FINI_ARRAY 26
 #define DT_INIT_ARRAYSZ 27
 #define DT_FINI_ARRAYSZ 28
+#define DT_PREINIT_ARRAY 32
+#define DT_PREINIT_ARRAYSZ 33
+#define DT_ANDROID_REL 0x6000000fU
+#define DT_ANDROID_RELSZ 0x60000010U
+#define DT_ANDROID_RELA 0x60000011U
+#define DT_ANDROID_RELASZ 0x60000012U
 #define DT_GNU_HASH 0x6ffffef5U
+
+#define ANDROID_RELOC_GROUPED_BY_INFO_FLAG 1
+#define ANDROID_RELOC_GROUPED_BY_OFFSET_DELTA_FLAG 2
+#define ANDROID_RELOC_GROUPED_BY_ADDEND_FLAG 4
+#define ANDROID_RELOC_GROUP_HAS_ADDEND_FLAG 8
 
 #define PAGE_SIZE_ARM 4096U
 #define PAGE_ALIGN_DOWN(x) ((x) & ~(PAGE_SIZE_ARM - 1U))
 #define PAGE_ALIGN_UP(x) (((x) + PAGE_SIZE_ARM - 1U) & ~(PAGE_SIZE_ARM - 1U))
 
 #define MAX_SEARCH_PATHS   32
-#define MAX_LOADED_MODULES 64
+#define MAX_LOADED_MODULES 128
 #define MAX_MODULE_DEPS    32
 
 #define MOD_STATE_LOADING  1
@@ -163,9 +185,12 @@ struct bionic_handle {
     uintptr_t load_bias;
     size_t map_size;
     uint16_t machine;
+    Elf32_Phdr_t *phdrs;
+    uint16_t phnum;
     const char *strtab;
     size_t strsz;
     const Elf32_Sym_t *symtab;
+    size_t sym_count;
     const uint32_t *sysv_hash;
     const uint32_t *gnu_hash;
     uint32_t fini_fn;
@@ -273,6 +298,58 @@ static void path_dirname(const char *path, char *out, size_t out_sz) {
     }
 }
 
+void bionic_init_x86_tls_gs(void) {
+#if defined(__QNXNTO__) && (defined(__i386__) || defined(__X86__))
+    uint16_t gs_val = 0;
+    __asm__ volatile("mov %%gs, %0" : "=r"(gs_val));
+    if (gs_val == 0) {
+        uint16_t fs_val = 0;
+        __asm__ volatile("mov %%fs, %0" : "=r"(fs_val));
+        if (fs_val != 0) {
+            __asm__ volatile("mov %0, %%gs" :: "r"(fs_val));
+        }
+    }
+#endif
+}
+
+int bionic_get_ld_library_path(char *buf, size_t buf_sz) {
+    if (!buf || buf_sz == 0) return -1;
+    buf[0] = '\0';
+    pthread_mutex_lock(&g_loader_lock);
+    size_t off = 0;
+    for (size_t i = 0; i < g_search_path_count; i++) {
+        int n = snprintf(buf + off, buf_sz - off, "%s%s",
+                         (i > 0) ? ":" : "", g_search_paths[i]);
+        if (n < 0) break;
+        if ((size_t)n >= buf_sz - off) {
+            off = buf_sz - 1;
+            break;
+        }
+        off += (size_t)n;
+    }
+    pthread_mutex_unlock(&g_loader_lock);
+    return (int)off;
+}
+
+static int is_always_shimmed_core_lib(const char *name) {
+    static const char *const k_core_libs[] = {
+        "libc.so",
+        "libm.so",
+        "libdl.so",
+        "liblog.so",
+        "libz.so",
+        "libstdc++.so",
+        "libsigchain.so"
+    };
+    const char *base = path_basename(name);
+    for (size_t i = 0; i < sizeof(k_core_libs) / sizeof(k_core_libs[0]); i++) {
+        if (strcmp(base, k_core_libs[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int is_system_shimmed_lib(const char *name) {
     static const char *const k_system_libs[] = {
         "libc.so",
@@ -309,6 +386,12 @@ static int is_system_shimmed_lib(const char *name) {
 static int resolve_library_path(const char *name, const char *parent_dir,
                                 int is_needed, char *out_path, size_t out_sz) {
     if (!name || !name[0]) return 0;
+
+    /* 0. Core Bionic/kernel-interface libs ALWAYS map to our QNX shims even when
+     *    a full AOSP /system/lib directory is registered in search paths. */
+    if (is_always_shimmed_core_lib(name)) {
+        return 2;
+    }
 
     if (strchr(name, '/') != NULL) {
         if (access(name, R_OK) == 0) {
@@ -566,6 +649,126 @@ static const uint8_t *vaddr_to_file_ptr(const uint8_t *file_buf, size_t file_sz,
     return NULL;
 }
 
+static int read_sleb128(const uint8_t *data, size_t size, size_t *pos, int64_t *out) {
+    uint64_t result = 0;
+    unsigned shift = 0;
+    while (*pos < size) {
+        uint8_t byte = data[(*pos)++];
+        result |= (uint64_t)(byte & 0x7fU) << shift;
+        shift += 7U;
+        if ((byte & 0x80U) == 0) {
+            if ((byte & 0x40U) != 0 && shift < 64U) {
+                result |= (~0ULL) << shift;
+            }
+            *out = (int64_t)result;
+            return 0;
+        }
+        if (shift >= 64U) return -1;
+    }
+    return -1;
+}
+
+static int decode_android_rel(const uint8_t *data, size_t size,
+                              Elf32_Rel_t **out_rels, size_t *out_count,
+                              char *errbuf, size_t errbuf_sz) {
+    *out_rels = NULL;
+    *out_count = 0;
+    if (!data || size == 0) return 0;
+    if (size < 4 || data[0] != 'A' || data[1] != 'P' || data[2] != 'S' || data[3] != '2') {
+        set_err(errbuf, errbuf_sz, "invalid DT_ANDROID_REL magic (expected APS2)");
+        return -1;
+    }
+
+    size_t pos = 4;
+    int64_t reloc_count = 0;
+    int64_t r_offset = 0;
+    if (read_sleb128(data, size, &pos, &reloc_count) != 0 ||
+        read_sleb128(data, size, &pos, &r_offset) != 0 ||
+        reloc_count < 0 || reloc_count > (1 << 24)) {
+        set_err(errbuf, errbuf_sz, "corrupt DT_ANDROID_REL header");
+        return -1;
+    }
+
+    if (reloc_count == 0) return 0;
+
+    Elf32_Rel_t *rels = (Elf32_Rel_t *)malloc((size_t)reloc_count * sizeof(Elf32_Rel_t));
+    if (!rels) {
+        set_err(errbuf, errbuf_sz, "out of memory decoding DT_ANDROID_REL");
+        return -1;
+    }
+
+    size_t emitted = 0;
+    while (emitted < (size_t)reloc_count) {
+        int64_t g_size = 0, g_flags = 0, g_delta = 0, g_info = 0, dummy = 0;
+        if (read_sleb128(data, size, &pos, &g_size) != 0 ||
+            read_sleb128(data, size, &pos, &g_flags) != 0 ||
+            g_size <= 0 || emitted + (size_t)g_size > (size_t)reloc_count) {
+            free(rels);
+            set_err(errbuf, errbuf_sz, "corrupt DT_ANDROID_REL group header");
+            return -1;
+        }
+        if (g_flags & ANDROID_RELOC_GROUPED_BY_OFFSET_DELTA_FLAG) {
+            if (read_sleb128(data, size, &pos, &g_delta) != 0) {
+                free(rels);
+                set_err(errbuf, errbuf_sz, "truncated DT_ANDROID_REL offset delta");
+                return -1;
+            }
+        }
+        if (g_flags & ANDROID_RELOC_GROUPED_BY_INFO_FLAG) {
+            if (read_sleb128(data, size, &pos, &g_info) != 0) {
+                free(rels);
+                set_err(errbuf, errbuf_sz, "truncated DT_ANDROID_REL info");
+                return -1;
+            }
+        }
+        if ((g_flags & ANDROID_RELOC_GROUP_HAS_ADDEND_FLAG) &&
+            (g_flags & ANDROID_RELOC_GROUPED_BY_ADDEND_FLAG)) {
+            if (read_sleb128(data, size, &pos, &dummy) != 0) {
+                free(rels);
+                set_err(errbuf, errbuf_sz, "truncated DT_ANDROID_REL addend");
+                return -1;
+            }
+        }
+
+        for (int64_t i = 0; i < g_size; i++) {
+            int64_t r_info = g_info;
+            if (g_flags & ANDROID_RELOC_GROUPED_BY_OFFSET_DELTA_FLAG) {
+                r_offset += g_delta;
+            } else {
+                int64_t d = 0;
+                if (read_sleb128(data, size, &pos, &d) != 0) {
+                    free(rels);
+                    set_err(errbuf, errbuf_sz, "truncated DT_ANDROID_REL offset");
+                    return -1;
+                }
+                r_offset += d;
+            }
+            if (!(g_flags & ANDROID_RELOC_GROUPED_BY_INFO_FLAG)) {
+                if (read_sleb128(data, size, &pos, &r_info) != 0) {
+                    free(rels);
+                    set_err(errbuf, errbuf_sz, "truncated DT_ANDROID_REL r_info");
+                    return -1;
+                }
+            }
+            if ((g_flags & ANDROID_RELOC_GROUP_HAS_ADDEND_FLAG) &&
+                !(g_flags & ANDROID_RELOC_GROUPED_BY_ADDEND_FLAG)) {
+                if (read_sleb128(data, size, &pos, &dummy) != 0) {
+                    free(rels);
+                    set_err(errbuf, errbuf_sz, "truncated DT_ANDROID_REL r_addend");
+                    return -1;
+                }
+            }
+            rels[emitted].r_offset = (uint32_t)r_offset;
+            rels[emitted].r_info = (uint32_t)r_info;
+            emitted++;
+        }
+    }
+
+    *out_rels = rels;
+    *out_count = emitted;
+    return 0;
+}
+
 #if BIONIC_CAN_LOAD_NATIVE
 
 static void flush_icache(void *base, size_t len) {
@@ -608,6 +811,30 @@ static void unregister_module(bionic_handle_t *h) {
     }
 }
 
+static size_t estimate_sym_count(const uint32_t *sysv_hash, const uint32_t *gnu_hash) {
+    if (sysv_hash && sysv_hash[1] > 0) {
+        return (size_t)sysv_hash[1];
+    }
+    if (gnu_hash) {
+        uint32_t nbuckets = gnu_hash[0];
+        uint32_t symoffset = gnu_hash[1];
+        uint32_t bloom_size = gnu_hash[2];
+        if (nbuckets == 0 || bloom_size == 0) return 0;
+        const uint32_t *buckets = gnu_hash + 4 + bloom_size;
+        const uint32_t *chains = buckets + nbuckets;
+        uint32_t max_idx = symoffset;
+        for (uint32_t i = 0; i < nbuckets; i++) {
+            if (buckets[i] > max_idx) max_idx = buckets[i];
+        }
+        if (max_idx < symoffset) return symoffset;
+        while ((chains[max_idx - symoffset] & 1U) == 0U) {
+            max_idx++;
+        }
+        return (size_t)max_idx + 1U;
+    }
+    return 0;
+}
+
 static void *lookup_own_symbol(bionic_handle_t *h, const char *symbol) {
     if (!h || !symbol || h->is_shim_pseudo) return NULL;
     const Elf32_Sym_t *sym = NULL;
@@ -618,7 +845,14 @@ static void *lookup_own_symbol(bionic_handle_t *h, const char *symbol) {
         sym = lookup_sym_sysv(h->sysv_hash, h->symtab, h->strtab, symbol);
     }
     if (!sym || sym->st_shndx == SHN_UNDEF) return NULL;
-    return (void *)(h->load_bias + sym->st_value);
+    uintptr_t addr = (sym->st_shndx == SHN_ABS)
+                         ? (uintptr_t)sym->st_value
+                         : (h->load_bias + sym->st_value);
+    if (ELF32_ST_TYPE(sym->st_info) == STT_GNU_IFUNC) {
+        typedef void *(*ifunc_resolver_t)(void);
+        return ((ifunc_resolver_t)addr)();
+    }
+    return (void *)addr;
 }
 
 static void *lookup_symbol_with_deps(bionic_handle_t *h, const char *symbol,
@@ -657,14 +891,35 @@ void *bionic_dlsym_global(const char *symbol) {
 static int resolve_reloc_symbol(bionic_handle_t *h, uint32_t sym_idx,
                                 uint32_t *out_addr, size_t *out_size,
                                 char *errbuf, size_t errbuf_sz) {
+    if (sym_idx == 0) {
+        *out_addr = 0;
+        if (out_size) *out_size = 0;
+        return 0;
+    }
     const Elf32_Sym_t *sym = &h->symtab[sym_idx];
     const char *name = h->strtab + sym->st_name;
     if (out_size) *out_size = sym->st_size;
 
     /* 1. Defined in this module itself */
     if (sym->st_shndx != SHN_UNDEF) {
-        *out_addr = (uint32_t)(h->load_bias + sym->st_value);
+        uintptr_t addr = (sym->st_shndx == SHN_ABS)
+                             ? (uintptr_t)sym->st_value
+                             : (h->load_bias + sym->st_value);
+        if (ELF32_ST_TYPE(sym->st_info) == STT_GNU_IFUNC) {
+            typedef void *(*ifunc_resolver_t)(void);
+            addr = (uintptr_t)((ifunc_resolver_t)addr)();
+        }
+        *out_addr = (uint32_t)addr;
         return 0;
+    }
+
+    /* 1b. Explicitly registered host overrides (e.g. __android_log_* sinks) take priority */
+    if (strncmp(name, "__android_log_", 14) == 0) {
+        void *log_shim = bionic_resolve_shim(name);
+        if (log_shim) {
+            *out_addr = (uint32_t)(uintptr_t)log_shim;
+            return 0;
+        }
     }
 
     /* 2. Defined in this module's loaded DT_NEEDED dependencies */
@@ -753,6 +1008,22 @@ static int apply_relocs(bionic_handle_t *h, const Elf32_Rel_t *rels, size_t rel_
                 }
                 break;
             }
+            case R_386_IRELATIVE: {
+                typedef uint32_t (*irel_fn_t)(void);
+                irel_fn_t fn = (irel_fn_t)(h->load_bias + *loc);
+                *loc = fn();
+                break;
+            }
+            case R_386_TLS_DTPMOD32:
+                *loc = 1U;
+                break;
+            case R_386_TLS_DTPOFF32:
+            case R_386_TLS_TPOFF: {
+                if (sym_idx != 0) {
+                    *loc += h->symtab[sym_idx].st_value;
+                }
+                break;
+            }
             default: {
                 char msg[128];
                 snprintf(msg, sizeof(msg), "unsupported x86 relocation type: %u", type);
@@ -802,6 +1073,21 @@ static int apply_relocs(bionic_handle_t *h, const Elf32_Rel_t *rels, size_t rel_
             }
             break;
         }
+        case R_ARM_IRELATIVE: {
+            typedef uint32_t (*irel_fn_t)(void);
+            irel_fn_t fn = (irel_fn_t)(h->load_bias + *loc);
+            *loc = fn();
+            break;
+        }
+        case R_ARM_TLS_DTPMOD32:
+            *loc = 1U;
+            break;
+        case R_ARM_TLS_DTPOFF32:
+        case R_ARM_TLS_TPOFF32:
+            if (sym_idx != 0) {
+                *loc += h->symtab[sym_idx].st_value;
+            }
+            break;
         default: {
             char msg[128];
             snprintf(msg, sizeof(msg), "unsupported ARM relocation type: %u", type);
@@ -927,9 +1213,15 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
     uint16_t elf_machine = eh->e_machine;
     uint32_t dyn_vaddr = dyn_phdr ? dyn_phdr->p_vaddr : 0;
     int has_dyn = (dyn_phdr != NULL);
+    uint16_t saved_phnum = eh->e_phnum;
+    Elf32_Phdr_t *saved_phdrs = (Elf32_Phdr_t *)malloc((size_t)saved_phnum * sizeof(Elf32_Phdr_t));
+    if (saved_phdrs) {
+        memcpy(saved_phdrs, phdrs, (size_t)saved_phnum * sizeof(Elf32_Phdr_t));
+    }
     free(file_buf);
 
     if (!has_dyn) {
+        free(saved_phdrs);
         munmap(mapped, span);
         set_err(errbuf, errbuf_sz, "missing PT_DYNAMIC");
         return NULL;
@@ -937,6 +1229,7 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
 
     bionic_handle_t *h = (bionic_handle_t *)calloc(1, sizeof(bionic_handle_t));
     if (!h) {
+        free(saved_phdrs);
         munmap(mapped, span);
         set_err(errbuf, errbuf_sz, "out of memory allocating handle");
         return NULL;
@@ -950,12 +1243,18 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
     h->load_bias = load_bias;
     h->map_size = span;
     h->machine = elf_machine;
+    h->phdrs = saved_phdrs;
+    h->phnum = saved_phdrs ? saved_phnum : 0;
 
     const Elf32_Dyn_t *dyn = (const Elf32_Dyn_t *)(load_bias + dyn_vaddr);
     const Elf32_Rel_t *rel = NULL;
     size_t relsz = 0;
+    const uint8_t *android_rel = NULL;
+    size_t android_relsz = 0;
     const Elf32_Rel_t *jmprel = NULL;
     size_t pltrelsz = 0;
+    uint32_t preinit_array = 0;
+    uint32_t preinit_arraysz = 0;
     uint32_t init_fn = 0;
     uint32_t init_array = 0;
     uint32_t init_arraysz = 0;
@@ -963,7 +1262,7 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
     int has_soname = 0;
 
     for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
-        switch (d->d_tag) {
+        switch ((uint32_t)d->d_tag) {
         case DT_STRTAB:
             h->strtab = (const char *)(load_bias + d->d_un.d_ptr);
             break;
@@ -989,11 +1288,23 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
         case DT_RELSZ:
             relsz = d->d_un.d_val;
             break;
+        case DT_ANDROID_REL:
+            android_rel = (const uint8_t *)(load_bias + d->d_un.d_ptr);
+            break;
+        case DT_ANDROID_RELSZ:
+            android_relsz = d->d_un.d_val;
+            break;
         case DT_JMPREL:
             jmprel = (const Elf32_Rel_t *)(load_bias + d->d_un.d_ptr);
             break;
         case DT_PLTRELSZ:
             pltrelsz = d->d_un.d_val;
+            break;
+        case DT_PREINIT_ARRAY:
+            preinit_array = d->d_un.d_ptr;
+            break;
+        case DT_PREINIT_ARRAYSZ:
+            preinit_arraysz = d->d_un.d_val;
             break;
         case DT_INIT:
             init_fn = d->d_un.d_ptr;
@@ -1015,6 +1326,7 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
             break;
         case DT_RELA:
             set_err(errbuf, errbuf_sz, "DT_RELA unexpected for ELF32");
+            free(h->phdrs);
             free(h);
             munmap(mapped, span);
             return NULL;
@@ -1025,10 +1337,13 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
 
     if (!h->strtab || !h->symtab) {
         set_err(errbuf, errbuf_sz, "missing DT_STRTAB or DT_SYMTAB");
+        free(h->phdrs);
         free(h);
         munmap(mapped, span);
         return NULL;
     }
+
+    h->sym_count = estimate_sym_count(h->sysv_hash, h->gnu_hash);
 
     if (has_soname && h->strtab[soname_off] != '\0') {
         snprintf(h->soname, sizeof(h->soname), "%s", h->strtab + soname_off);
@@ -1037,6 +1352,7 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
     /* Register BEFORE loading DT_NEEDED so circular dependencies terminate cleanly */
     if (register_module(h) != 0) {
         set_err(errbuf, errbuf_sz, "loaded module registry full");
+        free(h->phdrs);
         free(h);
         munmap(mapped, span);
         return NULL;
@@ -1083,18 +1399,48 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
         }
     }
 
-    /* Apply relocations (resolving across loaded DSOs before falling back to shims) */
-    if (apply_relocs(h, rel, relsz, errbuf, errbuf_sz) != 0 ||
-        apply_relocs(h, jmprel, pltrelsz, errbuf, errbuf_sz) != 0) {
+    /* Apply relocations (normal DT_REL, Android APS2 DT_ANDROID_REL, and DT_JMPREL) */
+    if (apply_relocs(h, rel, relsz, errbuf, errbuf_sz) != 0) {
+        goto fail_rollback;
+    }
+    if (android_rel && android_relsz > 0) {
+        Elf32_Rel_t *decoded = NULL;
+        size_t decoded_cnt = 0;
+        if (decode_android_rel(android_rel, android_relsz, &decoded, &decoded_cnt,
+                               errbuf, errbuf_sz) != 0) {
+            goto fail_rollback;
+        }
+        int arc = apply_relocs(h, decoded, decoded_cnt * sizeof(Elf32_Rel_t),
+                               errbuf, errbuf_sz);
+        free(decoded);
+        if (arc != 0) {
+            goto fail_rollback;
+        }
+    }
+    if (apply_relocs(h, jmprel, pltrelsz, errbuf, errbuf_sz) != 0) {
         goto fail_rollback;
     }
 
     flush_icache(mapped, span);
     h->state = MOD_STATE_READY;
 
+    /* Ensure %gs is initialized on QNX x86 before running guest constructors */
+    bionic_init_x86_tls_gs();
+
     /* Run ELF constructors once */
     if (!h->ctors_ran) {
         h->ctors_ran = 1;
+        if (preinit_array != 0 && preinit_arraysz > 0) {
+            typedef void (*ctor_fn_t)(void);
+            const uint32_t *arr = (const uint32_t *)(load_bias + preinit_array);
+            size_t n = preinit_arraysz / sizeof(uint32_t);
+            for (size_t i = 0; i < n; i++) {
+                if (arr[i] != 0 && arr[i] != 0xffffffffU) {
+                    ctor_fn_t fn = (ctor_fn_t)(uintptr_t)arr[i];
+                    fn();
+                }
+            }
+        }
         if (init_fn != 0) {
             typedef void (*ctor_fn_t)(void);
             ctor_fn_t fn = (ctor_fn_t)(load_bias + init_fn);
@@ -1124,6 +1470,7 @@ fail_rollback:
         }
     }
     munmap(mapped, span);
+    free(h->phdrs);
     free(h);
     return NULL;
 }
@@ -1197,12 +1544,85 @@ int bionic_dlclose(bionic_handle_t *h) {
     for (size_t i = 0; i < dep_cnt; i++) {
         deps_copy[i] = h->deps[i];
     }
+    free(h->phdrs);
     free(h);
 
     for (size_t i = 0; i < dep_cnt; i++) {
         if (deps_copy[i]) {
             bionic_dlclose(deps_copy[i]);
         }
+    }
+    return 0;
+}
+
+typedef struct {
+    uint32_t dlpi_addr;
+    const char *dlpi_name;
+    const void *dlpi_phdr;
+    uint16_t dlpi_phnum;
+    uint16_t __pad;
+} bionic_dl_phdr_info_t;
+
+typedef struct {
+    const char *dli_fname;
+    void *dli_fbase;
+    const char *dli_sname;
+    void *dli_saddr;
+} bionic_dl_info_t;
+
+int bionic_dl_iterate_phdr(int (*callback)(void *info, size_t size, void *data), void *data) {
+    if (!callback) return 0;
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        bionic_handle_t *m = g_loaded_modules[i];
+        if (!m || m->is_shim_pseudo || !m->phdrs || m->phnum == 0) continue;
+        bionic_dl_phdr_info_t info;
+        memset(&info, 0, sizeof(info));
+        info.dlpi_addr = (uint32_t)m->load_bias;
+        info.dlpi_name = m->path[0] ? m->path : m->soname;
+        info.dlpi_phdr = m->phdrs;
+        info.dlpi_phnum = m->phnum;
+        int rc = callback(&info, sizeof(info), data);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+int bionic_dladdr(const void *addr, void *dl_info) {
+    if (!addr || !dl_info) return 0;
+    bionic_dl_info_t *out = (bionic_dl_info_t *)dl_info;
+    memset(out, 0, sizeof(*out));
+
+    uintptr_t target = (uintptr_t)addr;
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        bionic_handle_t *m = g_loaded_modules[i];
+        if (!m || m->is_shim_pseudo || !m->base) continue;
+        uintptr_t lo = (uintptr_t)m->base;
+        uintptr_t hi = lo + m->map_size;
+        if (target < lo || target >= hi) continue;
+
+        out->dli_fname = m->path[0] ? m->path : m->soname;
+        out->dli_fbase = m->base;
+
+        const Elf32_Sym_t *best = NULL;
+        uintptr_t best_addr = 0;
+        if (m->symtab && m->strtab && m->sym_count > 0) {
+            for (size_t s = 0; s < m->sym_count; s++) {
+                const Elf32_Sym_t *sym = &m->symtab[s];
+                if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+                uintptr_t saddr = m->load_bias + sym->st_value;
+                if (saddr <= target && saddr >= best_addr) {
+                    if (sym->st_size == 0 || target < saddr + sym->st_size) {
+                        best = sym;
+                        best_addr = saddr;
+                    }
+                }
+            }
+        }
+        if (best) {
+            out->dli_sname = m->strtab + best->st_name;
+            out->dli_saddr = (void *)best_addr;
+        }
+        return 1;
     }
     return 0;
 }
@@ -1235,14 +1655,144 @@ int bionic_dlclose(bionic_handle_t *h) {
     return -1;
 }
 
+int bionic_dl_iterate_phdr(int (*callback)(void *info, size_t size, void *data), void *data) {
+    (void)callback;
+    (void)data;
+    return 0;
+}
+
+int bionic_dladdr(const void *addr, void *dl_info) {
+    (void)addr;
+    (void)dl_info;
+    return 0;
+}
+
 #endif /* BIONIC_CAN_LOAD_NATIVE */
 
 /* --- Offline / Multi-DSO ELF Inspection --- */
 
+typedef struct {
+    char path[512];
+    uint8_t *buf;
+    const char *strtab;
+    const Elf32_Sym_t *symtab;
+    const uint32_t *sysv_hash;
+    const uint32_t *gnu_hash;
+} cached_dep_elf_t;
+
+static int load_cached_dep(const char *path, cached_dep_elf_t *out) {
+    memset(out, 0, sizeof(*out));
+    size_t file_sz = 0;
+    char err[128];
+    uint8_t *buf = read_entire_file(path, &file_sz, err, sizeof(err));
+    if (!buf) return -1;
+
+    const Elf32_Ehdr_t *eh = NULL;
+    const Elf32_Phdr_t *phdrs = NULL;
+    if (validate_elf32_ehdr(buf, file_sz, 0, &eh, &phdrs, err, sizeof(err)) != 0) {
+        free(buf);
+        return -1;
+    }
+
+    const Elf32_Phdr_t *dyn_phdr = NULL;
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (phdrs[i].p_type == PT_DYNAMIC) {
+            dyn_phdr = &phdrs[i];
+            break;
+        }
+    }
+    if (!dyn_phdr || (size_t)dyn_phdr->p_offset + (size_t)dyn_phdr->p_filesz > file_sz) {
+        free(buf);
+        return -1;
+    }
+
+    const Elf32_Dyn_t *dyn = (const Elf32_Dyn_t *)(buf + dyn_phdr->p_offset);
+    uint32_t strtab_va = 0, symtab_va = 0, hash_va = 0, gnu_hash_va = 0;
+    for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag == DT_STRTAB) strtab_va = d->d_un.d_ptr;
+        else if (d->d_tag == DT_SYMTAB) symtab_va = d->d_un.d_ptr;
+        else if (d->d_tag == DT_HASH) hash_va = d->d_un.d_ptr;
+        else if (d->d_tag == DT_GNU_HASH) gnu_hash_va = d->d_un.d_ptr;
+    }
+
+    out->buf = buf;
+    snprintf(out->path, sizeof(out->path), "%s", path);
+    out->strtab = (const char *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, strtab_va);
+    out->symtab = (const Elf32_Sym_t *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, symtab_va);
+    out->sysv_hash = hash_va ? (const uint32_t *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, hash_va) : NULL;
+    out->gnu_hash = gnu_hash_va ? (const uint32_t *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, gnu_hash_va) : NULL;
+    return 0;
+}
+
+static int cached_dep_has_export(const cached_dep_elf_t *dep, const char *symbol) {
+    if (!dep || !dep->strtab || !dep->symtab) return 0;
+    const Elf32_Sym_t *found = NULL;
+    if (dep->gnu_hash) found = lookup_sym_gnu(dep->gnu_hash, dep->symtab, dep->strtab, symbol);
+    if (!found && dep->sysv_hash) found = lookup_sym_sysv(dep->sysv_hash, dep->symtab, dep->strtab, symbol);
+    return (found != NULL && found->st_shndx != SHN_UNDEF) ? 1 : 0;
+}
+
+static void collect_transitive_deps(const uint8_t *buf, size_t file_sz,
+                                    const Elf32_Ehdr_t *eh, const Elf32_Phdr_t *phdrs,
+                                    const Elf32_Dyn_t *dyn, const char *strtab,
+                                    const char *this_dir,
+                                    cached_dep_elf_t *deps, size_t *dep_count, size_t max_deps,
+                                    bionic_elf_info_t *record_needed_into) {
+    (void)buf;
+    (void)file_sz;
+    (void)eh;
+    (void)phdrs;
+    for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag != DT_NEEDED) continue;
+        const char *needed = strtab + d->d_un.d_val;
+        if (record_needed_into && record_needed_into->needed_count < 32) {
+            snprintf(record_needed_into->needed[record_needed_into->needed_count++], 64, "%s", needed);
+        }
+        if (*dep_count >= max_deps) continue;
+
+        char dp[512];
+        int rc = resolve_library_path(needed, this_dir, 1, dp, sizeof(dp));
+        if (rc != 1) continue;
+
+        int already = 0;
+        for (size_t k = 0; k < *dep_count; k++) {
+            if (strcmp(deps[k].path, dp) == 0) {
+                already = 1;
+                break;
+            }
+        }
+        if (already) continue;
+
+        size_t idx = *dep_count;
+        if (load_cached_dep(dp, &deps[idx]) != 0) continue;
+        (*dep_count)++;
+
+        /* Walk this dep's own DT_NEEDED transitively */
+        const Elf32_Ehdr_t *deh = (const Elf32_Ehdr_t *)deps[idx].buf;
+        const Elf32_Phdr_t *dph = (const Elf32_Phdr_t *)(deps[idx].buf + deh->e_phoff);
+        const Elf32_Phdr_t *ddyn_p = NULL;
+        for (uint16_t i = 0; i < deh->e_phnum; i++) {
+            if (dph[i].p_type == PT_DYNAMIC) {
+                ddyn_p = &dph[i];
+                break;
+            }
+        }
+        if (ddyn_p && deps[idx].strtab) {
+            const Elf32_Dyn_t *ddyn = (const Elf32_Dyn_t *)(deps[idx].buf + ddyn_p->p_offset);
+            char dep_dir[512];
+            path_dirname(dp, dep_dir, sizeof(dep_dir));
+            collect_transitive_deps(deps[idx].buf, 0, deh, dph, ddyn, deps[idx].strtab,
+                                    dep_dir[0] ? dep_dir : this_dir,
+                                    deps, dep_count, max_deps, NULL);
+        }
+    }
+}
+
 static void inspect_reloc_table(const Elf32_Rel_t *rels, size_t rel_bytes,
                                 uint16_t machine,
                                 const Elf32_Sym_t *symtab, const char *strtab,
-                                char dep_paths[][512], size_t dep_count,
+                                const cached_dep_elf_t *deps, size_t dep_count,
+                                char seen_names[][96], size_t *seen_count, size_t max_seen,
                                 bionic_elf_info_t *info) {
     if (!rels || rel_bytes == 0 || !symtab || !strtab) return;
     size_t count = rel_bytes / sizeof(Elf32_Rel_t);
@@ -1258,23 +1808,26 @@ static void inspect_reloc_table(const Elf32_Rel_t *rels, size_t rel_bytes,
             is_sym_reloc = (type == R_ARM_GLOB_DAT || type == R_ARM_JUMP_SLOT ||
                             type == R_ARM_ABS32 || type == R_ARM_REL32 || type == R_ARM_COPY);
         }
-        if (!is_sym_reloc) continue;
+        if (!is_sym_reloc || sym_idx == 0) continue;
         const Elf32_Sym_t *sym = &symtab[sym_idx];
         if (sym->st_shndx != SHN_UNDEF) continue;
 
         const char *name = strtab + sym->st_name;
         int duplicate = 0;
-        for (size_t j = 0; j < info->import_count; j++) {
-            if (strcmp(info->imports[j].name, name) == 0) {
+        for (size_t j = 0; j < *seen_count; j++) {
+            if (strcmp(seen_names[j], name) == 0) {
                 duplicate = 1;
                 break;
             }
         }
         if (duplicate) continue;
+        if (*seen_count < max_seen) {
+            snprintf(seen_names[(*seen_count)++], 96, "%s", name);
+        }
 
         int resolved = 0;
         for (size_t k = 0; k < dep_count; k++) {
-            if (bionic_elf_has_export(dep_paths[k], name)) {
+            if (cached_dep_has_export(&deps[k], name)) {
                 resolved = 1;
                 break;
             }
@@ -1284,10 +1837,11 @@ static void inspect_reloc_table(const Elf32_Rel_t *rels, size_t rel_bytes,
         }
 
         uint8_t bind = ELF32_ST_BIND(sym->st_info);
+        info->total_imports++;
         if (!resolved && bind != STB_WEAK) {
             info->unresolved_required++;
         }
-        if (info->import_count < 256) {
+        if (info->import_count < 512) {
             bionic_import_sym_t *imp = &info->imports[info->import_count++];
             snprintf(imp->name, sizeof(imp->name), "%s", name);
             imp->bind = bind;
@@ -1341,16 +1895,23 @@ int bionic_elf_inspect_file(const char *path, bionic_elf_info_t *info) {
     info->has_dynamic = 1;
 
     const Elf32_Dyn_t *dyn = (const Elf32_Dyn_t *)(buf + dyn_phdr->p_offset);
-    uint32_t strtab_va = 0, symtab_va = 0, rel_va = 0, relsz = 0, jmprel_va = 0, pltrelsz = 0;
+    uint32_t strtab_va = 0, symtab_va = 0, rel_va = 0, relsz = 0;
+    uint32_t android_rel_va = 0, android_relsz = 0;
+    uint32_t jmprel_va = 0, pltrelsz = 0;
 
     for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
-        switch (d->d_tag) {
+        switch ((uint32_t)d->d_tag) {
         case DT_STRTAB: strtab_va = d->d_un.d_ptr; break;
         case DT_SYMTAB: symtab_va = d->d_un.d_ptr; break;
         case DT_HASH: info->has_hash = 1; break;
         case DT_GNU_HASH: info->has_gnu_hash = 1; break;
         case DT_REL: rel_va = d->d_un.d_ptr; break;
         case DT_RELSZ: relsz = d->d_un.d_val; break;
+        case DT_ANDROID_REL:
+            android_rel_va = d->d_un.d_ptr;
+            info->has_android_rel = 1;
+            break;
+        case DT_ANDROID_RELSZ: android_relsz = d->d_un.d_val; break;
         case DT_JMPREL: jmprel_va = d->d_un.d_ptr; break;
         case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
         default: break;
@@ -1368,28 +1929,46 @@ int bionic_elf_inspect_file(const char *path, bionic_elf_info_t *info) {
     char this_dir[512];
     path_dirname(path, this_dir, sizeof(this_dir));
 
-    char dep_paths[16][512];
+    cached_dep_elf_t *deps = (cached_dep_elf_t *)calloc(32, sizeof(cached_dep_elf_t));
     size_t dep_count = 0;
-
-    for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
-        if (d->d_tag == DT_NEEDED && info->needed_count < 16) {
-            const char *needed = strtab + d->d_un.d_val;
-            snprintf(info->needed[info->needed_count++], 64, "%s", needed);
-            if (dep_count < 16) {
-                char dp[512];
-                int rc = resolve_library_path(needed, this_dir, 1, dp, sizeof(dp));
-                if (rc == 1) {
-                    snprintf(dep_paths[dep_count++], sizeof(dep_paths[0]), "%s", dp);
-                }
-            }
-        }
+    if (deps) {
+        collect_transitive_deps(buf, file_sz, eh, phdrs, dyn, strtab, this_dir,
+                                deps, &dep_count, 32, info);
     }
+
+    char (*seen_names)[96] = (char (*)[96])calloc(2048, 96);
+    size_t seen_count = 0;
 
     const Elf32_Rel_t *rels = rel_va ? (const Elf32_Rel_t *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, rel_va) : NULL;
     const Elf32_Rel_t *jmprels = jmprel_va ? (const Elf32_Rel_t *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, jmprel_va) : NULL;
 
-    inspect_reloc_table(rels, relsz, eh->e_machine, symtab, strtab, dep_paths, dep_count, info);
-    inspect_reloc_table(jmprels, pltrelsz, eh->e_machine, symtab, strtab, dep_paths, dep_count, info);
+    if (seen_names && deps) {
+        inspect_reloc_table(rels, relsz, eh->e_machine, symtab, strtab, deps, dep_count,
+                            seen_names, &seen_count, 2048, info);
+        if (android_rel_va && android_relsz > 0) {
+            const uint8_t *ap = vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, android_rel_va);
+            Elf32_Rel_t *decoded = NULL;
+            size_t decoded_cnt = 0;
+            if (ap && decode_android_rel(ap, android_relsz, &decoded, &decoded_cnt,
+                                         info->error, sizeof(info->error)) == 0) {
+                info->android_rel_count = (uint32_t)decoded_cnt;
+                inspect_reloc_table(decoded, decoded_cnt * sizeof(Elf32_Rel_t),
+                                    eh->e_machine, symtab, strtab, deps, dep_count,
+                                    seen_names, &seen_count, 2048, info);
+                free(decoded);
+            }
+        }
+        inspect_reloc_table(jmprels, pltrelsz, eh->e_machine, symtab, strtab, deps, dep_count,
+                            seen_names, &seen_count, 2048, info);
+    }
+    free(seen_names);
+
+    if (deps) {
+        for (size_t k = 0; k < dep_count; k++) {
+            free(deps[k].buf);
+        }
+        free(deps);
+    }
 
     info->valid = 1;
     free(buf);
@@ -1440,6 +2019,7 @@ int bionic_elf_has_export(const char *path, const char *symbol) {
     if (gnu_hash) found = lookup_sym_gnu(gnu_hash, symtab, strtab, symbol);
     if (!found && sysv_hash) found = lookup_sym_sysv(sysv_hash, symtab, strtab, symbol);
 
+    int result = (found != NULL && found->st_shndx != SHN_UNDEF) ? 1 : 0;
     free(buf);
-    return (found != NULL && found->st_shndx != SHN_UNDEF) ? 1 : 0;
+    return result;
 }

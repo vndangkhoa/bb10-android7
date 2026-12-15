@@ -7,16 +7,20 @@
 
 #include "bionic_loader.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -966,7 +970,9 @@ int bionic_pthread_rwlock_wrlock(void *rwlock) {
 
 int bionic_pthread_rwlock_trywrlock(void *rwlock) {
     pthread_rwlock_t *rw = resolve_rwlock(rwlock, 1);
-    return rw ? pthread_rwlock_trywrlock(rw) : EINVAL;
+    if (!rw) return EINVAL;
+    int rc = pthread_rwlock_trywrlock(rw);
+    return (rc == EDEADLK) ? EBUSY : rc;
 }
 
 int bionic_pthread_rwlock_unlock(void *rwlock) {
@@ -1122,8 +1128,530 @@ int bionic_fstat_fd(int fd, bionic_stat32_t *out) {
         errno = EFAULT;
         return -1;
     }
+    if (bionic_compat_is_ashmem_fd(fd)) {
+        memset(out, 0, sizeof(*out));
+        out->st_dev = 1U;
+        out->st_ino = (uint64_t)(unsigned)fd + 1000U;
+        out->__st_ino = (uint32_t)out->st_ino;
+        /* AOSP 7 libcutils __ashmem_open_locked() validates S_ISCHR && st_rdev != 0 */
+        out->st_mode = 0020666U; /* S_IFCHR | 0666 */
+        out->st_nlink = 1U;
+        out->st_rdev = 0x0a3cU; /* misc char dev (10, 60) */
+        int asz = bionic_ashmem_get_size(fd);
+        out->st_size = (asz > 0) ? (int64_t)asz : 0;
+        out->st_blksize = 4096U;
+        return 0;
+    }
     struct stat st;
     if (fstat(fd, &st) != 0) return -1;
     translate_host_stat(&st, out);
+    return 0;
+}
+
+int bionic_fstatat_path(int dirfd, const char *path, bionic_stat32_t *out, int flags) {
+    if (!path || !out) {
+        errno = EFAULT;
+        return -1;
+    }
+    (void)dirfd;
+    /* Linux AT_SYMLINK_NOFOLLOW == 0x100 */
+    if (flags & 0x100) {
+        return bionic_lstat_path(path, out);
+    }
+    return bionic_stat_path(path, out);
+}
+
+/* ============================================================================
+ * 8. In-Memory Android System Property Service (__system_property_*)
+ * ============================================================================ */
+
+#define MAX_SYS_PROPS     128
+#define BIONIC_PROP_NAME_MAX  32
+#define BIONIC_PROP_VALUE_MAX 92
+
+typedef struct {
+    int in_use;
+    uint32_t serial;
+    char key[128];
+    char value[BIONIC_PROP_VALUE_MAX];
+} bionic_prop_entry_t;
+
+static bionic_prop_entry_t g_sys_props[MAX_SYS_PROPS];
+static uint32_t g_sys_prop_area_serial = 1U;
+static int g_sys_props_seeded = 0;
+static pthread_mutex_t g_sys_prop_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void set_prop_locked(const char *key, const char *value) {
+    if (!key || !key[0]) return;
+    const char *v = value ? value : "";
+    for (size_t i = 0; i < MAX_SYS_PROPS; i++) {
+        if (g_sys_props[i].in_use && strcmp(g_sys_props[i].key, key) == 0) {
+            snprintf(g_sys_props[i].value, sizeof(g_sys_props[i].value), "%s", v);
+            g_sys_props[i].serial += 2U;
+            g_sys_prop_area_serial++;
+            return;
+        }
+    }
+    for (size_t i = 0; i < MAX_SYS_PROPS; i++) {
+        if (!g_sys_props[i].in_use) {
+            g_sys_props[i].in_use = 1;
+            g_sys_props[i].serial = 2U;
+            snprintf(g_sys_props[i].key, sizeof(g_sys_props[i].key), "%s", key);
+            snprintf(g_sys_props[i].value, sizeof(g_sys_props[i].value), "%s", v);
+            g_sys_prop_area_serial++;
+            return;
+        }
+    }
+}
+
+static void seed_default_props_locked(void) {
+    if (g_sys_props_seeded) return;
+    g_sys_props_seeded = 1;
+    set_prop_locked("ro.build.version.sdk", "25");
+    set_prop_locked("ro.build.version.release", "7.1.2");
+    set_prop_locked("ro.build.version.codename", "REL");
+    set_prop_locked("ro.build.type", "userdebug");
+    set_prop_locked("ro.build.fingerprint", "Android/aosp_bb10/bb10:7.1.2/N2G48C/1:userdebug/test-keys");
+#if defined(__i386__) || defined(__X86__)
+    set_prop_locked("ro.product.cpu.abi", "x86");
+    set_prop_locked("ro.product.cpu.abilist", "x86");
+    set_prop_locked("ro.product.cpu.abilist32", "x86");
+#else
+    set_prop_locked("ro.product.cpu.abi", "armeabi-v7a");
+    set_prop_locked("ro.product.cpu.abilist", "armeabi-v7a,armeabi");
+    set_prop_locked("ro.product.cpu.abilist32", "armeabi-v7a,armeabi");
+#endif
+    set_prop_locked("ro.product.cpu.abilist64", "");
+    set_prop_locked("ro.product.model", "BlackBerry Passport (QNX 10.3.1)");
+    set_prop_locked("ro.product.manufacturer", "BlackBerry");
+    set_prop_locked("ro.debuggable", "1");
+    set_prop_locked("ro.secure", "0");
+    set_prop_locked("dalvik.vm.heapstartsize", "8m");
+    set_prop_locked("dalvik.vm.heapgrowthlimit", "128m");
+    set_prop_locked("dalvik.vm.heapsize", "256m");
+    set_prop_locked("dalvik.vm.heaptargetutilization", "0.75");
+    set_prop_locked("dalvik.vm.heapminfree", "512k");
+    set_prop_locked("dalvik.vm.heapmaxfree", "8m");
+    set_prop_locked("dalvik.vm.usejit", "false");
+    set_prop_locked("dalvik.vm.isa.x86.features", "default");
+    set_prop_locked("dalvik.vm.isa.arm.features", "default");
+    set_prop_locked("persist.sys.timezone", "UTC");
+    set_prop_locked("persist.sys.locale", "en-US");
+}
+
+int bionic_set_system_property(const char *key, const char *value) {
+    if (!key || !key[0]) return -1;
+    pthread_mutex_lock(&g_sys_prop_lock);
+    seed_default_props_locked();
+    set_prop_locked(key, value);
+    pthread_mutex_unlock(&g_sys_prop_lock);
+    return 0;
+}
+
+int bionic_get_system_property(const char *key, char *value, size_t value_sz) {
+    if (!key || !value || value_sz == 0) return 0;
+    value[0] = '\0';
+    pthread_mutex_lock(&g_sys_prop_lock);
+    seed_default_props_locked();
+    int len = 0;
+    for (size_t i = 0; i < MAX_SYS_PROPS; i++) {
+        if (g_sys_props[i].in_use && strcmp(g_sys_props[i].key, key) == 0) {
+            len = snprintf(value, value_sz, "%s", g_sys_props[i].value);
+            if (len < 0) len = 0;
+            if ((size_t)len >= value_sz) len = (int)(value_sz - 1);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sys_prop_lock);
+    return len;
+}
+
+const void *bionic_system_property_find(const char *key) {
+    if (!key || !key[0]) return NULL;
+    pthread_mutex_lock(&g_sys_prop_lock);
+    seed_default_props_locked();
+    const void *found = NULL;
+    for (size_t i = 0; i < MAX_SYS_PROPS; i++) {
+        if (g_sys_props[i].in_use && strcmp(g_sys_props[i].key, key) == 0) {
+            found = &g_sys_props[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sys_prop_lock);
+    return found;
+}
+
+int bionic_system_property_read(const void *pi, char *name, char *value) {
+    if (!pi) return 0;
+    const bionic_prop_entry_t *e = (const bionic_prop_entry_t *)pi;
+    pthread_mutex_lock(&g_sys_prop_lock);
+    if (name) {
+        size_t klen = strlen(e->key);
+        if (klen >= BIONIC_PROP_NAME_MAX) klen = BIONIC_PROP_NAME_MAX - 1U;
+        memcpy(name, e->key, klen);
+        name[klen] = '\0';
+    }
+    int len = 0;
+    if (value) {
+        len = snprintf(value, BIONIC_PROP_VALUE_MAX, "%s", e->value);
+        if (len < 0) len = 0;
+    } else {
+        len = (int)strlen(e->value);
+    }
+    pthread_mutex_unlock(&g_sys_prop_lock);
+    return len;
+}
+
+int bionic_system_property_foreach(void (*cb)(const void *, void *), void *cookie) {
+    if (!cb) return -1;
+    pthread_mutex_lock(&g_sys_prop_lock);
+    seed_default_props_locked();
+    size_t count = 0;
+    const bionic_prop_entry_t *ptrs[MAX_SYS_PROPS];
+    for (size_t i = 0; i < MAX_SYS_PROPS; i++) {
+        if (g_sys_props[i].in_use) {
+            ptrs[count++] = &g_sys_props[i];
+        }
+    }
+    pthread_mutex_unlock(&g_sys_prop_lock);
+    for (size_t i = 0; i < count; i++) {
+        cb(ptrs[i], cookie);
+    }
+    return 0;
+}
+
+uint32_t bionic_system_property_serial(const void *pi) {
+    if (!pi) return 0U;
+    const bionic_prop_entry_t *e = (const bionic_prop_entry_t *)pi;
+    return e->serial;
+}
+
+uint32_t bionic_system_property_area_serial(void) {
+    return g_sys_prop_area_serial;
+}
+
+/* ============================================================================
+ * 9. Android 32-bit struct dirent / DIR* ABI Translation
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t d_ino;
+    int64_t  d_off;
+    uint16_t d_reclen;
+    uint8_t  d_type;
+    char     d_name[256];
+} bionic_dirent32_t;
+
+typedef struct {
+    DIR *host_dir;
+    bionic_dirent32_t cur;
+    int64_t index;
+} bionic_dir_wrap_t;
+
+static void fill_bionic_dirent(const struct dirent *src, int64_t idx, bionic_dirent32_t *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->d_ino = (uint64_t)src->d_ino;
+    dst->d_off = idx;
+    dst->d_reclen = (uint16_t)sizeof(*dst);
+#if defined(DT_UNKNOWN) && !defined(__QNXNTO__)
+    dst->d_type = (uint8_t)src->d_type;
+#else
+    dst->d_type = 0; /* DT_UNKNOWN */
+#endif
+    snprintf(dst->d_name, sizeof(dst->d_name), "%s", src->d_name);
+}
+
+void *bionic_opendir(const char *path) {
+    if (!path) {
+        errno = EFAULT;
+        return NULL;
+    }
+    DIR *d = opendir(path);
+    if (!d) return NULL;
+    bionic_dir_wrap_t *w = (bionic_dir_wrap_t *)calloc(1, sizeof(bionic_dir_wrap_t));
+    if (!w) {
+        closedir(d);
+        errno = ENOMEM;
+        return NULL;
+    }
+    w->host_dir = d;
+    return w;
+}
+
+void *bionic_readdir(void *dirp) {
+    if (!dirp) {
+        errno = EBADF;
+        return NULL;
+    }
+    bionic_dir_wrap_t *w = (bionic_dir_wrap_t *)dirp;
+    struct dirent *de = readdir(w->host_dir);
+    if (!de) return NULL;
+    w->index++;
+    fill_bionic_dirent(de, w->index, &w->cur);
+    return &w->cur;
+}
+
+int bionic_readdir_r(void *dirp, void *entry, void **result) {
+    if (!dirp || !entry || !result) return EINVAL;
+    void *cur = bionic_readdir(dirp);
+    if (!cur) {
+        *result = NULL;
+        return 0;
+    }
+    memcpy(entry, cur, sizeof(bionic_dirent32_t));
+    *result = entry;
+    return 0;
+}
+
+int bionic_closedir(void *dirp) {
+    if (!dirp) {
+        errno = EBADF;
+        return -1;
+    }
+    bionic_dir_wrap_t *w = (bionic_dir_wrap_t *)dirp;
+    int rc = closedir(w->host_dir);
+    free(w);
+    return rc;
+}
+
+/* ============================================================================
+ * 10. Android 32-bit Signal / statvfs / uname Translation
+ * ============================================================================ */
+
+typedef struct {
+    void *sa_handler_or_sigaction;
+    uint32_t sa_flags;
+    void *sa_restorer;
+    uint32_t sa_mask;
+} bionic_sigaction32_t;
+
+static int linux_sig_to_host(int lsig) {
+    switch (lsig) {
+    case 1:  return SIGHUP;
+    case 2:  return SIGINT;
+    case 3:  return SIGQUIT;
+    case 4:  return SIGILL;
+    case 5:  return SIGTRAP;
+    case 6:  return SIGABRT;
+    case 7:  return SIGBUS;
+    case 8:  return SIGFPE;
+    case 9:  return SIGKILL;
+    case 10: return SIGUSR1;
+    case 11: return SIGSEGV;
+    case 12: return SIGUSR2;
+    case 13: return SIGPIPE;
+    case 14: return SIGALRM;
+    case 15: return SIGTERM;
+    case 17: return SIGCHLD;
+    case 18: return SIGCONT;
+    case 19: return SIGSTOP;
+    case 20: return SIGTSTP;
+    default: return lsig;
+    }
+}
+
+int bionic_sigemptyset(void *set) {
+    if (!set) {
+        errno = EINVAL;
+        return -1;
+    }
+    *(uint32_t *)set = 0U;
+    return 0;
+}
+
+int bionic_sigfillset(void *set) {
+    if (!set) {
+        errno = EINVAL;
+        return -1;
+    }
+    *(uint32_t *)set = 0xffffffffU;
+    return 0;
+}
+
+int bionic_sigaddset(void *set, int signum) {
+    if (!set || signum < 1 || signum > 32) {
+        errno = EINVAL;
+        return -1;
+    }
+    *(uint32_t *)set |= (1U << (unsigned)(signum - 1));
+    return 0;
+}
+
+static bionic_sigaction32_t g_saved_bionic_sigact[64];
+static pthread_mutex_t g_sigact_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int bionic_sigaction(int signum, const void *act, void *oldact) {
+    if (signum < 1 || signum >= 64) {
+        errno = EINVAL;
+        return -1;
+    }
+    pthread_mutex_lock(&g_sigact_lock);
+    if (oldact) {
+        memcpy(oldact, &g_saved_bionic_sigact[signum], sizeof(bionic_sigaction32_t));
+    }
+    if (act) {
+        memcpy(&g_saved_bionic_sigact[signum], act, sizeof(bionic_sigaction32_t));
+    }
+    pthread_mutex_unlock(&g_sigact_lock);
+
+    /* Never override host SIGSEGV/SIGBUS/SIGILL with a Linux-ucontext handler
+     * because Linux vs QNX ucontext_t layouts are incompatible. */
+    if (signum == 11 /* SIGSEGV */ || signum == 7 /* SIGBUS */ || signum == 4 /* SIGILL */) {
+        return 0;
+    }
+
+    int hsig = linux_sig_to_host(signum);
+    if (act) {
+        const bionic_sigaction32_t *ba = (const bionic_sigaction32_t *)act;
+        if (ba->sa_handler_or_sigaction == (void *)SIG_IGN ||
+            ba->sa_handler_or_sigaction == (void *)SIG_DFL) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = (void (*)(int))(uintptr_t)ba->sa_handler_or_sigaction;
+            sigemptyset(&sa.sa_mask);
+            (void)sigaction(hsig, &sa, NULL);
+        }
+    }
+    return 0;
+}
+
+int bionic_sigprocmask(int how, const void *set, void *oldset) {
+    sigset_t hset, hold;
+    sigemptyset(&hset);
+    sigemptyset(&hold);
+    if (set) {
+        uint32_t mask = *(const uint32_t *)set;
+        for (int s = 1; s <= 31; s++) {
+            if (mask & (1U << (unsigned)(s - 1))) {
+                sigaddset(&hset, linux_sig_to_host(s));
+            }
+        }
+    }
+    int hhow = SIG_SETMASK;
+    if (how == 0) hhow = SIG_BLOCK;
+    else if (how == 1) hhow = SIG_UNBLOCK;
+    else if (how == 2) hhow = SIG_SETMASK;
+
+    int rc = pthread_sigmask(hhow, set ? &hset : NULL, oldset ? &hold : NULL);
+    if (rc != 0) {
+        errno = rc;
+        return -1;
+    }
+    if (oldset) {
+        uint32_t out = 0;
+        for (int s = 1; s <= 31; s++) {
+            if (sigismember(&hold, linux_sig_to_host(s)) == 1) {
+                out |= (1U << (unsigned)(s - 1));
+            }
+        }
+        *(uint32_t *)oldset = out;
+    }
+    return 0;
+}
+
+int bionic_sigwait(const void *set, int *sig) {
+    sigset_t hset;
+    sigemptyset(&hset);
+    if (set) {
+        uint32_t mask = *(const uint32_t *)set;
+        for (int s = 1; s <= 31; s++) {
+            if (mask & (1U << (unsigned)(s - 1))) {
+                sigaddset(&hset, linux_sig_to_host(s));
+            }
+        }
+    }
+    int hsig = 0;
+    int rc = sigwait(&hset, &hsig);
+    if (rc == 0 && sig) *sig = hsig;
+    return rc;
+}
+
+typedef struct {
+    uint32_t f_bsize;
+    uint32_t f_frsize;
+    uint32_t f_blocks;
+    uint32_t f_bfree;
+    uint32_t f_bavail;
+    uint32_t f_files;
+    uint32_t f_ffree;
+    uint32_t f_favail;
+    uint32_t f_fsid;
+    uint32_t f_flag;
+    uint32_t f_namemax;
+    uint32_t __f_spare[6];
+} bionic_statvfs32_t;
+
+static void translate_statvfs(const struct statvfs *src, bionic_statvfs32_t *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->f_bsize = (uint32_t)src->f_bsize;
+    dst->f_frsize = (uint32_t)src->f_frsize;
+    dst->f_blocks = (uint32_t)src->f_blocks;
+    dst->f_bfree = (uint32_t)src->f_bfree;
+    dst->f_bavail = (uint32_t)src->f_bavail;
+    dst->f_files = (uint32_t)src->f_files;
+    dst->f_ffree = (uint32_t)src->f_ffree;
+    dst->f_favail = (uint32_t)src->f_favail;
+    dst->f_fsid = (uint32_t)src->f_fsid;
+    dst->f_flag = (uint32_t)src->f_flag;
+    dst->f_namemax = (uint32_t)src->f_namemax;
+}
+
+int bionic_statvfs_path(const char *path, void *out) {
+    if (!path || !out) {
+        errno = EFAULT;
+        return -1;
+    }
+    struct statvfs sv;
+    if (statvfs(path, &sv) != 0) return -1;
+    translate_statvfs(&sv, (bionic_statvfs32_t *)out);
+    return 0;
+}
+
+int bionic_fstatvfs_fd(int fd, void *out) {
+    if (!out) {
+        errno = EFAULT;
+        return -1;
+    }
+    struct statvfs sv;
+    if (fstatvfs(fd, &sv) != 0) return -1;
+    translate_statvfs(&sv, (bionic_statvfs32_t *)out);
+    return 0;
+}
+
+typedef struct {
+    char sysname[65];
+    char nodename[65];
+    char release[65];
+    char version[65];
+    char machine[65];
+    char domainname[65];
+} bionic_utsname_t;
+
+int bionic_uname(void *uts) {
+    if (!uts) {
+        errno = EFAULT;
+        return -1;
+    }
+    bionic_utsname_t *out = (bionic_utsname_t *)uts;
+    memset(out, 0, sizeof(*out));
+    struct utsname host;
+    if (uname(&host) == 0) {
+        snprintf(out->sysname, sizeof(out->sysname), "Linux");
+        snprintf(out->nodename, sizeof(out->nodename), "%.64s", host.nodename);
+        snprintf(out->release, sizeof(out->release), "3.10.0-bb10-qnx");
+        snprintf(out->version, sizeof(out->version), "#1 SMP %.24s %.24s", host.sysname, host.release);
+#if defined(__i386__) || defined(__X86__)
+        snprintf(out->machine, sizeof(out->machine), "i686");
+#else
+        snprintf(out->machine, sizeof(out->machine), "armv7l");
+#endif
+        snprintf(out->domainname, sizeof(out->domainname), "(none)");
+        return 0;
+    }
+    snprintf(out->sysname, sizeof(out->sysname), "Linux");
+    snprintf(out->nodename, sizeof(out->nodename), "bb10");
+    snprintf(out->release, sizeof(out->release), "3.10.0");
+    snprintf(out->version, sizeof(out->version), "#1");
+    snprintf(out->machine, sizeof(out->machine), "i686");
     return 0;
 }
