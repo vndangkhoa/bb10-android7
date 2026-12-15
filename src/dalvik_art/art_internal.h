@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <pthread.h>
 
 /* DEX access flags */
 #define ACC_PUBLIC       0x0001U
@@ -154,6 +155,7 @@ typedef struct dex_file {
 /* --- Heap Objects & Fields --- */
 
 typedef struct {
+    char decl_cls[128];
     char name[96];
     art_value_t val;
 } art_field_slot_t;
@@ -209,7 +211,44 @@ typedef struct {
     bionic_handle_t *handle;
 } art_native_lib_t;
 
+#define ART_MAX_THREADS    32
+#define ART_MAX_ACTIVE_FDS 64
+
+typedef struct {
+    int in_use;
+    pthread_t tid;
+    art_object_t *thread_obj;
+    art_object_t *looper_obj;
+    art_object_t *pending_exception;
+    int call_depth;
+    int is_worker;
+    int finished;
+} art_thread_slot_t;
+
+typedef struct {
+    art_object_t *handler_obj;
+    art_object_t *runnable_obj;
+    art_object_t *message_obj;
+    int32_t what;
+    int64_t when_ms;
+    int cancelled;
+} art_looper_msg_t;
+
+typedef struct {
+    art_object_t *callback_obj;
+    int64_t when_ms;
+    int active;
+} art_choreographer_cb_t;
+
 struct art_vm {
+    /* Cooperative VM lock + wait/notify condition variables (pure POSIX) */
+    pthread_mutex_t raw_mutex;
+    pthread_cond_t lock_cond;
+    pthread_cond_t wait_cond;
+    pthread_t lock_owner;
+    int lock_depth;
+    int shutting_down;
+
     dex_file_t **dex_files;
     size_t dex_count;
     size_t dex_cap;
@@ -237,10 +276,31 @@ struct art_vm {
     void *jni_env;
     void *java_vm;
 
+    /* Owned APK archive & resources for Resources.openRawResource/getIdentifier/getDrawable */
+    apk_archive_t *owned_apk;
+    apk_resources_t *owned_res;
+
+    /* Per-thread execution slots */
+    art_thread_slot_t threads[ART_MAX_THREADS];
+
+    /* Handler / Looper message queue */
+    art_looper_msg_t *looper_msgs;
+    size_t looper_msg_count;
+    size_t looper_msg_cap;
+
+    /* Choreographer FrameCallbacks */
+    art_choreographer_cb_t *frame_cbs;
+    size_t frame_cb_count;
+    size_t frame_cb_cap;
+
+    /* Tracked active POSIX socket FDs for clean shutdown unblocking */
+    int active_fds[ART_MAX_ACTIVE_FDS];
+
     art_object_t *pending_exception;
     art_object_t *application_obj;
     art_object_t *main_looper_obj;
     art_object_t *main_thread_obj;
+    art_object_t *main_activity_obj;
     char last_error[512];
     int call_depth;
     uint32_t total_steps;
@@ -260,6 +320,29 @@ int dex_ensure_method_code(dex_encoded_method_t *em);
 void dex_init_static_values(art_vm_t *vm, dex_class_def_t *cls);
 
 /* --- Internal VM Helpers (art_vm.c) --- */
+
+void art_vm_lock(art_vm_t *vm);
+void art_vm_unlock(art_vm_t *vm);
+int art_vm_unlock_all(art_vm_t *vm);
+void art_vm_relock_all(art_vm_t *vm, int saved_depth);
+void art_vm_yield_lock(art_vm_t *vm);
+void art_vm_wait_cond(art_vm_t *vm, int64_t timeout_ms);
+void art_vm_notify_cond(art_vm_t *vm);
+int64_t art_vm_now_ms(void);
+art_thread_slot_t *art_vm_tls(art_vm_t *vm);
+void art_vm_register_fd(art_vm_t *vm, int fd);
+void art_vm_unregister_fd(art_vm_t *vm, int fd);
+int art_vm_spawn_thread(art_vm_t *vm, art_object_t *thread_obj, art_object_t *runnable_obj);
+
+void art_vm_post_message(art_vm_t *vm, art_object_t *handler_obj,
+                         art_object_t *runnable_obj, art_object_t *message_obj,
+                         int32_t what, int64_t delay_ms);
+void art_vm_remove_messages(art_vm_t *vm, art_object_t *handler_obj,
+                            art_object_t *runnable_obj, int32_t what,
+                            int filter_what, int remove_all);
+int art_vm_has_messages(art_vm_t *vm, art_object_t *handler_obj, int32_t what);
+void art_vm_add_frame_callback(art_vm_t *vm, art_object_t *cb_obj, int64_t delay_ms);
+void art_vm_remove_frame_callback(art_vm_t *vm, art_object_t *cb_obj);
 
 void art_normalize_class_desc(const char *in, char *out, size_t out_sz);
 void art_vm_set_error(art_vm_t *vm, const char *fmt, ...);
@@ -288,7 +371,7 @@ int art_vm_invoke_resolved(art_vm_t *vm,
                            int is_super,
                            art_value_t *out_ret);
 
-/* --- Internal Libcore / Android Framework Hooks (art_libcore.c) --- */
+/* --- Internal Libcore / Android Framework Hooks (art_libcore.c, art_net_io.c, art_graphics.c) --- */
 
 void art_libcore_init(art_vm_t *vm);
 int art_libcore_get_static_field(art_vm_t *vm, const char *class_desc,
@@ -301,6 +384,30 @@ int art_libcore_invoke(art_vm_t *vm,
                        const art_value_t *args,
                        int arg_count,
                        art_value_t *out_ret);
+
+int art_net_io_invoke(art_vm_t *vm,
+                      const char *class_desc,
+                      const char *method_name,
+                      const char *method_sig,
+                      art_object_t *this_obj,
+                      const art_value_t *args,
+                      int arg_count,
+                      art_value_t *out_ret);
+void art_net_io_cleanup_object(art_object_t *obj);
+art_object_t *art_vm_new_byte_array_input_stream(art_vm_t *vm, const uint8_t *data, size_t len);
+uint8_t *art_stream_read_all(art_vm_t *vm, art_object_t *stream_obj, size_t *out_len);
+
+int art_graphics_get_static_field(art_vm_t *vm, const char *class_desc,
+                                  const char *field_name, art_value_t *out);
+int art_graphics_invoke(art_vm_t *vm,
+                        const char *class_desc,
+                        const char *method_name,
+                        const char *method_sig,
+                        art_object_t *this_obj,
+                        const art_value_t *args,
+                        int arg_count,
+                        art_value_t *out_ret);
+void art_graphics_cleanup_object(art_vm_t *vm, art_object_t *obj);
 
 /* --- Internal JNI 1.6 Subsystem (art_jni.c) --- */
 

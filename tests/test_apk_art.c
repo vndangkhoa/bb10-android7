@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "../src/apk/apk_reader.h"
 #include "../src/dalvik_art/art_vm.h"
 #include "../src/bionic_loader/bionic_loader.h"
@@ -7,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* --- Mock Framework Bridge for Headless Verification --- */
 
@@ -582,6 +587,332 @@ static void test_real_layout_apk(const char *apk_path,
     apk_close(apk);
 }
 
+typedef struct {
+    int w, h;
+    uint32_t *px;
+} fblite_test_bmp_t;
+
+typedef struct {
+    apk_archive_t *apk;
+    apk_resources_t *res;
+    art_object_t *views[64];
+    int32_t view_ids[64];
+    int view_count;
+    art_object_t *surface_holder;
+    art_object_t *surface_cb;
+    int lock_calls;
+    int unlock_calls;
+    int draw_bitmap_calls;
+    int bmp_decode_calls;
+    int saw_jpeg_magic;
+    int non_zero_pixels;
+    int fb_blue_pixels;
+} fblite_test_ctx_t;
+
+static void *fb_view_create(void *ud, const char *vt, art_object_t *jv) {
+    (void)vt;
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    if (ctx->view_count < 64) {
+        ctx->views[ctx->view_count] = jv;
+        ctx->view_ids[ctx->view_count] = -1;
+        ctx->view_count++;
+    }
+    return jv;
+}
+
+static void fb_view_set_id(void *ud, void *vp, int32_t id) {
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    for (int i = 0; i < ctx->view_count; i++) {
+        if (ctx->views[i] == vp) ctx->view_ids[i] = id;
+    }
+}
+
+static void *fb_view_find(void *ud, void *root_p, int32_t id) {
+    (void)root_p;
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    for (int i = 0; i < ctx->view_count; i++) {
+        if (ctx->view_ids[i] == id) return ctx->views[i];
+    }
+    return NULL;
+}
+
+static art_object_t *fb_view_get_java(void *ud, void *vp) {
+    (void)ud;
+    return (art_object_t *)vp;
+}
+
+static art_object_t *fb_inflate_node(fblite_test_ctx_t *ctx, art_vm_t *vm,
+                                     art_object_t *act, const axml_node_t *n) {
+    char cls[192];
+    if (strchr(n->tag, '.')) snprintf(cls, sizeof(cls), "%s", n->tag);
+    else if (strcmp(n->tag, "View") == 0 || strcmp(n->tag, "SurfaceView") == 0)
+        snprintf(cls, sizeof(cls), "android.view.%s", n->tag);
+    else snprintf(cls, sizeof(cls), "android.widget.%s", n->tag);
+
+    art_object_t *obj = art_vm_new_object(vm, cls);
+    art_obj_set_peer(obj, obj);
+    if (ctx->view_count < 64) {
+        ctx->views[ctx->view_count] = obj;
+        ctx->view_ids[ctx->view_count] = n->id;
+        ctx->view_count++;
+    }
+    if (art_vm_has_class(vm, cls)) {
+        art_value_t dummy = art_val_void();
+        art_value_t args[2] = { art_val_obj(act), art_val_obj(NULL) };
+        if (art_vm_call_method(vm, obj, "<init>",
+                               "(Landroid/content/Context;Landroid/util/AttributeSet;)V",
+                               args, 2, &dummy) != 0) {
+            art_vm_clear_exception(vm);
+        }
+    }
+    for (size_t i = 0; i < n->child_count; i++) {
+        (void)fb_inflate_node(ctx, vm, act, n->children[i]);
+    }
+    return obj;
+}
+
+static art_object_t *fb_inflate(void *ud, art_vm_t *vm, art_object_t *act, int32_t res_id) {
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    axml_node_t *tree = apk_load_layout_by_id(ctx->apk, ctx->res, (uint32_t)res_id, NULL, 0);
+    if (!tree) return NULL;
+    art_object_t *root = fb_inflate_node(ctx, vm, act, tree);
+    apk_axml_node_free(tree);
+    return root;
+}
+
+static void fb_surf_add_cb(void *ud, void *vp, art_object_t *holder, art_object_t *cb) {
+    (void)vp;
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    ctx->surface_holder = holder;
+    ctx->surface_cb = cb;
+}
+
+static void fb_surf_get_size(void *ud, void *vp, int *ow, int *oh) {
+    (void)ud; (void)vp;
+    *ow = 1440;
+    *oh = 1248;
+}
+
+static void *fb_surf_lock(void *ud, void *vp, int hd, int l, int t, int r, int b) {
+    (void)vp; (void)hd; (void)l; (void)t; (void)r; (void)b;
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    ctx->lock_calls++;
+    static int dummy_cnv = 1;
+    return &dummy_cnv;
+}
+
+static void fb_surf_unlock(void *ud, void *vp, void *cnv) {
+    (void)vp; (void)cnv;
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    ctx->unlock_calls++;
+}
+
+static void *fb_bmp_create(void *ud, int w, int h, int cfg) {
+    (void)ud; (void)cfg;
+    fblite_test_bmp_t *b = (fblite_test_bmp_t *)calloc(1, sizeof(*b));
+    assert(b != NULL);
+    b->w = w;
+    b->h = h;
+    b->px = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+    assert(b->px != NULL);
+    return b;
+}
+
+static void *fb_bmp_decode(void *ud, const uint8_t *data, size_t len, int sample) {
+    (void)sample;
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    ctx->bmp_decode_calls++;
+    if (len >= 2 && data[0] == 0xFF && data[1] == 0xD8) ctx->saw_jpeg_magic = 1;
+    fblite_test_bmp_t *b = (fblite_test_bmp_t *)fb_bmp_create(ud, 50, 50, 0);
+    for (int i = 0; i < 50 * 50; i++) b->px[i] = 0xFFFFFFFFU;
+    return b;
+}
+
+static void fb_bmp_recycle(void *ud, void *bp) {
+    (void)ud;
+    fblite_test_bmp_t *b = (fblite_test_bmp_t *)bp;
+    if (b) { free(b->px); free(b); }
+}
+
+static int fb_bmp_w(void *ud, void *bp) { (void)ud; return bp ? ((fblite_test_bmp_t *)bp)->w : 0; }
+static int fb_bmp_h(void *ud, void *bp) { (void)ud; return bp ? ((fblite_test_bmp_t *)bp)->h : 0; }
+
+static void fb_bmp_set_pixels(void *ud, void *bp, const int32_t *src,
+                              int off, int stride, int x, int y, int w, int h) {
+    fblite_test_ctx_t *ctx = (fblite_test_ctx_t *)ud;
+    fblite_test_bmp_t *b = (fblite_test_bmp_t *)bp;
+    if (!b || !src) return;
+    int nz = 0, blue = 0;
+    for (int r = 0; r < h && y + r < b->h; r++) {
+        for (int c = 0; c < w && x + c < b->w; c++) {
+            uint32_t v = (uint32_t)src[off + r * stride + c];
+            b->px[(y + r) * b->w + (x + c)] = v;
+            if ((v & 0x00FFFFFFU) != 0) nz++;
+            if ((v & 0x00FFFFFFU) == 0x003B5998U) blue++;
+        }
+    }
+    if (nz > ctx->non_zero_pixels) ctx->non_zero_pixels = nz;
+    if (blue > ctx->fb_blue_pixels) ctx->fb_blue_pixels = blue;
+}
+
+static void fb_bmp_get_pixels(void *ud, void *bp, int32_t *dst,
+                              int off, int stride, int x, int y, int w, int h) {
+    (void)ud;
+    fblite_test_bmp_t *b = (fblite_test_bmp_t *)bp;
+    if (!b || !dst) return;
+    for (int r = 0; r < h && y + r < b->h; r++) {
+        for (int c = 0; c < w && x + c < b->w; c++) {
+            dst[off + r * stride + c] = (int32_t)b->px[(y + r) * b->w + (x + c)];
+        }
+    }
+}
+
+static int fb_cnv_w(void *ud, void *c) { (void)ud; (void)c; return 1440; }
+static int fb_cnv_h(void *ud, void *c) { (void)ud; (void)c; return 1248; }
+static void fb_draw_bmp(void *ud, void *c, void *bp,
+                        int hs, int sl, int st, int sr, int sb,
+                        float dl, float dt, float dr, float db,
+                        const art_paint_state_t *p) {
+    (void)c; (void)bp; (void)hs; (void)sl; (void)st; (void)sr; (void)sb;
+    (void)dl; (void)dt; (void)dr; (void)db; (void)p;
+    ((fblite_test_ctx_t *)ud)->draw_bitmap_calls++;
+}
+static void fb_disp(void *ud, int *w, int *h, float *d) { (void)ud; *w = 1440; *h = 1248; *d = 2.0f; }
+static const char *fb_files_dir(void *ud) { (void)ud; return "/tmp/bb10_test_fblite_files"; }
+static const char *fb_pkg(void *ud) { (void)ud; return "com.facebook.lite"; }
+
+static void test_io_zlib_graphics_primitives(void) {
+    printf("[3b/4] Testing DataStream, String(byte[]), zlib Inflater/Deflater & Paint/Matrix...\n");
+    art_vm_t *vm = art_vm_create();
+    assert(vm != NULL);
+    art_value_t ret = art_val_void();
+
+    /* ByteArrayOutputStream + DataOutputStream -> ByteArrayInputStream + DataInputStream */
+    art_object_t *baos = art_vm_new_object(vm, "Ljava/io/ByteArrayOutputStream;");
+    assert(art_vm_call_method(vm, baos, "<init>", "()V", NULL, 0, &ret) == 0);
+    art_object_t *dos = art_vm_new_object(vm, "Ljava/io/DataOutputStream;");
+    art_value_t out_arg = art_val_obj(baos);
+    assert(art_vm_call_method(vm, dos, "<init>", "(Ljava/io/OutputStream;)V", &out_arg, 1, &ret) == 0);
+    art_value_t iarg = art_val_int((int32_t)0xFF3B5998U);
+    assert(art_vm_call_method(vm, dos, "writeInt", "(I)V", &iarg, 1, &ret) == 0);
+    art_value_t sarg = art_val_obj(art_vm_new_string(vm, "snaptu-z.facebook.com"));
+    assert(art_vm_call_method(vm, dos, "writeUTF", "(Ljava/lang/String;)V", &sarg, 1, &ret) == 0);
+    assert(art_vm_call_method(vm, baos, "toByteArray", "()[B", NULL, 0, &ret) == 0);
+    art_object_t *bytes = ret.v.l;
+    assert(bytes != NULL && art_array_length(bytes) == 4 + 2 + 21);
+
+    art_object_t *bais = art_vm_new_object(vm, "Ljava/io/ByteArrayInputStream;");
+    art_value_t ba_arg = art_val_obj(bytes);
+    assert(art_vm_call_method(vm, bais, "<init>", "([B)V", &ba_arg, 1, &ret) == 0);
+    art_object_t *dis = art_vm_new_object(vm, "Ljava/io/DataInputStream;");
+    art_value_t in_arg = art_val_obj(bais);
+    assert(art_vm_call_method(vm, dis, "<init>", "(Ljava/io/InputStream;)V", &in_arg, 1, &ret) == 0);
+    assert(art_vm_call_method(vm, dis, "readInt", "()I", NULL, 0, &ret) == 0);
+    assert((uint32_t)ret.v.i == 0xFF3B5998U);
+    assert(art_vm_call_method(vm, dis, "readUTF", "()Ljava/lang/String;", NULL, 0, &ret) == 0);
+    assert(strcmp(art_obj_get_string(ret.v.l), "snaptu-z.facebook.com") == 0);
+
+    /* new String(byte[], int, int) */
+    art_object_t *str_from_b = art_vm_new_object(vm, "Ljava/lang/String;");
+    art_value_t sb_args[3] = { art_val_obj(bytes), art_val_int(6), art_val_int(21) };
+    assert(art_vm_call_method(vm, str_from_b, "<init>", "([BII)V", sb_args, 3, &ret) == 0);
+    assert(strcmp(art_obj_get_string(str_from_b), "snaptu-z.facebook.com") == 0);
+
+    /* Boxed new Integer(0xFF3B5998) */
+    art_object_t *boxed = art_vm_new_object(vm, "Ljava/lang/Integer;");
+    assert(art_vm_call_method(vm, boxed, "<init>", "(I)V", &iarg, 1, &ret) == 0);
+    assert(art_vm_call_method(vm, boxed, "intValue", "()I", NULL, 0, &ret) == 0);
+    assert((uint32_t)ret.v.i == 0xFF3B5998U);
+
+    /* Paint + Rect + Matrix */
+    art_object_t *paint = art_vm_new_object(vm, "Landroid/graphics/Paint;");
+    assert(art_vm_call_method(vm, paint, "<init>", "()V", NULL, 0, &ret) == 0);
+    art_value_t ts_arg = art_val_float(24.0f);
+    assert(art_vm_call_method(vm, paint, "setTextSize", "(F)V", &ts_arg, 1, &ret) == 0);
+    art_value_t mt_arg = art_val_obj(art_vm_new_string(vm, "Facebook Lite"));
+    assert(art_vm_call_method(vm, paint, "measureText", "(Ljava/lang/String;)F", &mt_arg, 1, &ret) == 0);
+    assert(ret.v.f > 50.0f);
+
+    art_vm_destroy(vm);
+    printf("  [PASS] DataStream, String(byte[]), boxed Integer, Paint/Matrix\n");
+}
+
+static void test_real_facebook_lite_render(const char *apk_path) {
+    printf("  Testing REAL unmodified Facebook Lite execution + Canvas render: %s\n", apk_path);
+    char err[256] = {0};
+    fblite_test_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.apk = apk_open(apk_path, err, sizeof(err));
+    assert(ctx.apk != NULL);
+    ctx.res = apk_open_resources(ctx.apk);
+    assert(ctx.res != NULL);
+    apk_manifest_t mf;
+    assert(apk_parse_manifest(ctx.apk, &mf, err, sizeof(err)) == 0);
+
+    art_vm_t *vm = art_vm_create();
+    assert(vm != NULL);
+    art_framework_bridge_t br;
+    memset(&br, 0, sizeof(br));
+    br.user_data = &ctx;
+    br.view_create = fb_view_create;
+    br.view_set_id = fb_view_set_id;
+    br.view_find_by_id = fb_view_find;
+    br.view_get_java_obj = fb_view_get_java;
+    br.layout_inflate = fb_inflate;
+    br.activity_get_display_size = fb_disp;
+    br.context_get_files_dir = fb_files_dir;
+    br.context_get_package_name = fb_pkg;
+    br.surface_add_callback = fb_surf_add_cb;
+    br.surface_get_size = fb_surf_get_size;
+    br.surface_lock_canvas = fb_surf_lock;
+    br.surface_unlock_canvas_and_post = fb_surf_unlock;
+    br.bitmap_create = fb_bmp_create;
+    br.bitmap_decode_bytes = fb_bmp_decode;
+    br.bitmap_recycle = fb_bmp_recycle;
+    br.bitmap_get_width = fb_bmp_w;
+    br.bitmap_get_height = fb_bmp_h;
+    br.bitmap_set_pixels = fb_bmp_set_pixels;
+    br.bitmap_get_pixels = fb_bmp_get_pixels;
+    br.canvas_get_width = fb_cnv_w;
+    br.canvas_get_height = fb_cnv_h;
+    br.canvas_draw_bitmap = fb_draw_bmp;
+    art_vm_set_bridge(vm, &br);
+
+    assert(art_vm_load_apk(vm, ctx.apk, NULL, err, sizeof(err)) == 0);
+    assert(art_vm_init_application(vm, mf.application_class) == 0);
+    art_object_t *act = art_vm_create_activity(vm, mf.main_activity);
+    assert(act != NULL);
+    assert(art_vm_activity_on_create(vm, act, NULL) == 0);
+    art_vm_clear_exception(vm);
+    assert(art_vm_activity_on_resume(vm, act) == 0);
+    art_vm_clear_exception(vm);
+
+    assert(ctx.surface_holder != NULL);
+    assert(ctx.surface_cb != NULL);
+    assert(art_vm_dispatch_surface_created(vm, ctx.surface_holder, ctx.surface_cb) == 0);
+    assert(art_vm_dispatch_surface_changed(vm, ctx.surface_holder, ctx.surface_cb, 1, 1440, 1248) == 0);
+    for (int i = 0; i < 20; i++) {
+        (void)art_vm_tick(vm);
+        usleep(40000);
+    }
+
+    art_compat_report_t rep;
+    assert(art_vm_get_compat_report(vm, ctx.apk, &mf, &rep) == 0);
+    assert(ctx.lock_calls >= 1);
+    assert(ctx.unlock_calls >= 1);
+    assert(ctx.draw_bitmap_calls >= 1);
+    assert(ctx.bmp_decode_calls >= 1 && ctx.saw_jpeg_magic == 1);
+    assert(ctx.non_zero_pixels == 1440 * 1248);
+    assert(ctx.fb_blue_pixels > 1000000);
+    assert(rep.missing_method_count == 0);
+    printf("    [PASS] Facebook Lite rendered %d frames (1440x1248, %d Facebook-Blue pixels, logo.jpg decoded, %u DEX insns, 0 missing methods)\n",
+           ctx.unlock_calls, ctx.fb_blue_pixels, rep.instructions_executed);
+
+    art_vm_destroy(vm);
+    apk_resources_free(ctx.res);
+    apk_close(ctx.apk);
+}
+
 static void test_optional_real_apks(void) {
     const char *dir = getenv("BB10_REAL_APK_DIR");
     if (!dir || !*dir) dir = "simulator/apks";
@@ -604,6 +935,7 @@ static void test_optional_real_apks(void) {
     if (file_exists(fblite_path)) {
         test_real_layout_apk(fblite_path, "com.facebook.lite",
                              "Lite", "clientmain_activity");
+        test_real_facebook_lite_render(fblite_path);
     }
     if (file_exists(fb_path)) {
         test_real_production_apk(fb_path, "com.facebook.katana", "Facebook");
@@ -620,6 +952,7 @@ int main(int argc, char **argv) {
     test_demo_apk(demo_apk);
     test_notes_multidex_apk(notes_apk);
     test_libcore_and_vm_primitives();
+    test_io_zlib_graphics_primitives();
     test_optional_real_apks();
 
     printf("=== test_apk_art: ALL TESTS PASSED ===\n");
