@@ -5,6 +5,7 @@
 #include <GLES2/gl2.h>
 #include <bps/bps.h>
 #include <bps/navigator.h>
+#include <bps/navigator_invoke.h>
 #include <bps/screen.h>
 #include <screen/screen.h>
 #include <sys/utsname.h>
@@ -145,11 +146,106 @@ static int run_milestone2a_selftest(char *detail_out, size_t detail_sz) {
     return (rc == 0 && api >= 24) ? 0 : -4;
 }
 
+static void sanitize_navigator_label(const char *in, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    if (!in || !*in) {
+        snprintf(out, out_sz, "Android App");
+        return;
+    }
+    size_t o = 0;
+    for (const char *p = in; *p && o + 1 < out_sz; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == ',' || c == '\r' || c == '\n' || c == '\t') {
+            out[o++] = ' ';
+        } else if (c >= 0x20) {
+            out[o++] = (char)c;
+        }
+    }
+    while (o > 0 && out[o - 1] == ' ') o--;
+    out[o] = '\0';
+    if (o == 0) {
+        snprintf(out, out_sz, "Android App");
+    }
+}
+
+static int try_navigator_add_uri(const char *icon_path,
+                                 const char *label,
+                                 const char *category,
+                                 const char *url,
+                                 char *last_err,
+                                 size_t last_err_sz) {
+    char *err = NULL;
+    const char *cat = category ? category : "";
+    int rc = navigator_add_uri(icon_path, label, cat, url, &err);
+    log_line("[BB10/HomeScreen] navigator_add_uri(icon='%s', label='%s', cat='%s', url='%s') -> rc=%d err='%s'",
+             icon_path, label, cat, url, rc, err ? err : "");
+    if (err) {
+        if (last_err && last_err_sz > 0) {
+            snprintf(last_err, last_err_sz, "%s", err);
+        }
+        bps_free(err);
+    }
+    return rc;
+}
+
+static int bb10_pin_to_homescreen(const char *icon_path,
+                                  const char *app_label,
+                                  const char *pkg_name,
+                                  const char *apk_path,
+                                  char *errbuf,
+                                  size_t errsz,
+                                  void *user_data) {
+    (void)apk_path;
+    (void)user_data;
+    if (errbuf && errsz > 0) errbuf[0] = '\0';
+    if (!icon_path || !icon_path[0] || !pkg_name || !pkg_name[0]) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid icon_path or pkg_name");
+        return -1;
+    }
+
+    char clean_label[64];
+    sanitize_navigator_label(app_label, clean_label, sizeof(clean_label));
+
+    char bb10_url[320];
+    char http_url[320];
+    snprintf(bb10_url, sizeof(bb10_url), "bb10a7://launch/%s", pkg_name);
+    snprintf(http_url, sizeof(http_url), "http://bb10a7.local/launch/%s", pkg_name);
+
+    char last_err[256] = {0};
+    /* Note: libbps navigator_add_uri calls strlen() on all 4 string params without NULL checks! */
+    if (try_navigator_add_uri(icon_path, clean_label, "", bb10_url,
+                              last_err, sizeof(last_err)) == BPS_SUCCESS) {
+        return 0;
+    }
+    if (try_navigator_add_uri(icon_path, clean_label, "All", bb10_url,
+                              last_err, sizeof(last_err)) == BPS_SUCCESS) {
+        return 0;
+    }
+    if (try_navigator_add_uri(icon_path, clean_label, "", http_url,
+                              last_err, sizeof(last_err)) == BPS_SUCCESS) {
+        return 0;
+    }
+    if (try_navigator_add_uri(icon_path, clean_label, "All", http_url,
+                              last_err, sizeof(last_err)) == BPS_SUCCESS) {
+        return 0;
+    }
+
+    if (errbuf && errsz > 0) {
+        snprintf(errbuf, errsz, "%s", last_err[0] ? last_err : "navigator_add_uri failed");
+    }
+    return -1;
+}
+
 int main(int argc, char **argv) {
     const char *launch_apk_arg = NULL;
+    const char *launch_pkg_arg = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--apk") == 0 && i + 1 < argc) {
             launch_apk_arg = argv[++i];
+        } else if (strcmp(argv[i], "--launch") == 0 && i + 1 < argc) {
+            launch_pkg_arg = argv[++i];
+        } else if (strstr(argv[i], "://") != NULL) {
+            launch_pkg_arg = argv[i];
         } else if (strstr(argv[i], ".apk") != NULL) {
             launch_apk_arg = argv[i];
         }
@@ -264,8 +360,11 @@ int main(int argc, char **argv) {
     rt_cfg.m2a_detail = m2a_detail;
     rt_cfg.prefs_dir = "data/prefs";
     rt_cfg.native_cache_dir = "data/native_cache";
+    rt_cfg.installed_dir = "data/installed";
     rt_cfg.log_fn = runtime_log_sink;
     rt_cfg.log_user_data = NULL;
+    rt_cfg.pin_to_homescreen = bb10_pin_to_homescreen;
+    rt_cfg.pin_user_data = NULL;
 
     android_runtime_t *rt = android_runtime_create(win_w, win_h, &rt_cfg);
     if (!rt) {
@@ -299,7 +398,10 @@ int main(int argc, char **argv) {
     log_line("[Host] Android 7.1.2 (API 25) Launcher ready: %zu APK(s) discovered",
              android_runtime_apk_count(rt));
 
-    if (launch_apk_arg) {
+    if (launch_pkg_arg) {
+        log_line("[Host] Auto-launching package/URI from CLI: %s", launch_pkg_arg);
+        (void)android_runtime_launch_package(rt, launch_pkg_arg);
+    } else if (launch_apk_arg) {
         log_line("[Host] Auto-launching APK from CLI: %s", launch_apk_arg);
         (void)android_runtime_launch_apk(rt, launch_apk_arg);
     }
@@ -327,6 +429,28 @@ int main(int argc, char **argv) {
                     pointer_down = 0;
                 } else if (code == NAVIGATOR_WINDOW_ACTIVE) {
                     active = 1;
+                } else if (code == NAVIGATOR_INVOKE_TARGET) {
+                    const navigator_invoke_invocation_t *inv =
+                        navigator_invoke_event_get_invocation(ev);
+                    if (inv) {
+                        const char *inv_action = navigator_invoke_invocation_get_action(inv);
+                        const char *inv_uri = navigator_invoke_invocation_get_uri(inv);
+                        const char *inv_target = navigator_invoke_invocation_get_target(inv);
+                        const char *inv_type = navigator_invoke_invocation_get_type(inv);
+                        log_line("[Host/Invoke] NAVIGATOR_INVOKE_TARGET target=%s action=%s type=%s uri=%s",
+                                 inv_target ? inv_target : "(null)",
+                                 inv_action ? inv_action : "(null)",
+                                 inv_type ? inv_type : "(null)",
+                                 inv_uri ? inv_uri : "(null)");
+                        if (inv_uri && inv_uri[0]) {
+                            int lrc = android_runtime_launch_package(rt, inv_uri);
+                            log_line("[Host/Invoke] android_runtime_launch_package('%s') -> %d",
+                                     inv_uri, lrc);
+                            active = 1;
+                        }
+                    } else {
+                        log_line("[Host/Invoke] NAVIGATOR_INVOKE_TARGET received with NULL invocation");
+                    }
                 }
             } else if (domain == screen_get_domain()) {
                 screen_event_t sev = screen_event_get_event(ev);

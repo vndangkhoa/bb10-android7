@@ -19,6 +19,17 @@
     <permission>access_shared</permission>
     <permission>access_internet</permission>
 
+    <invoke-target id="net.vndns.bb10android7.launch">
+        <invoke-target-name>BB10 Android 7 Launcher</invoke-target-name>
+        <type>APPLICATION</type>
+        <filter>
+            <action>bb.action.OPEN</action>
+            <action>bb.action.VIEW</action>
+            <mime-type>*</mime-type>
+            <property var="uris" value="bb10a7://,http://bb10a7.local/"/>
+        </filter>
+    </invoke-target>
+
     <env var="LD_LIBRARY_PATH" value="app/native/lib:/usr/lib/qt4/lib"/>
     <asset path="build/qnx-x86/bb10-android7-host" entry="true" type="Qnx/Elf">bb10-android7-host</asset>
     <asset path="dist/libguest_android7_x86.so">assets/libguest_android7.so</asset>

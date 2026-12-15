@@ -26,6 +26,16 @@ typedef enum {
 /* Optional external log sink callback */
 typedef void (*android_runtime_log_fn)(const char *line, void *user_data);
 
+/* Optional platform hook to pin an Android app icon to the BB10 OS Home Screen.
+ * Return 0 on success, non-zero on error (writing a short reason into errbuf). */
+typedef int (*android_pin_homescreen_fn)(const char *icon_path,
+                                         const char *app_label,
+                                         const char *pkg_name,
+                                         const char *apk_path,
+                                         char *errbuf,
+                                         size_t errsz,
+                                         void *user_data);
+
 typedef struct {
     int headless; /* Non-zero disables GLES2 gl_presenter_t (for headless unit tests) */
     int m2a_ok;
@@ -34,10 +44,14 @@ typedef struct {
     const char *m2a_detail;
     const char *prefs_dir;       /* NULL -> defaults to "data/prefs" */
     const char *native_cache_dir;/* NULL -> defaults to "data/native_cache" */
+    const char *installed_dir;   /* NULL -> defaults to "data/installed" */
+    const char *icons_dir;       /* NULL -> QNX shared/misc/bb10a7_icons or "data/icons" */
     const char *extra_apk_dirs[4];
     size_t extra_apk_dir_count;
     android_runtime_log_fn log_fn;
     void *log_user_data;
+    android_pin_homescreen_fn pin_to_homescreen;
+    void *pin_user_data;
 } android_runtime_config_t;
 
 /* --- Top-Level Runtime API (consumed by src/shell/main.c) --- */
@@ -84,6 +98,35 @@ void android_runtime_tick_and_render(android_runtime_t *rt);
  * Returns 0 on success, negative on error (error shown via Toast and logged).
  */
 int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path);
+
+/**
+ * Install an APK into persistent storage, extract/generate its PNG icon,
+ * pin it to the BB10 Home Screen (via cfg->pin_to_homescreen), refresh the catalog,
+ * and optionally launch it full-screen when launch_after != 0.
+ * Returns 0 on success, negative on error.
+ */
+int android_runtime_install_apk(android_runtime_t *rt, const char *apk_path, int launch_after);
+
+/**
+ * Extract/generate the PNG icon for a package (or APK path) and pin it to the
+ * BB10 Home Screen via cfg->pin_to_homescreen.
+ * Returns 0 on success, negative on error.
+ */
+int android_runtime_pin_package(android_runtime_t *rt, const char *pkg_or_apk_path);
+
+/**
+ * Parse a BB10 invocation URI ("bb10a7://launch/<pkg>", "http://bb10a7.local/launch/<pkg>",
+ * "?pkg=<pkg>") or plain package name into out_pkg.
+ * Returns 0 on success, -1 if invalid/empty.
+ */
+int android_runtime_parse_launch_uri(const char *pkg_or_uri, char *out_pkg, size_t out_sz);
+
+/**
+ * Launch an installed/discovered Android app directly full-screen by package name
+ * or BB10 invocation URI (skipping the launcher menu on both cold start and warm resume).
+ * Returns 0 on success, negative on error.
+ */
+int android_runtime_launch_package(android_runtime_t *rt, const char *pkg_or_uri);
 
 /**
  * Rescan configured APK directories and refresh the Launcher app catalog.
@@ -136,6 +179,15 @@ int android_runtime_get_app_card_center(const android_runtime_t *rt,
                                         size_t index,
                                         int *out_x,
                                         int *out_y);
+
+/**
+ * Query the center coordinates of the per-row "PIN" button on installed Launcher card `index`.
+ * Returns 0 on success, -1 if index is out of range or not an installed row.
+ */
+int android_runtime_get_app_pin_center(const android_runtime_t *rt,
+                                       size_t index,
+                                       int *out_x,
+                                       int *out_y);
 
 #ifdef __cplusplus
 }

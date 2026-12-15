@@ -10,6 +10,7 @@
 #include <X11/keysym.h>
 #include <bps/bps.h>
 #include <bps/navigator.h>
+#include <bps/navigator_invoke.h>
 #include <bps/screen.h>
 #include <screen/screen.h>
 #include <zlib.h>
@@ -37,10 +38,18 @@ struct screen_event_emu {
     int key_scan;
 };
 
+struct navigator_invoke_invocation {
+    char target[128];
+    char action[64];
+    char type[64];
+    char uri[512];
+};
+
 struct bps_event_emu {
     int domain;
     unsigned int code;
     struct screen_event_emu screen_ev;
+    struct navigator_invoke_invocation invoke;
 };
 
 typedef struct {
@@ -356,7 +365,63 @@ int navigator_get_domain(void) {
 
 int navigator_request_events(int flags) {
     (void)flags;
+    const char *invoke_uri = getenv("BB10_EMU_INVOKE_URI");
+    if (invoke_uri && invoke_uri[0]) {
+        struct bps_event_emu ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.domain = DOMAIN_NAVIGATOR;
+        ev.code = NAVIGATOR_INVOKE_TARGET;
+        snprintf(ev.invoke.target, sizeof(ev.invoke.target), "net.vndns.bb10android7.launch");
+        snprintf(ev.invoke.action, sizeof(ev.invoke.action), "bb.action.OPEN");
+        snprintf(ev.invoke.type, sizeof(ev.invoke.type), "*");
+        snprintf(ev.invoke.uri, sizeof(ev.invoke.uri), "%s", invoke_uri);
+        queue_push(&ev);
+    }
     return BPS_SUCCESS;
+}
+
+void bps_free(void *ptr) {
+    free(ptr);
+}
+
+int navigator_add_uri(const char *icon_path,
+                      const char *icon_label,
+                      const char *default_category,
+                      const char *url,
+                      char **err) {
+    if (err) *err = NULL;
+    if (!icon_path || !icon_label || !default_category || !url) {
+        if (err) {
+            *err = strdup("navigator_add_uri: NULL argument");
+        }
+        return BPS_FAILURE;
+    }
+    fprintf(stderr, "[Emu/Navigator] navigator_add_uri(icon='%s', label='%s', cat='%s', url='%s') -> OK\n",
+            icon_path, icon_label, default_category, url);
+    return BPS_SUCCESS;
+}
+
+const navigator_invoke_invocation_t *navigator_invoke_event_get_invocation(bps_event_t *event) {
+    if (!event || event->domain != DOMAIN_NAVIGATOR || event->code != NAVIGATOR_INVOKE_TARGET) {
+        return NULL;
+    }
+    return &event->invoke;
+}
+
+const char *navigator_invoke_invocation_get_action(const navigator_invoke_invocation_t *invocation) {
+    return invocation ? invocation->action : NULL;
+}
+
+const char *navigator_invoke_invocation_get_uri(const navigator_invoke_invocation_t *invocation) {
+    return invocation ? invocation->uri : NULL;
+}
+
+const char *navigator_invoke_invocation_get_target(const navigator_invoke_invocation_t *invocation) {
+    return invocation ? invocation->target : NULL;
+}
+
+const char *navigator_invoke_invocation_get_type(const navigator_invoke_invocation_t *invocation) {
+    return invocation ? invocation->type : NULL;
 }
 
 int screen_get_domain(void) {

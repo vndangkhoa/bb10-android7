@@ -15,6 +15,7 @@ void bps_shutdown(void);
 int bps_get_event(bps_event_t **event, int timeout_ms);
 int bps_event_get_domain(bps_event_t *event);
 unsigned int bps_event_get_code(bps_event_t *event);
+void bps_free(void *ptr);
 
 #ifdef __cplusplus
 }

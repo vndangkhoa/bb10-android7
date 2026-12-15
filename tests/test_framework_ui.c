@@ -778,12 +778,166 @@ static void test_optional_real_third_party_apks(void) {
     }
 }
 
+typedef struct {
+    int calls;
+    char last_icon[512];
+    char last_label[128];
+    char last_pkg[256];
+    char last_apk[512];
+} mock_pin_state_t;
+
+static int mock_pin_to_homescreen(const char *icon_path,
+                                  const char *app_label,
+                                  const char *pkg_name,
+                                  const char *apk_path,
+                                  char *errbuf,
+                                  size_t errsz,
+                                  void *user_data) {
+    (void)errbuf;
+    (void)errsz;
+    mock_pin_state_t *st = (mock_pin_state_t *)user_data;
+    if (!st) return -1;
+    st->calls++;
+    snprintf(st->last_icon, sizeof(st->last_icon), "%s", icon_path ? icon_path : "");
+    snprintf(st->last_label, sizeof(st->last_label), "%s", app_label ? app_label : "");
+    snprintf(st->last_pkg, sizeof(st->last_pkg), "%s", pkg_name ? pkg_name : "");
+    snprintf(st->last_apk, sizeof(st->last_apk), "%s", apk_path ? apk_path : "");
+    return 0;
+}
+
+static void assert_png_file_size(const char *path, int expect_w, int expect_h) {
+    FILE *fp = fopen(path, "rb");
+    assert(fp != NULL);
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    assert(sz > 24);
+    fseek(fp, 0, SEEK_SET);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(buf != NULL);
+    assert(fread(buf, 1, (size_t)sz, fp) == (size_t)sz);
+    fclose(fp);
+    android_bitmap_t *bmp = abitmap_decode_bytes(buf, (size_t)sz, 1);
+    free(buf);
+    assert(bmp != NULL);
+    assert(abitmap_get_width(bmp) == expect_w);
+    assert(abitmap_get_height(bmp) == expect_h);
+    abitmap_free(bmp);
+}
+
+static void test_homescreen_shortcuts_and_direct_launch(void) {
+    /* 1. URI parsing tests */
+    char pkg[256];
+    assert(android_runtime_parse_launch_uri("bb10a7://launch/com.facebook.lite", pkg, sizeof(pkg)) == 0);
+    assert(strcmp(pkg, "com.facebook.lite") == 0);
+    assert(android_runtime_parse_launch_uri("http://bb10a7.local/launch/com.facebook.lite", pkg, sizeof(pkg)) == 0);
+    assert(strcmp(pkg, "com.facebook.lite") == 0);
+    assert(android_runtime_parse_launch_uri("https://bb10a7.local/launch/com.bb10.android7.demo?src=home", pkg, sizeof(pkg)) == 0);
+    assert(strcmp(pkg, "com.bb10.android7.demo") == 0);
+    assert(android_runtime_parse_launch_uri("bb10a7://open?pkg=com.bb10.android7.notes&from=icon", pkg, sizeof(pkg)) == 0);
+    assert(strcmp(pkg, "com.bb10.android7.notes") == 0);
+    assert(android_runtime_parse_launch_uri("com.bb10.android7.demo", pkg, sizeof(pkg)) == 0);
+    assert(strcmp(pkg, "com.bb10.android7.demo") == 0);
+    assert(android_runtime_parse_launch_uri("", pkg, sizeof(pkg)) != 0);
+    assert(android_runtime_parse_launch_uri("bb10a7://launch/../etc/passwd", pkg, sizeof(pkg)) != 0);
+
+    /* 2. Per-row PIN pill (monogram fallback PNG) + Right ActionSet Pin + Direct URI Launch */
+    mock_pin_state_t pin_st;
+    memset(&pin_st, 0, sizeof(pin_st));
+
+    const char *inst_dir = "/tmp/bb10_test_hs_installed";
+    const char *icon_dir = "/tmp/bb10_test_hs_icons";
+    remove("/tmp/bb10_test_hs_installed/installed_apps.ini");
+    remove("/tmp/bb10_test_hs_installed/com.facebook.lite.apk");
+    remove("/tmp/bb10_test_hs_installed/com.bb10.android7.demo.apk");
+    remove("/tmp/bb10_test_hs_icons/com.bb10.android7.demo.png");
+    remove("/tmp/bb10_test_hs_icons/com.bb10.android7.notes.png");
+    remove("/tmp/bb10_test_hs_icons/com.facebook.lite.png");
+
+    android_runtime_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.headless = 1;
+    cfg.prefs_dir = "/tmp/bb10_test_hs_prefs";
+    cfg.installed_dir = inst_dir;
+    cfg.icons_dir = icon_dir;
+    cfg.pin_to_homescreen = mock_pin_to_homescreen;
+    cfg.pin_user_data = &pin_st;
+
+    android_runtime_t *rt = android_runtime_create(1440, 1440, &cfg);
+    assert(rt != NULL);
+    assert(android_runtime_apk_count(rt) >= 2);
+
+    /* Tap per-row PIN pill on first installed app (Android 7.1.2 Demo) */
+    int px = 0, py = 0;
+    assert(android_runtime_get_app_pin_center(rt, 0, &px, &py) == 0);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, px, py);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   px, py);
+    assert(pin_st.calls == 1);
+    assert(strcmp(pin_st.last_pkg, "com.bb10.android7.demo") == 0);
+    assert_png_file_size(pin_st.last_icon, 144, 144);
+    assert(rt->activity_count == 0); /* Tapping PIN must NOT launch the app */
+
+    /* Direct full-screen launch via bb10a7:// URI */
+    assert(android_runtime_launch_package(rt, "bb10a7://launch/com.bb10.android7.notes") == 0);
+    assert(android_runtime_activity_depth(rt) == 1);
+    assert(rt->screen_mode == ASCREEN_ACTIVITY);
+    assert(strcmp(afr_top_activity(rt)->package_name, "com.bb10.android7.notes") == 0);
+
+    /* Open Right ActionSet Menu and tap Item 3 ("Pin to Home Screen") while inside BB10 Notes */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 1328, 1376);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   1328, 1376);
+    assert(rt->drawer_mode == ADRAWER_RIGHT);
+    /* Item 3 center in 1440p (s=2): row_y0=112, row_h=124 -> item 3 y=[484..608], mid=546 */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 1200, 546);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   1200, 546);
+    assert(rt->drawer_mode == ADRAWER_NONE);
+    assert(pin_st.calls == 2);
+    assert(strcmp(pin_st.last_pkg, "com.bb10.android7.notes") == 0);
+    assert_png_file_size(pin_st.last_icon, 144, 144);
+
+    /* Warm resume switch via http://bb10a7.local/launch/<pkg> */
+    assert(android_runtime_launch_package(rt, "http://bb10a7.local/launch/com.bb10.android7.demo") == 0);
+    assert(android_runtime_activity_depth(rt) == 1);
+    assert(strcmp(afr_top_activity(rt)->package_name, "com.bb10.android7.demo") == 0);
+
+    /* 3. Persistent install + real APK icon extraction (Facebook Lite if present, else sample APK) */
+    const char *dir = getenv("BB10_REAL_APK_DIR");
+    if (!dir || !*dir) dir = "simulator/apks";
+    char fblite_path[512];
+    snprintf(fblite_path, sizeof(fblite_path), "%s/facebook-lite.apk", dir);
+    const char *inst_src = test_file_exists(fblite_path) ? fblite_path : "dist/sample-api25-app.apk";
+    const char *expect_pkg = test_file_exists(fblite_path) ? "com.facebook.lite" : "com.bb10.android7.demo";
+
+    int calls_before = pin_st.calls;
+    assert(android_runtime_install_apk(rt, inst_src, 1) == 0);
+    assert(pin_st.calls == calls_before + 1);
+    assert(strcmp(pin_st.last_pkg, expect_pkg) == 0);
+    assert_png_file_size(pin_st.last_icon, 144, 144);
+    assert(rt->screen_mode == ASCREEN_ACTIVITY);
+    assert(strcmp(afr_top_activity(rt)->package_name, expect_pkg) == 0);
+
+    /* Verify persistent copy & cold-start direct launch on a brand-new runtime instance */
+    android_runtime_destroy(rt);
+    android_runtime_t *rt_cold = android_runtime_create(1440, 1440, &cfg);
+    assert(rt_cold != NULL);
+    char cold_uri[320];
+    snprintf(cold_uri, sizeof(cold_uri), "bb10a7://launch/%s", expect_pkg);
+    assert(android_runtime_launch_package(rt_cold, cold_uri) == 0);
+    assert(android_runtime_activity_depth(rt_cold) == 1);
+    assert(rt_cold->screen_mode == ASCREEN_ACTIVITY);
+    assert(strcmp(afr_top_activity(rt_cold)->package_name, expect_pkg) == 0);
+    android_runtime_destroy(rt_cold);
+
+    printf("[PASS] test_homescreen_shortcuts_and_direct_launch (pin=%d, pkg=%s)\n",
+           pin_st.calls, expect_pkg);
+}
+
 int main(void) {
     test_canvas_and_font();
     test_prefs_looper_and_m5();
     test_views_launcher_keyboard_and_backstack();
     test_table_layout_weights_and_compound_widgets();
     test_surface_canvas_bitmap_png_jpeg_and_motion();
+    test_homescreen_shortcuts_and_direct_launch();
     test_optional_real_third_party_apks();
     printf("ALL FRAMEWORK UI TESTS PASSED\n");
     return 0;
