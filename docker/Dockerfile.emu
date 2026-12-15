@@ -1,0 +1,25 @@
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV LIBGL_ALWAYS_SOFTWARE=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    libc6-dev \
+    gcc-arm-linux-gnueabi \
+    libc6-dev-armel-cross \
+    qemu-user \
+    xvfb \
+    xauth \
+    libegl-dev \
+    libgles-dev \
+    libx11-dev \
+    libgl1-mesa-dri \
+    zlib1g-dev \
+    python3 \
+    unzip \
+    binutils \
+    ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work

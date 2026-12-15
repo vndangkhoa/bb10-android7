@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "bionic_loader.h"
 
 #include <errno.h>
@@ -11,11 +15,14 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef __QNXNTO__
+#if defined(__QNXNTO__) || (defined(__linux__) && (defined(__arm__) || defined(__i386__)))
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#define BIONIC_REAL_SHIMS 1
+#else
+#define BIONIC_REAL_SHIMS 0
 #endif
 
 static bionic_log_sink_fn g_log_sink = NULL;
@@ -29,7 +36,7 @@ typedef struct {
     void *addr;
 } bionic_shim_entry_t;
 
-#ifdef __QNXNTO__
+#if BIONIC_REAL_SHIMS
 
 /* --- Runtime / Errno / Stack Protector --- */
 
@@ -133,8 +140,13 @@ static void *shim_mmap(void *addr, size_t len, int prot, int flags, int fd, off_
     if (flags & 0x02) qflags |= MAP_PRIVATE;
     if (flags & 0x10) qflags |= MAP_FIXED;
     if (flags & 0x20) {
+#ifdef __QNXNTO__
         qflags |= MAP_ANON;
         fd = NOFD;
+#else
+        qflags |= MAP_ANONYMOUS;
+        fd = -1;
+#endif
         offset = 0;
     }
     return mmap(addr, len, qprot, qflags, fd, offset);
@@ -601,7 +613,7 @@ static int g_host_dummy = 0;
 #define SHIM_FN(fn) ((void *)&g_host_dummy)
 #define SHIM_DATA(sym) ((void *)&g_host_dummy)
 
-#endif /* __QNXNTO__ */
+#endif /* BIONIC_REAL_SHIMS */
 
 static const bionic_shim_entry_t g_shims[] = {
     /* Bionic runtime */

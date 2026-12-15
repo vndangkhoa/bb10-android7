@@ -41,9 +41,36 @@ Run the full build and host verification suite:
 
 Outputs in `dist/`:
 - `dist/libguest_android7.so` — Real Android 7 (API 24) `armeabi-v7a` guest shared library
+- `dist/libguest_android7_x86.so` — Real Android 7 (API 24) `x86` guest shared library
 - `dist/bionic_loader_test` — Standalone QNX ARMv7 CLI test binary
 - `dist/bb10-android7-host` — Native Passport `libscreen`/BPS/GLES2 binary
-- `dist/bb10-android7-m1.bar` — Unsigned/devMode `.bar` package for BlackBerry Passport
+- `dist/bb10-android7-m1.bar` — Unsigned/devMode `.bar` package for BlackBerry Passport (`armle-v7`)
+- `dist/bb10-android7-m1-x86.bar` — Unsigned/devMode `.bar` package for BlackBerry 10 Simulator (`x86`)
+
+## Emulator Testing (No Hardware Required)
+
+### Option 1: Built-in Docker Passport `.bar` Emulator (`qemu-arm` + Mesa GLES2)
+
+```bash
+python3 scripts/passport-emu.py setup
+python3 scripts/passport-emu.py verify dist/bb10-android7-m1.bar
+```
+
+`verify` unpacks the `.bar`, checks every SHA-512 asset digest in `META-INF/MANIFEST.MF`, runs `libguest_android7.so` through the real ARMv7 Bionic loader under `qemu-arm`, and launches the GLES2 UI under headless `Xvfb` to capture `emulator-screenshots/m1_startup.png`, `emulator-screenshots/m1_touch_key.png`, and `emulator-screenshots/bb10-android7.log`.
+
+To launch an interactive Passport window on your local X11 `DISPLAY` (click + type directly):
+
+```bash
+python3 scripts/passport-emu.py start --gui dist/bb10-android7-m1.bar
+```
+
+### Option 2: Official BlackBerry 10.3.1 Simulator (VMware Player / Workstation)
+
+1. Download the **BlackBerry 10.3.1 Simulator** (`BlackBerry10Simulator-Installer-BB10_3_1-2558-Linux-201503060031.bin`, `.exe`, or `.dmg`) from [archive.lunar-project.org/BlackBerry 10/Simulators](https://archive.lunar-project.org/BlackBerry%2010/Simulators/) and boot it in VMware with 3D graphics acceleration enabled.
+2. Deploy and launch the x86 `.bar` directly over the network:
+   ```bash
+   ./scripts/bb10-sim-deploy.sh <SIMULATOR_IP> dist/bb10-android7-m1-x86.bar
+   ```
 
 ## Testing on BlackBerry Passport
 

@@ -52,7 +52,10 @@ int guest_run_selftest(char *out_buf, size_t out_sz) {
     }
 
     /* 3. Math (libm) */
-    float mval = sqrtf(sinf(0.5f) * sinf(0.5f) + cosf(0.5f) * cosf(0.5f));
+    volatile float angle = 0.5f;
+    float s = sinf(angle);
+    float c = cosf(angle);
+    float mval = sqrtf(s * s + c * c);
     if (fabsf(mval - 1.0f) > 0.001f) fail_mask |= (1 << 2);
 
     /* 4. Bionic errno */

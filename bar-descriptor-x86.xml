@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<qnx xmlns="http://www.qnx.com/schemas/application/1.0">
+    <id>net.vndns.bb10android7</id>
+    <name>BB10 Android 7</name>
+    <versionNumber>0.1.0</versionNumber>
+    <description>Clean-room Android 7.1.2 compatibility runtime for BlackBerry 10 Simulator (x86)</description>
+    <author>kv-bb</author>
+
+    <initialWindow>
+        <autoOrients>false</autoOrients>
+        <systemChrome>none</systemChrome>
+    </initialWindow>
+
+    <icon>
+        <image>assets/icon.png</image>
+    </icon>
+
+    <action system="true">run_native</action>
+    <permission>access_shared</permission>
+
+    <env var="LD_LIBRARY_PATH" value="app/native/lib:/usr/lib/qt4/lib"/>
+    <asset path="build/qnx-x86/bb10-android7-host" entry="true" type="Qnx/Elf">bb10-android7-host</asset>
+    <asset path="dist/libguest_android7_x86.so">assets/libguest_android7.so</asset>
+    <asset path="assets/icon.png">assets/icon.png</asset>
+</qnx>
