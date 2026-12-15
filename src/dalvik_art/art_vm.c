@@ -1,0 +1,1795 @@
+#include "art_internal.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define ART_MAX_CALL_DEPTH 128
+
+typedef struct {
+    uint32_t u;
+    art_object_t *o;
+} art_reg_t;
+
+static inline int32_t reg_i32(const art_reg_t *r) { return (int32_t)r->u; }
+static inline void reg_set_i32(art_reg_t *r, int32_t v) { r->u = (uint32_t)v; r->o = NULL; }
+static inline float reg_f32(const art_reg_t *r) { float f; memcpy(&f, &r->u, 4); return f; }
+static inline void reg_set_f32(art_reg_t *r, float f) { memcpy(&r->u, &f, 4); r->o = NULL; }
+static inline int64_t reg_i64(const art_reg_t *regs, uint32_t idx) {
+    uint64_t lo = (uint64_t)regs[idx].u;
+    uint64_t hi = (uint64_t)regs[idx + 1].u;
+    return (int64_t)(lo | (hi << 32));
+}
+static inline void reg_set_i64(art_reg_t *regs, uint32_t idx, int64_t v) {
+    uint64_t uv = (uint64_t)v;
+    regs[idx].u = (uint32_t)(uv & 0xFFFFFFFFULL);
+    regs[idx].o = NULL;
+    regs[idx + 1].u = (uint32_t)(uv >> 32);
+    regs[idx + 1].o = NULL;
+}
+static inline double reg_f64(const art_reg_t *regs, uint32_t idx) {
+    uint64_t uv = (uint64_t)reg_i64(regs, idx);
+    double d;
+    memcpy(&d, &uv, 8);
+    return d;
+}
+static inline void reg_set_f64(art_reg_t *regs, uint32_t idx, double d) {
+    uint64_t uv;
+    memcpy(&uv, &d, 8);
+    reg_set_i64(regs, idx, (int64_t)uv);
+}
+static inline void reg_set_obj(art_reg_t *r, art_object_t *o) { r->u = 0; r->o = o; }
+
+static inline uint16_t insn_u16(const uint16_t *insns, uint32_t idx) {
+    const uint8_t *p = (const uint8_t *)(insns + idx);
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline int16_t insn_s16(const uint16_t *insns, uint32_t idx) {
+    return (int16_t)insn_u16(insns, idx);
+}
+
+static inline uint32_t insn_u32(const uint16_t *insns, uint32_t idx) {
+    return (uint32_t)insn_u16(insns, idx) | ((uint32_t)insn_u16(insns, idx + 1) << 16);
+}
+
+static inline int32_t insn_s32(const uint16_t *insns, uint32_t idx) {
+    return (int32_t)insn_u32(insns, idx);
+}
+
+static inline uint64_t insn_u64(const uint16_t *insns, uint32_t idx) {
+    return (uint64_t)insn_u32(insns, idx) | ((uint64_t)insn_u32(insns, idx + 2) << 32);
+}
+
+void art_normalize_class_desc(const char *in, char *out, size_t out_sz) {
+    if (!in || !*in || out_sz < 2) {
+        if (out && out_sz > 0) out[0] = '\0';
+        return;
+    }
+    if (in[0] == '[' || (in[0] == 'L' && in[strlen(in) - 1] == ';') || strlen(in) == 1) {
+        snprintf(out, out_sz, "%s", in);
+        return;
+    }
+    size_t pos = 0;
+    out[pos++] = 'L';
+    for (size_t i = 0; in[i] && pos + 2 < out_sz; i++) {
+        out[pos++] = (in[i] == '.') ? '/' : in[i];
+    }
+    out[pos++] = ';';
+    out[pos] = '\0';
+}
+
+void art_vm_set_error(art_vm_t *vm, const char *fmt, ...) {
+    if (!vm || !fmt) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(vm->last_error, sizeof(vm->last_error), fmt, ap);
+    va_end(ap);
+}
+
+const char *art_vm_last_error(const art_vm_t *vm) {
+    return vm ? vm->last_error : "";
+}
+
+art_object_t *art_vm_get_exception(const art_vm_t *vm) {
+    return vm ? vm->pending_exception : NULL;
+}
+
+void art_vm_clear_exception(art_vm_t *vm) {
+    if (vm) vm->pending_exception = NULL;
+}
+
+void art_vm_throw(art_vm_t *vm, const char *exc_class_desc, const char *msg) {
+    if (!vm) return;
+    art_object_t *exc = art_vm_new_object(vm, exc_class_desc ? exc_class_desc : "Ljava/lang/RuntimeException;");
+    if (exc && msg) {
+        art_obj_set_field(exc, "detailMessage", art_val_obj(art_vm_new_string(vm, msg)));
+    }
+    vm->pending_exception = exc;
+    art_vm_set_error(vm, "%s: %s", exc_class_desc ? exc_class_desc : "Exception", msg ? msg : "");
+}
+
+/* --- Heap Object Management --- */
+
+static art_object_t *vm_alloc_object(art_vm_t *vm) {
+    if (!vm) return NULL;
+    art_object_t *obj = (art_object_t *)calloc(1, sizeof(art_object_t));
+    if (!obj) return NULL;
+    if (vm->obj_count >= vm->obj_cap) {
+        size_t ncap = vm->obj_cap ? vm->obj_cap * 2 : 128;
+        art_object_t **no = (art_object_t **)realloc(vm->objects, ncap * sizeof(art_object_t *));
+        if (!no) {
+            free(obj);
+            return NULL;
+        }
+        vm->objects = no;
+        vm->obj_cap = ncap;
+    }
+    vm->objects[vm->obj_count++] = obj;
+    return obj;
+}
+
+static void free_object(art_object_t *obj) {
+    if (!obj) return;
+    free(obj->str_buf);
+    free(obj->array_data);
+    free(obj->fields);
+    if (obj->map_keys) {
+        for (size_t i = 0; i < obj->map_count; i++) {
+            free(obj->map_keys[i]);
+        }
+        free(obj->map_keys);
+    }
+    free(obj->map_vals);
+    free(obj);
+}
+
+art_object_t *art_vm_new_string(art_vm_t *vm, const char *utf8) {
+    art_object_t *obj = vm_alloc_object(vm);
+    if (!obj) return NULL;
+    obj->kind = ART_OBJ_STRING;
+    snprintf(obj->class_desc, sizeof(obj->class_desc), "Ljava/lang/String;");
+    const char *s = utf8 ? utf8 : "";
+    size_t len = strlen(s);
+    obj->str_buf = (char *)malloc(len + 1);
+    if (obj->str_buf) {
+        memcpy(obj->str_buf, s, len + 1);
+        obj->str_len = len;
+        obj->str_cap = len + 1;
+    }
+    return obj;
+}
+
+const char *art_obj_get_string(const art_object_t *obj) {
+    if (!obj) return NULL;
+    if (obj->str_buf) return obj->str_buf;
+    for (size_t i = 0; i < obj->field_count; i++) {
+        if (strcmp(obj->fields[i].name, "__text") == 0 &&
+            obj->fields[i].val.kind == ART_VAL_OBJECT &&
+            obj->fields[i].val.v.l &&
+            obj->fields[i].val.v.l->str_buf) {
+            return obj->fields[i].val.v.l->str_buf;
+        }
+    }
+    return NULL;
+}
+
+const char *art_obj_get_class_desc(const art_object_t *obj) {
+    return obj ? obj->class_desc : NULL;
+}
+
+art_object_t *art_vm_new_object(art_vm_t *vm, const char *class_name) {
+    art_object_t *obj = vm_alloc_object(vm);
+    if (!obj) return NULL;
+    obj->kind = ART_OBJ_INSTANCE;
+    art_normalize_class_desc(class_name ? class_name : "Ljava/lang/Object;",
+                             obj->class_desc, sizeof(obj->class_desc));
+    if (strcmp(obj->class_desc, "Ljava/lang/StringBuilder;") == 0 ||
+        strcmp(obj->class_desc, "Ljava/lang/StringBuffer;") == 0) {
+        obj->str_cap = 64;
+        obj->str_buf = (char *)calloc(1, obj->str_cap);
+        obj->str_len = 0;
+    }
+    return obj;
+}
+
+void art_obj_set_peer(art_object_t *obj, void *peer) {
+    if (obj) obj->native_peer = peer;
+}
+
+void *art_obj_get_peer(const art_object_t *obj) {
+    return obj ? obj->native_peer : NULL;
+}
+
+int art_obj_set_field(art_object_t *obj, const char *name, art_value_t val) {
+    if (!obj || !name) return -1;
+    for (size_t i = 0; i < obj->field_count; i++) {
+        if (strcmp(obj->fields[i].name, name) == 0) {
+            obj->fields[i].val = val;
+            return 0;
+        }
+    }
+    if (obj->field_count >= obj->field_cap) {
+        size_t ncap = obj->field_cap ? obj->field_cap * 2 : 8;
+        art_field_slot_t *nf = (art_field_slot_t *)realloc(obj->fields, ncap * sizeof(art_field_slot_t));
+        if (!nf) return -1;
+        obj->fields = nf;
+        obj->field_cap = ncap;
+    }
+    art_field_slot_t *slot = &obj->fields[obj->field_count++];
+    snprintf(slot->name, sizeof(slot->name), "%s", name);
+    slot->val = val;
+    return 0;
+}
+
+int art_obj_get_field(const art_object_t *obj, const char *name, art_value_t *out_val) {
+    if (!obj || !name || !out_val) return -1;
+    for (size_t i = 0; i < obj->field_count; i++) {
+        if (strcmp(obj->fields[i].name, name) == 0) {
+            *out_val = obj->fields[i].val;
+            return 0;
+        }
+    }
+    *out_val = art_val_int(0);
+    return -1;
+}
+
+art_object_t *art_vm_new_array(art_vm_t *vm, const char *elem_desc, int32_t length) {
+    if (!vm || length < 0) return NULL;
+    art_object_t *arr = vm_alloc_object(vm);
+    if (!arr) return NULL;
+    arr->kind = ART_OBJ_ARRAY;
+    if (elem_desc && elem_desc[0] == '[') {
+        snprintf(arr->class_desc, sizeof(arr->class_desc), "%s", elem_desc);
+        snprintf(arr->elem_desc, sizeof(arr->elem_desc), "%s", elem_desc + 1);
+    } else {
+        const char *ed = elem_desc ? elem_desc : "I";
+        snprintf(arr->class_desc, sizeof(arr->class_desc), "[%s", ed);
+        snprintf(arr->elem_desc, sizeof(arr->elem_desc), "%s", ed);
+    }
+    arr->array_len = length;
+    arr->array_data = (art_value_t *)calloc((size_t)(length > 0 ? length : 1), sizeof(art_value_t));
+    if (!arr->array_data) return NULL;
+    char et = arr->elem_desc[0];
+    art_value_t def = art_val_int(0);
+    if (et == 'J') def = art_val_long(0);
+    else if (et == 'F') def = art_val_float(0.0f);
+    else if (et == 'D') def = art_val_double(0.0);
+    else if (et == 'L' || et == '[') def = art_val_obj(NULL);
+    for (int32_t i = 0; i < length; i++) {
+        arr->array_data[i] = def;
+    }
+    return arr;
+}
+
+int32_t art_array_length(const art_object_t *arr) {
+    if (!arr || arr->kind != ART_OBJ_ARRAY) return -1;
+    return arr->array_len;
+}
+
+int art_array_get(const art_object_t *arr, int32_t idx, art_value_t *out_val) {
+    if (!arr || arr->kind != ART_OBJ_ARRAY || !out_val || idx < 0 || idx >= arr->array_len) {
+        return -1;
+    }
+    *out_val = arr->array_data[idx];
+    return 0;
+}
+
+int art_array_set(art_object_t *arr, int32_t idx, art_value_t val) {
+    if (!arr || arr->kind != ART_OBJ_ARRAY || idx < 0 || idx >= arr->array_len) {
+        return -1;
+    }
+    arr->array_data[idx] = val;
+    return 0;
+}
+
+/* --- VM Lifecycle --- */
+
+art_vm_t *art_vm_create(void) {
+    art_vm_t *vm = (art_vm_t *)calloc(1, sizeof(art_vm_t));
+    if (!vm) return NULL;
+    art_libcore_init(vm);
+    art_jni_init(vm);
+    return vm;
+}
+
+void art_vm_destroy(art_vm_t *vm) {
+    if (!vm) return;
+    art_jni_destroy(vm);
+    for (size_t i = 0; i < vm->dex_count; i++) {
+        dex_file_free(vm->dex_files[i]);
+    }
+    free(vm->dex_files);
+    for (size_t i = 0; i < vm->obj_count; i++) {
+        free_object(vm->objects[i]);
+    }
+    free(vm->objects);
+    free(vm->statics);
+    free(vm->native_fns);
+    free(vm);
+}
+
+void art_vm_set_bridge(art_vm_t *vm, const art_framework_bridge_t *bridge) {
+    if (!vm) return;
+    if (bridge) {
+        vm->bridge = *bridge;
+        vm->has_bridge = 1;
+    } else {
+        memset(&vm->bridge, 0, sizeof(vm->bridge));
+        vm->has_bridge = 0;
+    }
+}
+
+void art_vm_set_native_lib_dir(art_vm_t *vm, const char *dir) {
+    if (!vm) return;
+    snprintf(vm->native_lib_dir, sizeof(vm->native_lib_dir), "%s", dir ? dir : "");
+}
+
+int art_vm_load_dex(art_vm_t *vm, const uint8_t *dex_data, size_t dex_size,
+                    char *errbuf, size_t errbuf_sz) {
+    if (!vm) return -1;
+    dex_file_t *dex = dex_parse_buffer(dex_data, dex_size, errbuf, errbuf_sz);
+    if (!dex) return -1;
+    if (vm->dex_count >= vm->dex_cap) {
+        size_t ncap = vm->dex_cap ? vm->dex_cap * 2 : 4;
+        dex_file_t **nd = (dex_file_t **)realloc(vm->dex_files, ncap * sizeof(dex_file_t *));
+        if (!nd) {
+            dex_file_free(dex);
+            return -1;
+        }
+        vm->dex_files = nd;
+        vm->dex_cap = ncap;
+    }
+    vm->dex_files[vm->dex_count++] = dex;
+    return 0;
+}
+
+int art_vm_load_apk(art_vm_t *vm, const apk_archive_t *apk,
+                    const char *native_cache_dir,
+                    char *errbuf, size_t errbuf_sz) {
+    if (!vm || !apk) return -1;
+    int dex_cnt = apk_count_dex_files(apk);
+    if (dex_cnt <= 0) {
+        if (errbuf && errbuf_sz > 0) snprintf(errbuf, errbuf_sz, "apk has no classes.dex");
+        return -1;
+    }
+    for (int i = 0; i < dex_cnt; i++) {
+        uint8_t *buf = NULL;
+        size_t sz = 0;
+        if (apk_read_dex_index(apk, i, &buf, &sz) != 0) {
+            if (errbuf && errbuf_sz > 0) snprintf(errbuf, errbuf_sz, "failed to read dex #%d", i);
+            return -1;
+        }
+        int rc = art_vm_load_dex(vm, buf, sz, errbuf, errbuf_sz);
+        free(buf);
+        if (rc != 0) return -1;
+    }
+    if (native_cache_dir && *native_cache_dir) {
+        size_t extracted = 0;
+        if (apk_extract_native_libs(apk, NULL, native_cache_dir, NULL, 0, &extracted) == 0) {
+            art_vm_set_native_lib_dir(vm, native_cache_dir);
+        }
+    }
+    return 0;
+}
+
+size_t art_vm_dex_count(const art_vm_t *vm) {
+    return vm ? vm->dex_count : 0;
+}
+
+size_t art_vm_class_count(const art_vm_t *vm) {
+    if (!vm) return 0;
+    size_t total = 0;
+    for (size_t i = 0; i < vm->dex_count; i++) {
+        total += vm->dex_files[i]->class_count;
+    }
+    return total;
+}
+
+dex_class_def_t *art_vm_find_class_def(art_vm_t *vm, const char *class_desc) {
+    if (!vm || !class_desc) return NULL;
+    char norm[192];
+    art_normalize_class_desc(class_desc, norm, sizeof(norm));
+    for (size_t d = 0; d < vm->dex_count; d++) {
+        dex_file_t *dex = vm->dex_files[d];
+        for (uint32_t c = 0; c < dex->class_count; c++) {
+            if (strcmp(dex->classes[c].class_desc, norm) == 0) {
+                return &dex->classes[c];
+            }
+        }
+    }
+    return NULL;
+}
+
+int art_vm_has_class(const art_vm_t *vm, const char *class_name) {
+    return art_vm_find_class_def((art_vm_t *)vm, class_name) != NULL ? 1 : 0;
+}
+
+static const char *builtin_superclass(const char *desc) {
+    if (strcmp(desc, "Ljava/lang/Object;") == 0) return NULL;
+    if (strcmp(desc, "Landroid/widget/Button;") == 0 ||
+        strcmp(desc, "Landroid/widget/EditText;") == 0) return "Landroid/widget/TextView;";
+    if (strcmp(desc, "Landroid/widget/TextView;") == 0 ||
+        strcmp(desc, "Landroid/widget/LinearLayout;") == 0 ||
+        strcmp(desc, "Landroid/widget/FrameLayout;") == 0 ||
+        strcmp(desc, "Landroid/widget/ScrollView;") == 0 ||
+        strcmp(desc, "Landroid/view/SurfaceView;") == 0 ||
+        strcmp(desc, "Landroid/view/ViewGroup;") == 0) return "Landroid/view/View;";
+    if (strcmp(desc, "Landroid/app/Activity;") == 0) return "Landroid/content/Context;";
+    if (strcmp(desc, "Ljava/lang/UnsatisfiedLinkError;") == 0) return "Ljava/lang/LinkageError;";
+    if (strcmp(desc, "Ljava/lang/LinkageError;") == 0) return "Ljava/lang/Error;";
+    if (strcmp(desc, "Ljava/lang/Error;") == 0 ||
+        strcmp(desc, "Ljava/lang/Exception;") == 0) return "Ljava/lang/Throwable;";
+    if (strcmp(desc, "Ljava/lang/RuntimeException;") == 0) return "Ljava/lang/Exception;";
+    if (strcmp(desc, "Ljava/lang/NullPointerException;") == 0 ||
+        strcmp(desc, "Ljava/lang/ArithmeticException;") == 0 ||
+        strcmp(desc, "Ljava/lang/ArrayIndexOutOfBoundsException;") == 0 ||
+        strcmp(desc, "Ljava/lang/ClassCastException;") == 0 ||
+        strcmp(desc, "Ljava/lang/IllegalArgumentException;") == 0) return "Ljava/lang/RuntimeException;";
+    return "Ljava/lang/Object;";
+}
+
+int art_obj_is_instance_of(art_vm_t *vm, const art_object_t *obj, const char *class_name) {
+    if (!obj || !class_name) return 0;
+    char target[192];
+    art_normalize_class_desc(class_name, target, sizeof(target));
+    if (strcmp(target, "Ljava/lang/Object;") == 0) return 1;
+    if (strcmp(target, "Ljava/lang/CharSequence;") == 0 &&
+        (strcmp(obj->class_desc, "Ljava/lang/String;") == 0 ||
+         strcmp(obj->class_desc, "Ljava/lang/StringBuilder;") == 0)) return 1;
+
+    const char *cur = obj->class_desc;
+    for (int depth = 0; depth < 32 && cur; depth++) {
+        if (strcmp(cur, target) == 0) return 1;
+        dex_class_def_t *cd = art_vm_find_class_def(vm, cur);
+        if (cd) {
+            if (strcmp(cd->super_desc, cur) == 0) break;
+            cur = cd->super_desc;
+        } else {
+            cur = builtin_superclass(cur);
+        }
+    }
+    return 0;
+}
+
+/* --- Static Fields --- */
+
+int art_vm_get_static_field(art_vm_t *vm, const char *class_desc, const char *name, art_value_t *out) {
+    if (!vm || !class_desc || !name || !out) return -1;
+    char norm[192];
+    art_normalize_class_desc(class_desc, norm, sizeof(norm));
+
+    art_vm_ensure_clinit(vm, norm);
+
+    char key[256];
+    snprintf(key, sizeof(key), "%s->%s", norm, name);
+    for (size_t i = 0; i < vm->static_count; i++) {
+        if (strcmp(vm->statics[i].key, key) == 0) {
+            *out = vm->statics[i].val;
+            return 0;
+        }
+    }
+    if (art_libcore_get_static_field(vm, norm, name, out) == 1) {
+        return 0;
+    }
+    *out = art_val_int(0);
+    return -1;
+}
+
+int art_vm_set_static_field(art_vm_t *vm, const char *class_desc, const char *name, art_value_t val) {
+    if (!vm || !class_desc || !name) return -1;
+    char norm[192];
+    art_normalize_class_desc(class_desc, norm, sizeof(norm));
+    char key[256];
+    snprintf(key, sizeof(key), "%s->%s", norm, name);
+
+    for (size_t i = 0; i < vm->static_count; i++) {
+        if (strcmp(vm->statics[i].key, key) == 0) {
+            vm->statics[i].val = val;
+            return 0;
+        }
+    }
+    if (vm->static_count >= vm->static_cap) {
+        size_t ncap = vm->static_cap ? vm->static_cap * 2 : 32;
+        art_static_field_t *ns = (art_static_field_t *)realloc(vm->statics, ncap * sizeof(art_static_field_t));
+        if (!ns) return -1;
+        vm->statics = ns;
+        vm->static_cap = ncap;
+    }
+    snprintf(vm->statics[vm->static_count].key, sizeof(vm->statics[vm->static_count].key), "%s", key);
+    vm->statics[vm->static_count].val = val;
+    vm->static_count++;
+    return 0;
+}
+
+/* --- Method Lookup --- */
+
+static dex_encoded_method_t *find_method_in_class(dex_class_def_t *cls,
+                                                  const char *name,
+                                                  const char *sig) {
+    if (!cls || !name) return NULL;
+    for (size_t i = 0; i < cls->direct_method_count; i++) {
+        dex_encoded_method_t *m = &cls->direct_methods[i];
+        if (m->name && strcmp(m->name, name) == 0 &&
+            (!sig || (m->sig && strcmp(m->sig, sig) == 0))) {
+            return m;
+        }
+    }
+    for (size_t i = 0; i < cls->virtual_method_count; i++) {
+        dex_encoded_method_t *m = &cls->virtual_methods[i];
+        if (m->name && strcmp(m->name, name) == 0 &&
+            (!sig || (m->sig && strcmp(m->sig, sig) == 0))) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+dex_encoded_method_t *art_vm_find_dex_method(art_vm_t *vm, const char *class_desc,
+                                             const char *method_name, const char *method_sig,
+                                             int walk_super) {
+    char cur[192];
+    art_normalize_class_desc(class_desc, cur, sizeof(cur));
+    for (int depth = 0; depth < 32; depth++) {
+        dex_class_def_t *cls = art_vm_find_class_def(vm, cur);
+        if (!cls) return NULL;
+        dex_encoded_method_t *m = find_method_in_class(cls, method_name, method_sig);
+        if (m) return m;
+        if (!walk_super || !cls->super_desc || strcmp(cls->super_desc, cur) == 0) break;
+        snprintf(cur, sizeof(cur), "%s", cls->super_desc);
+    }
+    return NULL;
+}
+
+int art_vm_ensure_clinit(art_vm_t *vm, const char *class_desc) {
+    dex_class_def_t *cls = art_vm_find_class_def(vm, class_desc);
+    if (!cls || cls->clinit_done) return 0;
+    cls->clinit_done = 1;
+    dex_init_static_values(vm, cls);
+    dex_encoded_method_t *clinit = find_method_in_class(cls, "<clinit>", "()V");
+    if (clinit) {
+        art_value_t dummy = art_val_void();
+        art_vm_invoke_resolved(vm, cls->class_desc, "<clinit>", "()V", NULL, NULL, 0, 0, &dummy);
+    }
+    return 0;
+}
+
+/* --- Signature Parameter Unpacking --- */
+
+static int unpack_invoke_args(const char *sig,
+                              const art_reg_t *regs,
+                              const uint16_t *reg_indices,
+                              int reg_word_count,
+                              int is_static,
+                              art_object_t **out_this,
+                              art_value_t *out_args,
+                              int max_args) {
+    int pos = 0;
+    if (!is_static) {
+        if (reg_word_count < 1) return -1;
+        *out_this = regs[reg_indices[0]].o;
+        pos = 1;
+    } else {
+        *out_this = NULL;
+    }
+
+    int argc = 0;
+    if (!sig || sig[0] != '(') return 0;
+    const char *p = sig + 1;
+    while (*p && *p != ')' && argc < max_args) {
+        char c = *p++;
+        if (c == 'J') {
+            if (pos + 1 >= reg_word_count) break;
+            uint64_t lo = (uint64_t)regs[reg_indices[pos]].u;
+            uint64_t hi = (uint64_t)regs[reg_indices[pos + 1]].u;
+            out_args[argc++] = art_val_long((int64_t)(lo | (hi << 32)));
+            pos += 2;
+        } else if (c == 'D') {
+            if (pos + 1 >= reg_word_count) break;
+            uint64_t lo = (uint64_t)regs[reg_indices[pos]].u;
+            uint64_t hi = (uint64_t)regs[reg_indices[pos + 1]].u;
+            uint64_t uv = lo | (hi << 32);
+            double d;
+            memcpy(&d, &uv, 8);
+            out_args[argc++] = art_val_double(d);
+            pos += 2;
+        } else if (c == 'F') {
+            if (pos >= reg_word_count) break;
+            out_args[argc++] = art_val_float(reg_f32(&regs[reg_indices[pos]]));
+            pos += 1;
+        } else if (c == 'L') {
+            while (*p && *p != ';') p++;
+            if (*p == ';') p++;
+            if (pos >= reg_word_count) break;
+            out_args[argc++] = art_val_obj(regs[reg_indices[pos]].o);
+            pos += 1;
+        } else if (c == '[') {
+            while (*p == '[') p++;
+            if (*p == 'L') {
+                while (*p && *p != ';') p++;
+                if (*p == ';') p++;
+            } else if (*p) {
+                p++;
+            }
+            if (pos >= reg_word_count) break;
+            out_args[argc++] = art_val_obj(regs[reg_indices[pos]].o);
+            pos += 1;
+        } else {
+            /* Z, B, S, C, I */
+            if (pos >= reg_word_count) break;
+            out_args[argc++] = art_val_int(reg_i32(&regs[reg_indices[pos]]));
+            pos += 1;
+        }
+    }
+    return argc;
+}
+
+/* --- Dalvik Bytecode Interpreter --- */
+
+static int find_exception_handler(art_vm_t *vm, dex_file_t *dex, const dex_code_item_t *code,
+                                  uint32_t fault_pc, const art_object_t *exc, uint32_t *out_pc) {
+    if (!code || code->tries_size == 0 || !code->tries || !code->handlers) return 0;
+    for (uint16_t i = 0; i < code->tries_size; i++) {
+        uint32_t start = code->tries[i].start_addr;
+        uint32_t end = start + code->tries[i].insn_count;
+        if (fault_pc >= start && fault_pc < end) {
+            uint16_t hoff = code->tries[i].handler_off;
+            for (size_t h = 0; h < code->handler_count; h++) {
+                if (code->handlers[h].offset == hoff) {
+                    const dex_catch_handler_t *ch = &code->handlers[h];
+                    for (size_t k = 0; k < ch->pair_count; k++) {
+                        uint32_t tidx = ch->pairs[k].type_idx;
+                        const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "Ljava/lang/Throwable;";
+                        if (art_obj_is_instance_of(vm, exc, td)) {
+                            *out_pc = ch->pairs[k].addr;
+                            return 1;
+                        }
+                    }
+                    if (ch->has_catch_all) {
+                        *out_pc = ch->catch_all_addr;
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static int exec_dex_method(art_vm_t *vm,
+                           dex_encoded_method_t *method,
+                           art_object_t *this_obj,
+                           const art_value_t *args,
+                           int arg_count,
+                           art_value_t *out_ret) {
+    if (!method || !method->has_code || !method->dex) {
+        art_vm_set_error(vm, "method %s.%s has no bytecode",
+                         method ? method->class_desc : "?",
+                         method ? method->name : "?");
+        return -1;
+    }
+
+    if (vm->call_depth >= ART_MAX_CALL_DEPTH) {
+        art_vm_throw(vm, "Ljava/lang/StackOverflowError;", "max ART call depth exceeded");
+        return -1;
+    }
+
+    dex_file_t *dex = method->dex;
+    const dex_code_item_t *code = &method->code;
+    const uint16_t *insns = code->insns;
+    uint32_t insns_size = code->insns_size;
+    uint16_t reg_count = code->registers_size > 0 ? code->registers_size : 1;
+
+    art_reg_t stack_regs[64];
+    art_reg_t *regs = stack_regs;
+    if (reg_count > 64) {
+        regs = (art_reg_t *)calloc(reg_count, sizeof(art_reg_t));
+        if (!regs) return -1;
+    } else {
+        memset(stack_regs, 0, reg_count * sizeof(art_reg_t));
+    }
+
+    /* Populate incoming arguments into last ins_size registers */
+    int rpos = (int)code->registers_size - (int)code->ins_size;
+    if (rpos < 0) rpos = 0;
+    if ((method->access_flags & ACC_STATIC) == 0 && rpos < reg_count) {
+        reg_set_obj(&regs[rpos++], this_obj);
+    }
+    for (int i = 0; i < arg_count && rpos < reg_count; i++) {
+        switch (args[i].kind) {
+            case ART_VAL_INT:
+                reg_set_i32(&regs[rpos++], args[i].v.i);
+                break;
+            case ART_VAL_FLOAT:
+                reg_set_f32(&regs[rpos++], args[i].v.f);
+                break;
+            case ART_VAL_LONG:
+                if (rpos + 1 < reg_count) reg_set_i64(regs, (uint32_t)rpos, args[i].v.j);
+                rpos += 2;
+                break;
+            case ART_VAL_DOUBLE:
+                if (rpos + 1 < reg_count) reg_set_f64(regs, (uint32_t)rpos, args[i].v.d);
+                rpos += 2;
+                break;
+            case ART_VAL_OBJECT:
+                reg_set_obj(&regs[rpos++], args[i].v.l);
+                break;
+            default:
+                rpos++;
+                break;
+        }
+    }
+
+    vm->call_depth++;
+    art_value_t last_result = art_val_void();
+    art_object_t *caught_exc = NULL;
+    uint32_t pc = 0;
+    int rc = 0;
+    uint32_t step_guard = 0;
+
+    while (pc < insns_size) {
+        if (++step_guard > 2000000U) {
+            art_vm_set_error(vm, "ART interpreter step limit exceeded in %s.%s",
+                             method->class_desc, method->name);
+            rc = -1;
+            break;
+        }
+
+        uint32_t fault_pc = pc;
+        uint16_t inst = insn_u16(insns, pc);
+        uint8_t op = (uint8_t)(inst & 0xFFU);
+
+        switch (op) {
+            case 0x00: /* nop */
+                pc += 1;
+                break;
+
+            /* --- Moves --- */
+            case 0x01: /* move vA, vB */
+            case 0x07: /* move-object vA, vB */ {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                regs[a] = regs[b];
+                pc += 1;
+                break;
+            }
+            case 0x02: /* move/from16 vAA, vBBBB */
+            case 0x08: /* move-object/from16 */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t b = insn_u16(insns, pc + 1);
+                regs[a] = regs[b];
+                pc += 2;
+                break;
+            }
+            case 0x03: /* move/16 vAAAA, vBBBB */
+            case 0x09: /* move-object/16 */ {
+                uint16_t a = insn_u16(insns, pc + 1);
+                uint16_t b = insn_u16(insns, pc + 2);
+                regs[a] = regs[b];
+                pc += 3;
+                break;
+            }
+            case 0x04: /* move-wide vA, vB */ {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                regs[a] = regs[b];
+                regs[a + 1] = regs[b + 1];
+                pc += 1;
+                break;
+            }
+            case 0x05: /* move-wide/from16 */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t b = insn_u16(insns, pc + 1);
+                regs[a] = regs[b];
+                regs[a + 1] = regs[b + 1];
+                pc += 2;
+                break;
+            }
+            case 0x06: /* move-wide/16 */ {
+                uint16_t a = insn_u16(insns, pc + 1);
+                uint16_t b = insn_u16(insns, pc + 2);
+                regs[a] = regs[b];
+                regs[a + 1] = regs[b + 1];
+                pc += 3;
+                break;
+            }
+            case 0x0a: /* move-result vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                if (last_result.kind == ART_VAL_FLOAT) reg_set_f32(&regs[a], last_result.v.f);
+                else reg_set_i32(&regs[a], last_result.v.i);
+                pc += 1;
+                break;
+            }
+            case 0x0b: /* move-result-wide vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                if (last_result.kind == ART_VAL_DOUBLE) reg_set_f64(regs, a, last_result.v.d);
+                else reg_set_i64(regs, a, last_result.v.j);
+                pc += 1;
+                break;
+            }
+            case 0x0c: /* move-result-object vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_obj(&regs[a], last_result.v.l);
+                pc += 1;
+                break;
+            }
+            case 0x0d: /* move-exception vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_obj(&regs[a], caught_exc);
+                caught_exc = NULL;
+                pc += 1;
+                break;
+            }
+
+            /* --- Returns --- */
+            case 0x0e: /* return-void */
+                if (out_ret) *out_ret = art_val_void();
+                goto done_method;
+            case 0x0f: /* return vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                if (out_ret) {
+                    if (method->ret_desc && method->ret_desc[0] == 'F') {
+                        *out_ret = art_val_float(reg_f32(&regs[a]));
+                    } else {
+                        *out_ret = art_val_int(reg_i32(&regs[a]));
+                    }
+                }
+                goto done_method;
+            }
+            case 0x10: /* return-wide vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                if (out_ret) {
+                    if (method->ret_desc && method->ret_desc[0] == 'D') {
+                        *out_ret = art_val_double(reg_f64(regs, a));
+                    } else {
+                        *out_ret = art_val_long(reg_i64(regs, a));
+                    }
+                }
+                goto done_method;
+            }
+            case 0x11: /* return-object vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                if (out_ret) *out_ret = art_val_obj(regs[a].o);
+                goto done_method;
+            }
+
+            /* --- Constants --- */
+            case 0x12: /* const/4 vA, #+B */ {
+                uint8_t a = (inst >> 8) & 0xFU;
+                int32_t b = (int32_t)((int16_t)inst >> 12);
+                reg_set_i32(&regs[a], b);
+                pc += 1;
+                break;
+            }
+            case 0x13: /* const/16 vAA, #+BBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_i32(&regs[a], (int32_t)insn_s16(insns, pc + 1));
+                pc += 2;
+                break;
+            }
+            case 0x14: /* const vAA, #+BBBBBBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_i32(&regs[a], insn_s32(insns, pc + 1));
+                pc += 3;
+                break;
+            }
+            case 0x15: /* const/high16 vAA, #+BBBB0000 */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_i32(&regs[a], (int32_t)((uint32_t)insn_u16(insns, pc + 1) << 16));
+                pc += 2;
+                break;
+            }
+            case 0x16: /* const-wide/16 */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_i64(regs, a, (int64_t)insn_s16(insns, pc + 1));
+                pc += 2;
+                break;
+            }
+            case 0x17: /* const-wide/32 */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_i64(regs, a, (int64_t)insn_s32(insns, pc + 1));
+                pc += 3;
+                break;
+            }
+            case 0x18: /* const-wide */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_i64(regs, a, (int64_t)insn_u64(insns, pc + 1));
+                pc += 5;
+                break;
+            }
+            case 0x19: /* const-wide/high16 */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                reg_set_i64(regs, a, (int64_t)((uint64_t)insn_u16(insns, pc + 1) << 48));
+                pc += 2;
+                break;
+            }
+            case 0x1a: /* const-string vAA, string@BBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t sidx = insn_u16(insns, pc + 1);
+                const char *s = (sidx < dex->string_count) ? dex->strings[sidx] : "";
+                reg_set_obj(&regs[a], art_vm_new_string(vm, s));
+                pc += 2;
+                break;
+            }
+            case 0x1b: /* const-string/jumbo */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint32_t sidx = insn_u32(insns, pc + 1);
+                const char *s = (sidx < dex->string_count) ? dex->strings[sidx] : "";
+                reg_set_obj(&regs[a], art_vm_new_string(vm, s));
+                pc += 3;
+                break;
+            }
+            case 0x1c: /* const-class vAA, type@BBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t tidx = insn_u16(insns, pc + 1);
+                const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "Ljava/lang/Object;";
+                art_object_t *cls_obj = art_vm_new_object(vm, "Ljava/lang/Class;");
+                if (cls_obj) {
+                    cls_obj->kind = ART_OBJ_CLASS;
+                    art_obj_set_field(cls_obj, "name", art_val_obj(art_vm_new_string(vm, td)));
+                }
+                reg_set_obj(&regs[a], cls_obj);
+                pc += 2;
+                break;
+            }
+
+            /* --- Monitors --- */
+            case 0x1d: /* monitor-enter */
+            case 0x1e: /* monitor-exit */
+                pc += 1;
+                break;
+
+            /* --- Type Checks & Allocations --- */
+            case 0x1f: /* check-cast vAA, type@BBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t tidx = insn_u16(insns, pc + 1);
+                const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "Ljava/lang/Object;";
+                if (regs[a].o != NULL && !art_obj_is_instance_of(vm, regs[a].o, td)) {
+                    art_vm_throw(vm, "Ljava/lang/ClassCastException;", td);
+                }
+                pc += 2;
+                break;
+            }
+            case 0x20: /* instance-of vA, vB, type@CCCC */ {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                uint16_t tidx = insn_u16(insns, pc + 1);
+                const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "Ljava/lang/Object;";
+                int is_inst = (regs[b].o != NULL) && art_obj_is_instance_of(vm, regs[b].o, td);
+                reg_set_i32(&regs[a], is_inst ? 1 : 0);
+                pc += 2;
+                break;
+            }
+            case 0x21: /* array-length vA, vB */ {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                if (!regs[b].o || regs[b].o->kind != ART_OBJ_ARRAY) {
+                    art_vm_throw(vm, "Ljava/lang/NullPointerException;", "array-length on null");
+                } else {
+                    reg_set_i32(&regs[a], regs[b].o->array_len);
+                }
+                pc += 1;
+                break;
+            }
+            case 0x22: /* new-instance vAA, type@BBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t tidx = insn_u16(insns, pc + 1);
+                const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "Ljava/lang/Object;";
+                art_vm_ensure_clinit(vm, td);
+                reg_set_obj(&regs[a], art_vm_new_object(vm, td));
+                pc += 2;
+                break;
+            }
+            case 0x23: /* new-array vA, vB, type@CCCC */ {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                uint16_t tidx = insn_u16(insns, pc + 1);
+                const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "[I";
+                int32_t len = reg_i32(&regs[b]);
+                if (len < 0) {
+                    art_vm_throw(vm, "Ljava/lang/NegativeArraySizeException;", "negative array size");
+                } else {
+                    reg_set_obj(&regs[a], art_vm_new_array(vm, td, len));
+                }
+                pc += 2;
+                break;
+            }
+            case 0x24: /* filled-new-array */
+            case 0x25: /* filled-new-array/range */ {
+                uint16_t tidx = insn_u16(insns, pc + 1);
+                const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "[I";
+                uint16_t rlist[256];
+                int cnt = 0;
+                if (op == 0x24) {
+                    cnt = (inst >> 12) & 0xFU;
+                    uint16_t w2 = insn_u16(insns, pc + 2);
+                    rlist[0] = w2 & 0xFU;
+                    rlist[1] = (w2 >> 4) & 0xFU;
+                    rlist[2] = (w2 >> 8) & 0xFU;
+                    rlist[3] = (w2 >> 12) & 0xFU;
+                    rlist[4] = (inst >> 8) & 0xFU;
+                } else {
+                    cnt = (inst >> 8) & 0xFFU;
+                    uint16_t base = insn_u16(insns, pc + 2);
+                    for (int k = 0; k < cnt; k++) rlist[k] = (uint16_t)(base + k);
+                }
+                art_object_t *arr = art_vm_new_array(vm, td, cnt);
+                if (arr) {
+                    int is_obj = (arr->elem_desc[0] == 'L' || arr->elem_desc[0] == '[');
+                    for (int k = 0; k < cnt; k++) {
+                        arr->array_data[k] = is_obj ? art_val_obj(regs[rlist[k]].o)
+                                                    : art_val_int(reg_i32(&regs[rlist[k]]));
+                    }
+                }
+                last_result = art_val_obj(arr);
+                pc += 3;
+                break;
+            }
+            case 0x26: /* fill-array-data vAA, +BBBBBBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                int32_t off = insn_s32(insns, pc + 1);
+                art_object_t *arr = regs[a].o;
+                uint32_t payload = (uint32_t)((int32_t)pc + off);
+                if (arr && arr->kind == ART_OBJ_ARRAY && payload + 4 <= insns_size &&
+                    insn_u16(insns, payload) == 0x0300U) {
+                    uint16_t elem_w = insn_u16(insns, payload + 1);
+                    uint32_t elem_cnt = insn_u32(insns, payload + 2);
+                    const uint8_t *dp = (const uint8_t *)(insns + payload + 4);
+                    for (uint32_t k = 0; k < elem_cnt && (int32_t)k < arr->array_len; k++) {
+                        if (elem_w == 1) {
+                            arr->array_data[k] = art_val_int((int8_t)dp[k]);
+                        } else if (elem_w == 2) {
+                            int16_t v = (int16_t)((uint16_t)dp[k * 2] | ((uint16_t)dp[k * 2 + 1] << 8));
+                            arr->array_data[k] = art_val_int(v);
+                        } else if (elem_w == 4) {
+                            uint32_t v = (uint32_t)dp[k*4] | ((uint32_t)dp[k*4+1] << 8) |
+                                         ((uint32_t)dp[k*4+2] << 16) | ((uint32_t)dp[k*4+3] << 24);
+                            if (arr->elem_desc[0] == 'F') {
+                                float f; memcpy(&f, &v, 4);
+                                arr->array_data[k] = art_val_float(f);
+                            } else {
+                                arr->array_data[k] = art_val_int((int32_t)v);
+                            }
+                        } else if (elem_w == 8) {
+                            uint64_t v = 0;
+                            for (int b = 0; b < 8; b++) v |= (uint64_t)dp[k*8 + b] << (b * 8);
+                            if (arr->elem_desc[0] == 'D') {
+                                double d; memcpy(&d, &v, 8);
+                                arr->array_data[k] = art_val_double(d);
+                            } else {
+                                arr->array_data[k] = art_val_long((int64_t)v);
+                            }
+                        }
+                    }
+                }
+                pc += 3;
+                break;
+            }
+
+            /* --- Throw & Branches --- */
+            case 0x27: /* throw vAA */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                if (regs[a].o) {
+                    vm->pending_exception = regs[a].o;
+                } else {
+                    art_vm_throw(vm, "Ljava/lang/NullPointerException;", "throw null");
+                }
+                pc += 1;
+                break;
+            }
+            case 0x28: /* goto +AA */
+                pc = (uint32_t)((int32_t)pc + (int8_t)((inst >> 8) & 0xFFU));
+                break;
+            case 0x29: /* goto/16 +AAAA */
+                pc = (uint32_t)((int32_t)pc + (int32_t)insn_s16(insns, pc + 1));
+                break;
+            case 0x2a: /* goto/32 +AAAAAAAA */
+                pc = (uint32_t)((int32_t)pc + insn_s32(insns, pc + 1));
+                break;
+            case 0x2b: /* packed-switch vAA, +BBBBBBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                int32_t val = reg_i32(&regs[a]);
+                uint32_t pay = (uint32_t)((int32_t)pc + insn_s32(insns, pc + 1));
+                int matched = 0;
+                if (pay + 4 <= insns_size && insn_u16(insns, pay) == 0x0100U) {
+                    uint16_t sz = insn_u16(insns, pay + 1);
+                    int32_t first_key = insn_s32(insns, pay + 2);
+                    if (val >= first_key && val < first_key + (int32_t)sz) {
+                        int32_t rel = insn_s32(insns, pay + 4 + (uint32_t)(val - first_key) * 2);
+                        pc = (uint32_t)((int32_t)pc + rel);
+                        matched = 1;
+                    }
+                }
+                if (!matched) pc += 3;
+                break;
+            }
+            case 0x2c: /* sparse-switch vAA, +BBBBBBBB */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                int32_t val = reg_i32(&regs[a]);
+                uint32_t pay = (uint32_t)((int32_t)pc + insn_s32(insns, pc + 1));
+                int matched = 0;
+                if (pay + 2 <= insns_size && insn_u16(insns, pay) == 0x0200U) {
+                    uint16_t sz = insn_u16(insns, pay + 1);
+                    for (uint16_t k = 0; k < sz; k++) {
+                        int32_t key = insn_s32(insns, pay + 2 + k * 2);
+                        if (key == val) {
+                            int32_t rel = insn_s32(insns, pay + 2 + sz * 2 + k * 2);
+                            pc = (uint32_t)((int32_t)pc + rel);
+                            matched = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) pc += 3;
+                break;
+            }
+
+            /* --- Comparisons --- */
+            case 0x2d: /* cmpl-float */
+            case 0x2e: /* cmpg-float */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t w1 = insn_u16(insns, pc + 1);
+                float fb = reg_f32(&regs[w1 & 0xFFU]);
+                float fc = reg_f32(&regs[(w1 >> 8) & 0xFFU]);
+                int32_t r = (fb == fc) ? 0 : (fb > fc ? 1 : (fb < fc ? -1 : (op == 0x2e ? 1 : -1)));
+                reg_set_i32(&regs[a], r);
+                pc += 2;
+                break;
+            }
+            case 0x2f: /* cmpl-double */
+            case 0x30: /* cmpg-double */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t w1 = insn_u16(insns, pc + 1);
+                double db = reg_f64(regs, w1 & 0xFFU);
+                double dc = reg_f64(regs, (w1 >> 8) & 0xFFU);
+                int32_t r = (db == dc) ? 0 : (db > dc ? 1 : (db < dc ? -1 : (op == 0x30 ? 1 : -1)));
+                reg_set_i32(&regs[a], r);
+                pc += 2;
+                break;
+            }
+            case 0x31: /* cmp-long */ {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t w1 = insn_u16(insns, pc + 1);
+                int64_t jb = reg_i64(regs, w1 & 0xFFU);
+                int64_t jc = reg_i64(regs, (w1 >> 8) & 0xFFU);
+                reg_set_i32(&regs[a], jb < jc ? -1 : (jb > jc ? 1 : 0));
+                pc += 2;
+                break;
+            }
+
+            /* --- Conditional Branches --- */
+            case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37: {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                int16_t off = insn_s16(insns, pc + 1);
+                int cond = 0;
+                if (op == 0x32) cond = (regs[a].o || regs[b].o) ? (regs[a].o == regs[b].o) : (reg_i32(&regs[a]) == reg_i32(&regs[b]));
+                else if (op == 0x33) cond = (regs[a].o || regs[b].o) ? (regs[a].o != regs[b].o) : (reg_i32(&regs[a]) != reg_i32(&regs[b]));
+                else if (op == 0x34) cond = (reg_i32(&regs[a]) < reg_i32(&regs[b]));
+                else if (op == 0x35) cond = (reg_i32(&regs[a]) >= reg_i32(&regs[b]));
+                else if (op == 0x36) cond = (reg_i32(&regs[a]) > reg_i32(&regs[b]));
+                else cond = (reg_i32(&regs[a]) <= reg_i32(&regs[b]));
+                pc = cond ? (uint32_t)((int32_t)pc + off) : (pc + 2);
+                break;
+            }
+            case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d: {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                int16_t off = insn_s16(insns, pc + 1);
+                int cond = 0;
+                if (op == 0x38) cond = (regs[a].o == NULL && reg_i32(&regs[a]) == 0);
+                else if (op == 0x39) cond = (regs[a].o != NULL || reg_i32(&regs[a]) != 0);
+                else if (op == 0x3a) cond = (reg_i32(&regs[a]) < 0);
+                else if (op == 0x3b) cond = (reg_i32(&regs[a]) >= 0);
+                else if (op == 0x3c) cond = (reg_i32(&regs[a]) > 0);
+                else cond = (reg_i32(&regs[a]) <= 0);
+                pc = cond ? (uint32_t)((int32_t)pc + off) : (pc + 2);
+                break;
+            }
+
+            /* --- Array Get/Put --- */
+            case 0x44: case 0x45: case 0x46: case 0x47: case 0x48: case 0x49: case 0x4a: {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t w1 = insn_u16(insns, pc + 1);
+                art_object_t *arr = regs[w1 & 0xFFU].o;
+                int32_t idx = reg_i32(&regs[(w1 >> 8) & 0xFFU]);
+                if (!arr || arr->kind != ART_OBJ_ARRAY) {
+                    art_vm_throw(vm, "Ljava/lang/NullPointerException;", "aget on null");
+                } else if (idx < 0 || idx >= arr->array_len) {
+                    art_vm_throw(vm, "Ljava/lang/ArrayIndexOutOfBoundsException;", "aget OOB");
+                } else {
+                    art_value_t v = arr->array_data[idx];
+                    if (op == 0x45) {
+                        if (v.kind == ART_VAL_DOUBLE) reg_set_f64(regs, a, v.v.d);
+                        else reg_set_i64(regs, a, v.v.j);
+                    } else if (op == 0x46) {
+                        reg_set_obj(&regs[a], v.v.l);
+                    } else if (v.kind == ART_VAL_FLOAT) {
+                        reg_set_f32(&regs[a], v.v.f);
+                    } else {
+                        reg_set_i32(&regs[a], v.v.i);
+                    }
+                }
+                pc += 2;
+                break;
+            }
+            case 0x4b: case 0x4c: case 0x4d: case 0x4e: case 0x4f: case 0x50: case 0x51: {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t w1 = insn_u16(insns, pc + 1);
+                art_object_t *arr = regs[w1 & 0xFFU].o;
+                int32_t idx = reg_i32(&regs[(w1 >> 8) & 0xFFU]);
+                if (!arr || arr->kind != ART_OBJ_ARRAY) {
+                    art_vm_throw(vm, "Ljava/lang/NullPointerException;", "aput on null");
+                } else if (idx < 0 || idx >= arr->array_len) {
+                    art_vm_throw(vm, "Ljava/lang/ArrayIndexOutOfBoundsException;", "aput OOB");
+                } else {
+                    if (op == 0x4c) {
+                        arr->array_data[idx] = (arr->elem_desc[0] == 'D')
+                            ? art_val_double(reg_f64(regs, a))
+                            : art_val_long(reg_i64(regs, a));
+                    } else if (op == 0x4d) {
+                        arr->array_data[idx] = art_val_obj(regs[a].o);
+                    } else if (arr->elem_desc[0] == 'F') {
+                        arr->array_data[idx] = art_val_float(reg_f32(&regs[a]));
+                    } else {
+                        arr->array_data[idx] = art_val_int(reg_i32(&regs[a]));
+                    }
+                }
+                pc += 2;
+                break;
+            }
+
+            /* --- Instance Field Get/Put --- */
+            case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: case 0x58: {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                uint16_t fidx = insn_u16(insns, pc + 1);
+                art_object_t *obj = regs[b].o;
+                if (!obj) {
+                    art_vm_throw(vm, "Ljava/lang/NullPointerException;", "iget on null");
+                } else if (fidx < dex->field_count) {
+                    art_value_t v = art_val_int(0);
+                    art_obj_get_field(obj, dex->fields[fidx].name, &v);
+                    if (op == 0x53) {
+                        if (dex->fields[fidx].type_desc[0] == 'D') reg_set_f64(regs, a, v.v.d);
+                        else reg_set_i64(regs, a, v.v.j);
+                    } else if (op == 0x54) {
+                        reg_set_obj(&regs[a], v.kind == ART_VAL_OBJECT ? v.v.l : NULL);
+                    } else if (dex->fields[fidx].type_desc[0] == 'F') {
+                        reg_set_f32(&regs[a], v.v.f);
+                    } else {
+                        reg_set_i32(&regs[a], v.v.i);
+                    }
+                }
+                pc += 2;
+                break;
+            }
+            case 0x59: case 0x5a: case 0x5b: case 0x5c: case 0x5d: case 0x5e: case 0x5f: {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                uint16_t fidx = insn_u16(insns, pc + 1);
+                art_object_t *obj = regs[b].o;
+                if (!obj) {
+                    art_vm_throw(vm, "Ljava/lang/NullPointerException;", "iput on null");
+                } else if (fidx < dex->field_count) {
+                    art_value_t v;
+                    if (op == 0x5a) {
+                        v = (dex->fields[fidx].type_desc[0] == 'D')
+                            ? art_val_double(reg_f64(regs, a))
+                            : art_val_long(reg_i64(regs, a));
+                    } else if (op == 0x5b) {
+                        v = art_val_obj(regs[a].o);
+                    } else if (dex->fields[fidx].type_desc[0] == 'F') {
+                        v = art_val_float(reg_f32(&regs[a]));
+                    } else {
+                        v = art_val_int(reg_i32(&regs[a]));
+                    }
+                    art_obj_set_field(obj, dex->fields[fidx].name, v);
+                }
+                pc += 2;
+                break;
+            }
+
+            /* --- Static Field Get/Put --- */
+            case 0x60: case 0x61: case 0x62: case 0x63: case 0x64: case 0x65: case 0x66: {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t fidx = insn_u16(insns, pc + 1);
+                if (fidx < dex->field_count) {
+                    art_value_t v = art_val_int(0);
+                    art_vm_get_static_field(vm, dex->fields[fidx].class_desc, dex->fields[fidx].name, &v);
+                    if (op == 0x61) {
+                        if (dex->fields[fidx].type_desc[0] == 'D') reg_set_f64(regs, a, v.v.d);
+                        else reg_set_i64(regs, a, v.v.j);
+                    } else if (op == 0x62) {
+                        reg_set_obj(&regs[a], v.kind == ART_VAL_OBJECT ? v.v.l : NULL);
+                    } else if (dex->fields[fidx].type_desc[0] == 'F') {
+                        reg_set_f32(&regs[a], v.v.f);
+                    } else {
+                        reg_set_i32(&regs[a], v.v.i);
+                    }
+                }
+                pc += 2;
+                break;
+            }
+            case 0x67: case 0x68: case 0x69: case 0x6a: case 0x6b: case 0x6c: case 0x6d: {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t fidx = insn_u16(insns, pc + 1);
+                if (fidx < dex->field_count) {
+                    art_value_t v;
+                    if (op == 0x68) {
+                        v = (dex->fields[fidx].type_desc[0] == 'D')
+                            ? art_val_double(reg_f64(regs, a))
+                            : art_val_long(reg_i64(regs, a));
+                    } else if (op == 0x69) {
+                        v = art_val_obj(regs[a].o);
+                    } else if (dex->fields[fidx].type_desc[0] == 'F') {
+                        v = art_val_float(reg_f32(&regs[a]));
+                    } else {
+                        v = art_val_int(reg_i32(&regs[a]));
+                    }
+                    art_vm_set_static_field(vm, dex->fields[fidx].class_desc, dex->fields[fidx].name, v);
+                }
+                pc += 2;
+                break;
+            }
+
+            /* --- Method Invocations (35c and 3rc) --- */
+            case 0x6e: case 0x6f: case 0x70: case 0x71: case 0x72:
+            case 0x74: case 0x75: case 0x76: case 0x77: case 0x78: {
+                int is_range = (op >= 0x74);
+                uint8_t base_op = is_range ? (uint8_t)(op - 6) : op;
+                int is_static = (base_op == 0x71);
+                int is_super = (base_op == 0x6f);
+                uint16_t midx = insn_u16(insns, pc + 1);
+                uint16_t rlist[256];
+                int wcnt = 0;
+
+                if (!is_range) {
+                    wcnt = (inst >> 12) & 0xFU;
+                    uint16_t w2 = insn_u16(insns, pc + 2);
+                    rlist[0] = w2 & 0xFU;
+                    rlist[1] = (w2 >> 4) & 0xFU;
+                    rlist[2] = (w2 >> 8) & 0xFU;
+                    rlist[3] = (w2 >> 12) & 0xFU;
+                    rlist[4] = (inst >> 8) & 0xFU;
+                } else {
+                    wcnt = (inst >> 8) & 0xFFU;
+                    uint16_t first = insn_u16(insns, pc + 2);
+                    for (int k = 0; k < wcnt; k++) rlist[k] = (uint16_t)(first + k);
+                }
+
+                if (midx < dex->method_count) {
+                    const dex_method_id_t *mid = &dex->methods[midx];
+                    art_object_t *callee_this = NULL;
+                    art_value_t call_args[32];
+                    int argc = unpack_invoke_args(mid->sig, regs, rlist, wcnt, is_static,
+                                                  &callee_this, call_args, 32);
+                    if (!is_static && !callee_this) {
+                        art_vm_throw(vm, "Ljava/lang/NullPointerException;", mid->name);
+                    } else {
+                        const char *target_cls = mid->class_desc;
+                        /* Virtual & interface dispatch use runtime class of receiver */
+                        if (!is_static && !is_super && base_op != 0x70 && callee_this) {
+                            target_cls = callee_this->class_desc;
+                        }
+                        last_result = art_val_void();
+                        art_vm_invoke_resolved(vm, target_cls, mid->name, mid->sig,
+                                               callee_this, call_args, argc,
+                                               is_super, &last_result);
+                    }
+                }
+                pc += 3;
+                break;
+            }
+
+            /* --- Unary Ops & Type Conversions (0x7b..0x8f) --- */
+            case 0x7b: /* neg-int */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], -reg_i32(&regs[b])); pc += 1; break;
+            }
+            case 0x7c: /* not-int */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], ~reg_i32(&regs[b])); pc += 1; break;
+            }
+            case 0x7d: /* neg-long */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i64(regs, a, -reg_i64(regs, b)); pc += 1; break;
+            }
+            case 0x7e: /* not-long */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i64(regs, a, ~reg_i64(regs, b)); pc += 1; break;
+            }
+            case 0x7f: /* neg-float */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f32(&regs[a], -reg_f32(&regs[b])); pc += 1; break;
+            }
+            case 0x80: /* neg-double */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f64(regs, a, -reg_f64(regs, b)); pc += 1; break;
+            }
+            case 0x81: /* int-to-long */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i64(regs, a, (int64_t)reg_i32(&regs[b])); pc += 1; break;
+            }
+            case 0x82: /* int-to-float */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f32(&regs[a], (float)reg_i32(&regs[b])); pc += 1; break;
+            }
+            case 0x83: /* int-to-double */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f64(regs, a, (double)reg_i32(&regs[b])); pc += 1; break;
+            }
+            case 0x84: /* long-to-int */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], (int32_t)reg_i64(regs, b)); pc += 1; break;
+            }
+            case 0x85: /* long-to-float */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f32(&regs[a], (float)reg_i64(regs, b)); pc += 1; break;
+            }
+            case 0x86: /* long-to-double */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f64(regs, a, (double)reg_i64(regs, b)); pc += 1; break;
+            }
+            case 0x87: /* float-to-int */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], (int32_t)reg_f32(&regs[b])); pc += 1; break;
+            }
+            case 0x88: /* float-to-long */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i64(regs, a, (int64_t)reg_f32(&regs[b])); pc += 1; break;
+            }
+            case 0x89: /* float-to-double */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f64(regs, a, (double)reg_f32(&regs[b])); pc += 1; break;
+            }
+            case 0x8a: /* double-to-int */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], (int32_t)reg_f64(regs, b)); pc += 1; break;
+            }
+            case 0x8b: /* double-to-long */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i64(regs, a, (int64_t)reg_f64(regs, b)); pc += 1; break;
+            }
+            case 0x8c: /* double-to-float */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_f32(&regs[a], (float)reg_f64(regs, b)); pc += 1; break;
+            }
+            case 0x8d: /* int-to-byte */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], (int32_t)(int8_t)reg_i32(&regs[b])); pc += 1; break;
+            }
+            case 0x8e: /* int-to-char */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], (int32_t)(uint16_t)reg_i32(&regs[b])); pc += 1; break;
+            }
+            case 0x8f: /* int-to-short */ {
+                uint8_t a = (inst >> 8) & 0xFU, b = (inst >> 12) & 0xFU;
+                reg_set_i32(&regs[a], (int32_t)(int16_t)reg_i32(&regs[b])); pc += 1; break;
+            }
+
+            /* --- Binary Ops (0x90..0xaf) and /2addr (0xb0..0xcf) --- */
+            case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
+            case 0x98: case 0x99: case 0x9a: case 0x9b: case 0x9c: case 0x9d: case 0x9e: case 0x9f:
+            case 0xa0: case 0xa1: case 0xa2: case 0xa3: case 0xa4: case 0xa5: case 0xa6: case 0xa7:
+            case 0xa8: case 0xa9: case 0xaa: case 0xab: case 0xac: case 0xad: case 0xae: case 0xaf:
+            case 0xb0: case 0xb1: case 0xb2: case 0xb3: case 0xb4: case 0xb5: case 0xb6: case 0xb7:
+            case 0xb8: case 0xb9: case 0xba: case 0xbb: case 0xbc: case 0xbd: case 0xbe: case 0xbf:
+            case 0xc0: case 0xc1: case 0xc2: case 0xc3: case 0xc4: case 0xc5: case 0xc6: case 0xc7:
+            case 0xc8: case 0xc9: case 0xca: case 0xcb: case 0xcc: case 0xcd: case 0xce: case 0xcf: {
+                int is_2addr = (op >= 0xb0);
+                uint8_t bop = is_2addr ? (uint8_t)(op - 0x20) : op;
+                uint8_t dst, src1, src2;
+                if (is_2addr) {
+                    dst = (inst >> 8) & 0xFU;
+                    src1 = dst;
+                    src2 = (inst >> 12) & 0xFU;
+                    pc += 1;
+                } else {
+                    dst = (inst >> 8) & 0xFFU;
+                    uint16_t w1 = insn_u16(insns, pc + 1);
+                    src1 = w1 & 0xFFU;
+                    src2 = (w1 >> 8) & 0xFFU;
+                    pc += 2;
+                }
+                if (bop <= 0x9a) {
+                    int32_t x = reg_i32(&regs[src1]), y = reg_i32(&regs[src2]);
+                    if ((bop == 0x93 || bop == 0x94) && y == 0) {
+                        art_vm_throw(vm, "Ljava/lang/ArithmeticException;", "divide by zero");
+                    } else {
+                        int32_t r = 0;
+                        switch (bop) {
+                            case 0x90: r = x + y; break;
+                            case 0x91: r = x - y; break;
+                            case 0x92: r = x * y; break;
+                            case 0x93: r = (x == INT32_MIN && y == -1) ? INT32_MIN : (x / y); break;
+                            case 0x94: r = (x == INT32_MIN && y == -1) ? 0 : (x % y); break;
+                            case 0x95: r = x & y; break;
+                            case 0x96: r = x | y; break;
+                            case 0x97: r = x ^ y; break;
+                            case 0x98: r = (int32_t)((uint32_t)x << (y & 31)); break;
+                            case 0x99: r = x >> (y & 31); break;
+                            case 0x9a: r = (int32_t)((uint32_t)x >> (y & 31)); break;
+                            default: break;
+                        }
+                        reg_set_i32(&regs[dst], r);
+                    }
+                } else if (bop <= 0xa5) {
+                    int64_t x = reg_i64(regs, src1);
+                    int64_t y = (bop >= 0xa3) ? (int64_t)reg_i32(&regs[src2]) : reg_i64(regs, src2);
+                    if ((bop == 0x9e || bop == 0x9f) && y == 0) {
+                        art_vm_throw(vm, "Ljava/lang/ArithmeticException;", "long divide by zero");
+                    } else {
+                        int64_t r = 0;
+                        switch (bop) {
+                            case 0x9b: r = x + y; break;
+                            case 0x9c: r = x - y; break;
+                            case 0x9d: r = x * y; break;
+                            case 0x9e: r = (x == INT64_MIN && y == -1) ? INT64_MIN : (x / y); break;
+                            case 0x9f: r = (x == INT64_MIN && y == -1) ? 0 : (x % y); break;
+                            case 0xa0: r = x & y; break;
+                            case 0xa1: r = x | y; break;
+                            case 0xa2: r = x ^ y; break;
+                            case 0xa3: r = (int64_t)((uint64_t)x << (y & 63)); break;
+                            case 0xa4: r = x >> (y & 63); break;
+                            case 0xa5: r = (int64_t)((uint64_t)x >> (y & 63)); break;
+                            default: break;
+                        }
+                        reg_set_i64(regs, dst, r);
+                    }
+                } else if (bop <= 0xaa) {
+                    float x = reg_f32(&regs[src1]), y = reg_f32(&regs[src2]), r = 0.0f;
+                    switch (bop) {
+                        case 0xa6: r = x + y; break;
+                        case 0xa7: r = x - y; break;
+                        case 0xa8: r = x * y; break;
+                        case 0xa9: r = x / y; break;
+                        case 0xaa: r = fmodf(x, y); break;
+                        default: break;
+                    }
+                    reg_set_f32(&regs[dst], r);
+                } else {
+                    double x = reg_f64(regs, src1), y = reg_f64(regs, src2), r = 0.0;
+                    switch (bop) {
+                        case 0xab: r = x + y; break;
+                        case 0xac: r = x - y; break;
+                        case 0xad: r = x * y; break;
+                        case 0xae: r = x / y; break;
+                        case 0xaf: r = fmod(x, y); break;
+                        default: break;
+                    }
+                    reg_set_f64(regs, dst, r);
+                }
+                break;
+            }
+
+            /* --- Binary int/lit16 (0xd0..0xd7) --- */
+            case 0xd0: case 0xd1: case 0xd2: case 0xd3:
+            case 0xd4: case 0xd5: case 0xd6: case 0xd7: {
+                uint8_t a = (inst >> 8) & 0xFU;
+                uint8_t b = (inst >> 12) & 0xFU;
+                int32_t lit = (int32_t)insn_s16(insns, pc + 1);
+                int32_t x = reg_i32(&regs[b]);
+                if ((op == 0xd3 || op == 0xd4) && lit == 0) {
+                    art_vm_throw(vm, "Ljava/lang/ArithmeticException;", "lit16 div by zero");
+                } else {
+                    int32_t r = 0;
+                    switch (op) {
+                        case 0xd0: r = x + lit; break;
+                        case 0xd1: r = lit - x; break; /* rsub-int */
+                        case 0xd2: r = x * lit; break;
+                        case 0xd3: r = x / lit; break;
+                        case 0xd4: r = x % lit; break;
+                        case 0xd5: r = x & lit; break;
+                        case 0xd6: r = x | lit; break;
+                        case 0xd7: r = x ^ lit; break;
+                        default: break;
+                    }
+                    reg_set_i32(&regs[a], r);
+                }
+                pc += 2;
+                break;
+            }
+
+            /* --- Binary int/lit8 (0xd8..0xe2) --- */
+            case 0xd8: case 0xd9: case 0xda: case 0xdb: case 0xdc:
+            case 0xdd: case 0xde: case 0xdf: case 0xe0: case 0xe1: case 0xe2: {
+                uint8_t a = (inst >> 8) & 0xFFU;
+                uint16_t w1 = insn_u16(insns, pc + 1);
+                uint8_t b = w1 & 0xFFU;
+                int32_t lit = (int32_t)(int8_t)((w1 >> 8) & 0xFFU);
+                int32_t x = reg_i32(&regs[b]);
+                if ((op == 0xdb || op == 0xdc) && lit == 0) {
+                    art_vm_throw(vm, "Ljava/lang/ArithmeticException;", "lit8 div by zero");
+                } else {
+                    int32_t r = 0;
+                    switch (op) {
+                        case 0xd8: r = x + lit; break;
+                        case 0xd9: r = lit - x; break; /* rsub-int/lit8 */
+                        case 0xda: r = x * lit; break;
+                        case 0xdb: r = x / lit; break;
+                        case 0xdc: r = x % lit; break;
+                        case 0xdd: r = x & lit; break;
+                        case 0xde: r = x | lit; break;
+                        case 0xdf: r = x ^ lit; break;
+                        case 0xe0: r = (int32_t)((uint32_t)x << (lit & 31)); break;
+                        case 0xe1: r = x >> (lit & 31); break;
+                        case 0xe2: r = (int32_t)((uint32_t)x >> (lit & 31)); break;
+                        default: break;
+                    }
+                    reg_set_i32(&regs[a], r);
+                }
+                pc += 2;
+                break;
+            }
+
+            default:
+                art_vm_set_error(vm, "unimplemented Dalvik opcode 0x%02x at pc=%u in %s.%s",
+                                 op, pc, method->class_desc, method->name);
+                rc = -1;
+                goto done_method;
+        }
+
+        /* Exception check & try-catch dispatch */
+        if (vm->pending_exception != NULL) {
+            uint32_t catch_pc = 0;
+            if (find_exception_handler(vm, dex, code, fault_pc, vm->pending_exception, &catch_pc)) {
+                caught_exc = vm->pending_exception;
+                vm->pending_exception = NULL;
+                pc = catch_pc;
+            } else {
+                rc = -1;
+                break;
+            }
+        }
+    }
+
+done_method:
+    vm->call_depth--;
+    if (regs != stack_regs) free(regs);
+    return rc;
+}
+
+/* --- Unified Method Dispatch --- */
+
+int art_vm_invoke_resolved(art_vm_t *vm,
+                           const char *class_desc,
+                           const char *method_name,
+                           const char *method_sig,
+                           art_object_t *this_obj,
+                           const art_value_t *args,
+                           int arg_count,
+                           int is_super,
+                           art_value_t *out_ret) {
+    if (!vm || !class_desc || !method_name) return -1;
+    char norm[192];
+    art_normalize_class_desc(class_desc, norm, sizeof(norm));
+
+    if (out_ret) *out_ret = art_val_void();
+
+    /* 1. Resolve in loaded DEX files first (unless invoke-super targets a built-in framework class) */
+    const char *lookup_cls = norm;
+    char super_buf[192];
+    if (is_super) {
+        dex_class_def_t *cd = art_vm_find_class_def(vm, norm);
+        if (cd && cd->super_desc) {
+            snprintf(super_buf, sizeof(super_buf), "%s", cd->super_desc);
+            lookup_cls = super_buf;
+        }
+    }
+
+    dex_encoded_method_t *dm = art_vm_find_dex_method(vm, lookup_cls, method_name, method_sig, 1);
+    if (dm) {
+        if ((dm->access_flags & ACC_STATIC) != 0) {
+            art_vm_ensure_clinit(vm, dm->class_desc);
+        }
+        if ((dm->access_flags & ACC_NATIVE) != 0) {
+            return art_jni_invoke_native(vm, dm->class_desc, dm->name, dm->sig,
+                                         this_obj, args, arg_count, out_ret);
+        }
+        if (dm->has_code) {
+            return exec_dex_method(vm, dm, this_obj, args, arg_count, out_ret);
+        }
+    }
+
+    /* 2. Check optional framework bridge catch-all hook */
+    if (vm->has_bridge && vm->bridge.invoke_method) {
+        if (vm->bridge.invoke_method(vm->bridge.user_data, vm, lookup_cls, method_name,
+                                     method_sig ? method_sig : "",
+                                     this_obj, args, arg_count, out_ret) == 1) {
+            return 0;
+        }
+    }
+
+    /* 3. Built-in libcore + Android framework hooks */
+    if (art_libcore_invoke(vm, lookup_cls, method_name, method_sig ? method_sig : "",
+                           this_obj, args, arg_count, out_ret) == 1) {
+        return vm->pending_exception ? -1 : 0;
+    }
+
+    /* 4. Tolerate base constructors / Object.<init> / Activity.<init> / Activity.onCreate super calls */
+    if (strcmp(method_name, "<init>") == 0 ||
+        strcmp(method_name, "onCreate") == 0 ||
+        strcmp(method_name, "onResume") == 0 ||
+        strcmp(method_name, "onPause") == 0 ||
+        strcmp(method_name, "onDestroy") == 0) {
+        return 0;
+    }
+
+    art_vm_set_error(vm, "unresolved method %s.%s%s",
+                     lookup_cls, method_name, method_sig ? method_sig : "");
+    return -1;
+}
+
+/* --- Public Invocation & Activity Lifecycle Helpers --- */
+
+int art_vm_call_static(art_vm_t *vm,
+                       const char *class_name,
+                       const char *method_name,
+                       const char *method_sig,
+                       const art_value_t *args,
+                       int arg_count,
+                       art_value_t *out_ret) {
+    if (!vm || !class_name || !method_name) return -1;
+    return art_vm_invoke_resolved(vm, class_name, method_name, method_sig,
+                                  NULL, args, arg_count, 0, out_ret);
+}
+
+int art_vm_call_method(art_vm_t *vm,
+                       art_object_t *this_obj,
+                       const char *method_name,
+                       const char *method_sig,
+                       const art_value_t *args,
+                       int arg_count,
+                       art_value_t *out_ret) {
+    if (!vm || !this_obj || !method_name) return -1;
+    return art_vm_invoke_resolved(vm, this_obj->class_desc, method_name, method_sig,
+                                  this_obj, args, arg_count, 0, out_ret);
+}
+
+art_object_t *art_vm_create_activity(art_vm_t *vm, const char *activity_class_name) {
+    if (!vm || !activity_class_name) return NULL;
+    char norm[192];
+    art_normalize_class_desc(activity_class_name, norm, sizeof(norm));
+    art_vm_ensure_clinit(vm, norm);
+    art_object_t *act = art_vm_new_object(vm, norm);
+    if (!act) return NULL;
+    art_value_t dummy = art_val_void();
+    art_vm_call_method(vm, act, "<init>", "()V", NULL, 0, &dummy);
+    return act;
+}
+
+int art_vm_activity_on_create(art_vm_t *vm, art_object_t *activity_obj, art_object_t *bundle_obj) {
+    if (!vm || !activity_obj) return -1;
+    art_value_t arg = art_val_obj(bundle_obj);
+    art_value_t ret = art_val_void();
+    return art_vm_call_method(vm, activity_obj, "onCreate", "(Landroid/os/Bundle;)V",
+                              &arg, 1, &ret);
+}
+
+int art_vm_activity_on_resume(art_vm_t *vm, art_object_t *activity_obj) {
+    if (!vm || !activity_obj) return -1;
+    art_value_t ret = art_val_void();
+    return art_vm_call_method(vm, activity_obj, "onResume", "()V", NULL, 0, &ret);
+}
+
+int art_vm_activity_on_pause(art_vm_t *vm, art_object_t *activity_obj) {
+    if (!vm || !activity_obj) return -1;
+    art_value_t ret = art_val_void();
+    return art_vm_call_method(vm, activity_obj, "onPause", "()V", NULL, 0, &ret);
+}
+
+int art_vm_activity_on_destroy(art_vm_t *vm, art_object_t *activity_obj) {
+    if (!vm || !activity_obj) return -1;
+    art_value_t ret = art_val_void();
+    return art_vm_call_method(vm, activity_obj, "onDestroy", "()V", NULL, 0, &ret);
+}
+
+int art_vm_invoke_click_listener(art_vm_t *vm, art_object_t *listener_obj, art_object_t *view_obj) {
+    if (!vm || !listener_obj) return -1;
+    art_value_t arg = art_val_obj(view_obj);
+    art_value_t ret = art_val_void();
+    return art_vm_call_method(vm, listener_obj, "onClick", "(Landroid/view/View;)V",
+                              &arg, 1, &ret);
+}

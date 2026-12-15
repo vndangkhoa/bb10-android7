@@ -1,0 +1,120 @@
+#ifndef BB10_APK_READER_H
+#define BB10_APK_READER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define APK_MAX_PERMISSIONS 64
+#define APK_MAX_ACTIVITIES  32
+
+typedef struct apk_archive apk_archive_t;
+typedef struct apk_resources apk_resources_t;
+
+typedef struct {
+    char name[256];
+    uint32_t compressed_size;
+    uint32_t uncompressed_size;
+    uint16_t method; /* 0 = stored, 8 = deflate */
+    uint32_t crc32;
+    uint32_t local_header_offset;
+} apk_entry_t;
+
+typedef struct {
+    char name[256];
+    char label[128];
+    int is_launcher;
+    int is_main;
+} apk_activity_info_t;
+
+typedef struct {
+    char package_name[256];
+    char version_name[64];
+    int32_t version_code;
+    int32_t min_sdk_version;
+    int32_t target_sdk_version;
+    char app_label[128];
+    uint32_t app_label_res_id;
+    char main_activity[256]; /* fully qualified class name e.g. com.bb10.android7.demo.MainActivity */
+    size_t activity_count;
+    apk_activity_info_t activities[APK_MAX_ACTIVITIES];
+    size_t permission_count;
+    char permissions[APK_MAX_PERMISSIONS][128];
+    uint32_t icon_res_id;
+    char icon_path[256];
+} apk_manifest_t;
+
+/* --- ZIP / APK Archive API --- */
+
+apk_archive_t *apk_open(const char *apk_path, char *errbuf, size_t errbuf_sz);
+void apk_close(apk_archive_t *apk);
+const char *apk_get_path(const apk_archive_t *apk);
+
+size_t apk_entry_count(const apk_archive_t *apk);
+const apk_entry_t *apk_entry_at(const apk_archive_t *apk, size_t idx);
+const apk_entry_t *apk_find_entry(const apk_archive_t *apk, const char *name);
+
+/* Reads an entry into a newly malloc'd buffer (extra NUL byte appended). Caller frees *out_data. */
+int apk_read_entry(const apk_archive_t *apk, const char *name,
+                   uint8_t **out_data, size_t *out_size);
+int apk_extract_entry(const apk_archive_t *apk, const char *name, const char *dest_path);
+
+/* --- resources.arsc Resolver --- */
+
+apk_resources_t *apk_resources_parse(const uint8_t *data, size_t size);
+void apk_resources_free(apk_resources_t *res);
+const char *apk_resources_get_string(const apk_resources_t *res, uint32_t res_id);
+const char *apk_resources_get_by_name(const apk_resources_t *res,
+                                      const char *type_name,
+                                      const char *entry_name);
+
+/* --- Binary AXML AndroidManifest.xml Parser --- */
+
+int apk_parse_axml_manifest(const uint8_t *axml_data, size_t axml_size,
+                            const apk_resources_t *res,
+                            apk_manifest_t *out_manifest,
+                            char *errbuf, size_t errbuf_sz);
+
+/* Reads resources.arsc (if present) + AndroidManifest.xml and populates out_manifest. */
+int apk_parse_manifest(const apk_archive_t *apk,
+                       apk_manifest_t *out_manifest,
+                       char *errbuf, size_t errbuf_sz);
+
+/* Convenience one-shot helper for PackageManager scanning. */
+int apk_inspect_file(const char *apk_path,
+                     apk_manifest_t *out_manifest,
+                     char *errbuf, size_t errbuf_sz);
+
+/* --- Native Libs, Multi-DEX & Assets Helpers --- */
+
+/* Returns "armeabi-v7a" on ARM targets and "x86" on x86/x86_64 targets. */
+const char *apk_host_abi(void);
+
+/* Extracts native .so libraries under lib/<abi>/ into dest_dir (creates dest_dir if needed).
+ * If abi is NULL, uses apk_host_abi(). */
+int apk_extract_native_libs(const apk_archive_t *apk,
+                            const char *abi,
+                            const char *dest_dir,
+                            char (*out_paths)[512],
+                            size_t max_paths,
+                            size_t *out_count);
+
+/* Returns count of classes.dex, classes2.dex, ... in the APK. */
+int apk_count_dex_files(const apk_archive_t *apk);
+
+/* Reads DEX index 0 (classes.dex), 1 (classes2.dex), ... Caller frees *out_data. */
+int apk_read_dex_index(const apk_archive_t *apk, int dex_index,
+                       uint8_t **out_data, size_t *out_size);
+
+/* Reads assets/<asset_rel_path>. Caller frees *out_data. */
+int apk_read_asset(const apk_archive_t *apk, const char *asset_rel_path,
+                   uint8_t **out_data, size_t *out_size);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BB10_APK_READER_H */
