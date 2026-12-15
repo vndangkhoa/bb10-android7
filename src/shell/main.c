@@ -309,6 +309,8 @@ int main(int argc, char **argv) {
 
     int running = 1;
     int active = 1;
+    int pointer_down = 0;
+    int other_ev_logged = 0;
     unsigned int frame = 0;
 
     while (running) {
@@ -322,6 +324,7 @@ int main(int argc, char **argv) {
                     running = 0;
                 } else if (code == NAVIGATOR_WINDOW_INACTIVE) {
                     active = 0;
+                    pointer_down = 0;
                 } else if (code == NAVIGATOR_WINDOW_ACTIVE) {
                     active = 1;
                 }
@@ -334,11 +337,46 @@ int main(int argc, char **argv) {
                     stype == SCREEN_EVENT_MTOUCH_MOVE ||
                     stype == SCREEN_EVENT_MTOUCH_RELEASE) {
                     int pos[2] = {0, 0};
-                    screen_get_event_property_iv(sev, SCREEN_PROPERTY_SOURCE_POSITION, pos);
+                    if (screen_get_event_property_iv(sev, SCREEN_PROPERTY_SOURCE_POSITION, pos) != 0 ||
+                        (pos[0] == 0 && pos[1] == 0)) {
+                        int gpos[2] = {0, 0};
+                        if (screen_get_event_property_iv(sev, SCREEN_PROPERTY_POSITION, gpos) == 0 &&
+                            (gpos[0] != 0 || gpos[1] != 0)) {
+                            pos[0] = gpos[0];
+                            pos[1] = gpos[1];
+                        }
+                    }
                     if (stype != SCREEN_EVENT_MTOUCH_MOVE) {
                         log_line("[Input/Touch] type=%d x=%d y=%d", stype, pos[0], pos[1]);
                     }
                     android_runtime_on_touch(rt, stype, pos[0], pos[1]);
+                } else if (stype == SCREEN_EVENT_POINTER) {
+                    int pos[2] = {0, 0};
+                    int btns = 0;
+                    screen_get_event_property_iv(sev, SCREEN_PROPERTY_BUTTONS, &btns);
+                    if (screen_get_event_property_iv(sev, SCREEN_PROPERTY_SOURCE_POSITION, pos) != 0 ||
+                        (pos[0] == 0 && pos[1] == 0)) {
+                        int gpos[2] = {0, 0};
+                        if (screen_get_event_property_iv(sev, SCREEN_PROPERTY_POSITION, gpos) == 0 &&
+                            (gpos[0] != 0 || gpos[1] != 0)) {
+                            pos[0] = gpos[0];
+                            pos[1] = gpos[1];
+                        }
+                    }
+                    int left_down = (btns & SCREEN_LEFT_MOUSE_BUTTON) != 0;
+                    if (left_down && !pointer_down) {
+                        pointer_down = 1;
+                        log_line("[Input/Touch] type=%d x=%d y=%d (pointer)",
+                                 SCREEN_EVENT_MTOUCH_TOUCH, pos[0], pos[1]);
+                        android_runtime_on_touch(rt, SCREEN_EVENT_MTOUCH_TOUCH, pos[0], pos[1]);
+                    } else if (left_down && pointer_down) {
+                        android_runtime_on_touch(rt, SCREEN_EVENT_MTOUCH_MOVE, pos[0], pos[1]);
+                    } else if (!left_down && pointer_down) {
+                        pointer_down = 0;
+                        log_line("[Input/Touch] type=%d x=%d y=%d (pointer)",
+                                 SCREEN_EVENT_MTOUCH_RELEASE, pos[0], pos[1]);
+                        android_runtime_on_touch(rt, SCREEN_EVENT_MTOUCH_RELEASE, pos[0], pos[1]);
+                    }
                 } else if (stype == SCREEN_EVENT_KEYBOARD) {
                     int flags = 0, sym = 0, cap = 0, scan = 0;
                     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
@@ -356,6 +394,9 @@ int main(int argc, char **argv) {
                             running = 0;
                         }
                     }
+                } else if (stype != SCREEN_EVENT_MTOUCH_PRETOUCH && stype != 0 && other_ev_logged < 5) {
+                    other_ev_logged++;
+                    log_line("[Input/Screen] unhandled event type=%d", stype);
                 }
             }
         }
