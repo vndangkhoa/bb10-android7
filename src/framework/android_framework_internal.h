@@ -553,6 +553,7 @@ struct android_runtime {
     android_screen_mode_t prev_screen_mode;
     android_drawer_mode_t drawer_mode;
     int drawer_pressed_item;
+    int standalone_app_mode; /* 1 when launched directly from a Home Screen icon/URI */
 
     /* BB10 Cascades ActionBar auto-hide & top 3dp loading indicator */
     int actionbar_hidden;
@@ -654,6 +655,7 @@ int aui_launcher_max_scroll(const android_runtime_t *rt);
 int aui_downloads_max_scroll(const android_runtime_t *rt);
 int aui_compat_max_scroll(const android_runtime_t *rt);
 int aui_diag_max_scroll(const android_runtime_t *rt);
+int aui_is_borderless_activity(const android_runtime_t *rt);
 void aui_activity_viewport(const android_runtime_t *rt, canvas_rect_t *out);
 
 /* --- Framework Internal Helpers (src/framework/android_framework.c) --- */

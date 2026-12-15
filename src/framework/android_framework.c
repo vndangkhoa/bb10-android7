@@ -503,6 +503,7 @@ void afr_pop_activity(android_runtime_t *rt) {
         rt->screen_mode = ASCREEN_ACTIVITY;
     } else {
         rt->screen_mode = ASCREEN_LAUNCHER;
+        rt->standalone_app_mode = 0;
     }
 }
 
@@ -2144,6 +2145,7 @@ int android_runtime_launch_package(android_runtime_t *rt, const char *pkg_or_uri
     /* Warm resume: if requested package is already the top running Activity, bring it forward */
     android_activity_t *top = afr_top_activity(rt);
     if (top && strcmp(top->package_name, pkg) == 0) {
+        rt->standalone_app_mode = 1;
         rt->drawer_mode = ADRAWER_NONE;
         rt->actionbar_hidden = 0;
         rt->scroll_accum_dy = 0;
@@ -2156,7 +2158,14 @@ int android_runtime_launch_package(android_runtime_t *rt, const char *pkg_or_uri
             }
 #endif
         }
-        android_runtime_log(rt, "[Invoke] Resumed running Activity for %s", pkg);
+        if (top->root_view) {
+            canvas_rect_t vp;
+            aui_activity_viewport(rt, &vp);
+            aview_layout_tree(top->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+            afr_sync_activity_surfaces(rt, top);
+        }
+        android_runtime_log(rt, "[Invoke] Resumed running Activity for %s (borderless %dx%d)",
+                            pkg, rt->width, rt->height);
         return 0;
     }
 
@@ -2195,7 +2204,15 @@ int android_runtime_launch_package(android_runtime_t *rt, const char *pkg_or_uri
         afr_pop_activity(rt);
     }
 
-    return android_runtime_launch_apk(rt, target_apk);
+    rt->standalone_app_mode = 1;
+    int launch_rc = android_runtime_launch_apk(rt, target_apk);
+    if (launch_rc != 0) {
+        rt->standalone_app_mode = 0;
+        return launch_rc;
+    }
+    android_runtime_log(rt, "[Invoke] Running %s in borderless full-screen standalone mode (%dx%d)",
+                        pkg, rt->width, rt->height);
+    return 0;
 }
 
 /* =========================================================================
@@ -2627,6 +2644,7 @@ static void switch_root_tab(android_runtime_t *rt, android_screen_mode_t tab) {
         rt->prev_screen_mode = rt->screen_mode;
     }
     rt->screen_mode = tab;
+    rt->standalone_app_mode = 0;
     rt->drawer_mode = ADRAWER_NONE;
     rt->actionbar_hidden = 0;
     rt->scroll_accum_dy = 0;
@@ -3065,6 +3083,7 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
                 int card = aui_launcher_hit_card(rt, x, y);
                 if (card >= 0 && (size_t)card < rt->package_count &&
                     (pressed_card < 0 || pressed_card == card)) {
+                    rt->standalone_app_mode = 0;
                     if (rt->packages[card].from_downloads) {
                         (void)android_runtime_install_apk(rt, rt->packages[card].apk_path, 1);
                     } else {
@@ -3081,6 +3100,7 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
                 int row = aui_downloads_hit_row(rt, x, y);
                 if (row >= 0 && (size_t)row < rt->package_count &&
                     (pressed_card < 0 || pressed_card == row)) {
+                    rt->standalone_app_mode = 0;
                     if (rt->packages[row].from_downloads) {
                         (void)android_runtime_install_apk(rt, rt->packages[row].apk_path, 1);
                     } else {
@@ -3124,6 +3144,15 @@ int android_runtime_on_key(android_runtime_t *rt, int flags, int sym) {
         android_activity_t *act = afr_top_activity(rt);
         if (rt->screen_mode == ASCREEN_ACTIVITY && act && act->focused_view) {
             unfocus_activity_edit(act);
+            return 1;
+        }
+        if (rt->standalone_app_mode && rt->screen_mode == ASCREEN_ACTIVITY) {
+            if (rt->activity_count > 1) {
+                afr_pop_activity(rt);
+            } else {
+                afr_pop_activity(rt);
+                rt->wants_exit = 1;
+            }
             return 1;
         }
         if (rt->screen_mode != ASCREEN_LAUNCHER) {
@@ -3355,6 +3384,19 @@ void android_runtime_destroy(android_runtime_t *rt) {
 /* =========================================================================
  * State Query Helpers
  * ========================================================================= */
+
+void android_runtime_on_swipe_down(android_runtime_t *rt) {
+    if (!rt) return;
+    if (rt->screen_mode == ASCREEN_ACTIVITY) {
+        rt->drawer_mode = (rt->drawer_mode == ADRAWER_RIGHT) ? ADRAWER_NONE : ADRAWER_RIGHT;
+        android_runtime_log(rt, "[BB10/UI] Top-bezel swipe -> ActionSet %s",
+                            rt->drawer_mode == ADRAWER_RIGHT ? "opened" : "closed");
+    }
+}
+
+int android_runtime_is_standalone_mode(const android_runtime_t *rt) {
+    return (rt && rt->standalone_app_mode) ? 1 : 0;
+}
 
 int android_runtime_is_text_input_active(const android_runtime_t *rt) {
     if (!rt || rt->screen_mode != ASCREEN_ACTIVITY || rt->activity_count == 0) return 0;

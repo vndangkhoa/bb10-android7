@@ -217,7 +217,8 @@ static void view_padding_px(const android_view_t *v, int ui_scale,
         *pb = b * s;
         return;
     }
-    if (v->kind == AVIEW_FRAME_LAYOUT && view_contains_surface(v)) {
+    if ((v->kind == AVIEW_FRAME_LAYOUT || v->kind == AVIEW_LINEAR_LAYOUT ||
+         v->kind == AVIEW_RELATIVE_LAYOUT) && view_contains_surface(v)) {
         *pl = 0; *pt = 0; *pr = 0; *pb = 0;
         return;
     }
@@ -912,8 +913,27 @@ static int sig_btn_outer_r(const android_runtime_t *rt) {
     return 40 * rt->ui_scale;
 }
 
+int aui_is_borderless_activity(const android_runtime_t *rt) {
+    if (!rt || !rt->standalone_app_mode || rt->screen_mode != ASCREEN_ACTIVITY) return 0;
+    if (rt->activity_count == 0) return 1;
+    return !rt->activities[rt->activity_count - 1u].compat.is_compat_inspector;
+}
+
+static int aui_should_hide_chrome(const android_runtime_t *rt) {
+    if (!aui_is_borderless_activity(rt)) return 0;
+    if (rt->activity_count == 0) return 0;
+    return rt->activities[rt->activity_count - 1u].root_view != NULL;
+}
+
 void aui_activity_viewport(const android_runtime_t *rt, canvas_rect_t *out) {
     if (!rt || !out) return;
+    if (aui_is_borderless_activity(rt)) {
+        out->x = 0;
+        out->y = 0;
+        out->w = rt->width;
+        out->h = rt->height;
+        return;
+    }
     int s = rt->ui_scale;
     int top = title_bar_h(rt) + s;
     /* Reserve 78*s at bottom so controls stay clear of ActionBar & elevated Signature circle */
@@ -1164,6 +1184,7 @@ int aui_diag_max_scroll(const android_runtime_t *rt) {
 
 int aui_actionbar_hit(const android_runtime_t *rt, int x, int y) {
     if (!rt) return ABAR_NONE;
+    if (aui_should_hide_chrome(rt)) return ABAR_NONE;
     int s = rt->ui_scale;
 
     if (rt->actionbar_hidden) {
@@ -1969,11 +1990,13 @@ static void draw_activity_screen(android_runtime_t *rt) {
         return;
     }
 
-    const char *title = act->title[0] ? act->title : act->package_name;
-    char badge[32];
-    snprintf(badge, sizeof(badge), "API %ld \xE2\x80\xA2 LIVE",
-             (long)(act->compat.target_sdk > 0 ? act->compat.target_sdk : 25));
-    draw_title_bar(rt, title, badge, BB10_OK);
+    if (!aui_should_hide_chrome(rt)) {
+        const char *title = act->title[0] ? act->title : act->package_name;
+        char badge[32];
+        snprintf(badge, sizeof(badge), "API %ld \xE2\x80\xA2 LIVE",
+                 (long)(act->compat.target_sdk > 0 ? act->compat.target_sdk : 25));
+        draw_title_bar(rt, title, badge, BB10_OK);
+    }
 
     canvas_rect_t vp;
     aui_activity_viewport(rt, &vp);
@@ -2074,7 +2097,9 @@ static void draw_toast_overlay(android_runtime_t *rt) {
     if (box_w > rt->width - 40 * s) box_w = rt->width - 40 * s;
     int box_h = th + pad_y * 2;
     int bx = (rt->width - box_w) / 2;
-    int by = rt->height - action_bar_h(rt) - box_h - 30 * s;
+    int by = aui_should_hide_chrome(rt)
+             ? (rt->height - box_h - 30 * s)
+             : (rt->height - action_bar_h(rt) - box_h - 30 * s);
 
     canvas_fill_round_rect(c, bx, by, box_w, box_h, 4 * s, BB10_TOAST_BG);
     canvas_stroke_round_rect(c, bx, by, box_w, box_h, 4 * s, s, BB10_PRIMARY);
@@ -2110,10 +2135,12 @@ void aui_render_frame(android_runtime_t *rt) {
 
     /* Overlaid Bottom ActionBar (unclipped for protruding (( N7 )) Signature Circle) */
     canvas_clip_reset(&rt->canvas);
-    draw_action_bar(rt);
+    if (!aui_should_hide_chrome(rt)) {
+        draw_action_bar(rt);
 
-    /* Non-blurring 3dp top indeterminate loading bar */
-    draw_top_loading_bar(rt);
+        /* Non-blurring 3dp top indeterminate loading bar */
+        draw_top_loading_bar(rt);
+    }
 
     /* Modal Drawers (Left Tab Sidebar / Right ActionSet Menu) over scrim */
     if (rt->drawer_mode == ADRAWER_LEFT) {

@@ -80,6 +80,16 @@ int android_runtime_resize(android_runtime_t *rt, int width, int height);
 void android_runtime_on_touch(android_runtime_t *rt, int type, int x, int y);
 
 /**
+ * Toggle the BB10 Right ActionSet overlay when user swipes down from the top bezel.
+ */
+void android_runtime_on_swipe_down(android_runtime_t *rt);
+
+/**
+ * Returns 1 if the runtime is running a direct-launched app in borderless standalone mode.
+ */
+int android_runtime_is_standalone_mode(const android_runtime_t *rt);
+
+/**
  * Dispatch a keyboard event (QNX SCREEN_PROPERTY_KEY_FLAGS & KEY_SYM).
  * Returns 1 if consumed by a focused EditText or UI action, 0 if unhandled
  * (allowing host shell to treat 'Q' as exit when not editing text).

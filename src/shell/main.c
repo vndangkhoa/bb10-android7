@@ -236,9 +236,35 @@ static int bb10_pin_to_homescreen(const char *icon_path,
     return -1;
 }
 
+static int handle_invoke_target_event(android_runtime_t *rt, bps_event_t *ev) {
+    const navigator_invoke_invocation_t *inv =
+        navigator_invoke_event_get_invocation(ev);
+    if (inv) {
+        const char *inv_action = navigator_invoke_invocation_get_action(inv);
+        const char *inv_uri = navigator_invoke_invocation_get_uri(inv);
+        const char *inv_target = navigator_invoke_invocation_get_target(inv);
+        const char *inv_type = navigator_invoke_invocation_get_type(inv);
+        log_line("[Host/Invoke] NAVIGATOR_INVOKE_TARGET target=%s action=%s type=%s uri=%s",
+                 inv_target ? inv_target : "(null)",
+                 inv_action ? inv_action : "(null)",
+                 inv_type ? inv_type : "(null)",
+                 inv_uri ? inv_uri : "(null)");
+        if (inv_uri && inv_uri[0]) {
+            int lrc = android_runtime_launch_package(rt, inv_uri);
+            log_line("[Host/Invoke] android_runtime_launch_package('%s') -> %d",
+                     inv_uri, lrc);
+            return 1;
+        }
+    } else {
+        log_line("[Host/Invoke] NAVIGATOR_INVOKE_TARGET received with NULL invocation");
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *launch_apk_arg = NULL;
     const char *launch_pkg_arg = NULL;
+    int launched_via_invoke = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--apk") == 0 && i + 1 < argc) {
             launch_apk_arg = argv[++i];
@@ -248,6 +274,8 @@ int main(int argc, char **argv) {
                    strncmp(argv[i], "http://bb10a7.local/", 20) == 0 ||
                    strncmp(argv[i], "https://bb10a7.local/", 21) == 0) {
             launch_pkg_arg = argv[i];
+        } else if (strncmp(argv[i], "invoke://", 9) == 0) {
+            launched_via_invoke = 1;
         } else if (strstr(argv[i], ".apk") != NULL) {
             launch_apk_arg = argv[i];
         }
@@ -416,6 +444,31 @@ int main(int argc, char **argv) {
     int pointer_down = 0;
     unsigned int frame = 0;
 
+    if (launched_via_invoke && !launch_pkg_arg && !launch_apk_arg) {
+        /* Drain initial NAVIGATOR_INVOKE_TARGET before first render so cold launch never flashes Launcher */
+        for (int probe = 0; probe < 12; probe++) {
+            bps_event_t *pre_ev = NULL;
+            if (bps_get_event(&pre_ev, 250) != BPS_SUCCESS || pre_ev == NULL) {
+                break;
+            }
+            if (bps_event_get_domain(pre_ev) == navigator_get_domain()) {
+                unsigned int code = bps_event_get_code(pre_ev);
+                if (code == NAVIGATOR_EXIT) {
+                    log_line("[Host] NAVIGATOR_EXIT received during invoke startup");
+                    running = 0;
+                    break;
+                } else if (code == NAVIGATOR_INVOKE_TARGET) {
+                    if (handle_invoke_target_event(rt, pre_ev)) {
+                        active = 1;
+                        break;
+                    }
+                } else if (code == NAVIGATOR_WINDOW_ACTIVE) {
+                    active = 1;
+                }
+            }
+        }
+    }
+
     while (running) {
         bps_event_t *ev = NULL;
         while (running && bps_get_event(&ev, active ? 16 : -1) == BPS_SUCCESS && ev != NULL) {
@@ -431,27 +484,12 @@ int main(int argc, char **argv) {
                     pointer_down = 0;
                 } else if (code == NAVIGATOR_WINDOW_ACTIVE) {
                     active = 1;
+                } else if (code == NAVIGATOR_SWIPE_DOWN) {
+                    log_line("[Host] NAVIGATOR_SWIPE_DOWN received");
+                    android_runtime_on_swipe_down(rt);
                 } else if (code == NAVIGATOR_INVOKE_TARGET) {
-                    const navigator_invoke_invocation_t *inv =
-                        navigator_invoke_event_get_invocation(ev);
-                    if (inv) {
-                        const char *inv_action = navigator_invoke_invocation_get_action(inv);
-                        const char *inv_uri = navigator_invoke_invocation_get_uri(inv);
-                        const char *inv_target = navigator_invoke_invocation_get_target(inv);
-                        const char *inv_type = navigator_invoke_invocation_get_type(inv);
-                        log_line("[Host/Invoke] NAVIGATOR_INVOKE_TARGET target=%s action=%s type=%s uri=%s",
-                                 inv_target ? inv_target : "(null)",
-                                 inv_action ? inv_action : "(null)",
-                                 inv_type ? inv_type : "(null)",
-                                 inv_uri ? inv_uri : "(null)");
-                        if (inv_uri && inv_uri[0]) {
-                            int lrc = android_runtime_launch_package(rt, inv_uri);
-                            log_line("[Host/Invoke] android_runtime_launch_package('%s') -> %d",
-                                     inv_uri, lrc);
-                            active = 1;
-                        }
-                    } else {
-                        log_line("[Host/Invoke] NAVIGATOR_INVOKE_TARGET received with NULL invocation");
+                    if (handle_invoke_target_event(rt, ev)) {
+                        active = 1;
                     }
                 }
             } else if (domain == screen_get_domain()) {

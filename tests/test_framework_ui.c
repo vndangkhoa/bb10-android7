@@ -881,11 +881,23 @@ static void test_homescreen_shortcuts_and_direct_launch(void) {
     assert(android_runtime_launch_package(rt, "bb10a7://launch/com.bb10.android7.notes") == 0);
     assert(android_runtime_activity_depth(rt) == 1);
     assert(rt->screen_mode == ASCREEN_ACTIVITY);
+    assert(android_runtime_is_standalone_mode(rt) == 1);
     assert(strcmp(afr_top_activity(rt)->package_name, "com.bb10.android7.notes") == 0);
+    {
+        canvas_rect_t vp;
+        aui_activity_viewport(rt, &vp);
+        assert(vp.x == 0 && vp.y == 0 && vp.w == 1440 && vp.h == 1440);
+        assert(aui_actionbar_hit(rt, 720, 1348) == ABAR_NONE);
+        assert(aui_actionbar_hit(rt, 1328, 1376) == ABAR_NONE);
+        android_runtime_tick_and_render(rt);
+        const canvas_t *fb = android_runtime_get_canvas(rt);
+        assert(canvas_get_pixel(fb, 10, 10) != 0xFF323232u);    /* No N7 TitleBar */
+        assert(canvas_get_pixel(fb, 720, 1292) != 0xFF0092CCu); /* No (( N7 )) circle */
+        assert(canvas_get_pixel(fb, 720, 1420) != 0xFF191919u); /* No N7 ActionBar */
+    }
 
-    /* Open Right ActionSet Menu and tap Item 3 ("Pin to Home Screen") while inside BB10 Notes */
-    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 1328, 1376);
-    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   1328, 1376);
+    /* Open Right ActionSet Menu via top-bezel swipe-down and tap Item 3 ("Pin to Home Screen") */
+    android_runtime_on_swipe_down(rt);
     assert(rt->drawer_mode == ADRAWER_RIGHT);
     /* Item 3 center in 1440p (s=2): row_y0=112, row_h=124 -> item 3 y=[484..608], mid=546 */
     android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 1200, 546);
@@ -925,7 +937,29 @@ static void test_homescreen_shortcuts_and_direct_launch(void) {
     assert(android_runtime_launch_package(rt_cold, cold_uri) == 0);
     assert(android_runtime_activity_depth(rt_cold) == 1);
     assert(rt_cold->screen_mode == ASCREEN_ACTIVITY);
+    assert(android_runtime_is_standalone_mode(rt_cold) == 1);
     assert(strcmp(afr_top_activity(rt_cold)->package_name, expect_pkg) == 0);
+    {
+        canvas_rect_t vp;
+        aui_activity_viewport(rt_cold, &vp);
+        assert(vp.x == 0 && vp.y == 0 && vp.w == 1440 && vp.h == 1440);
+        for (int f = 0; f < 4; f++) {
+            android_runtime_tick_and_render(rt_cold);
+        }
+        const canvas_t *fb = android_runtime_get_canvas(rt_cold);
+        assert(canvas_get_pixel(fb, 10, 10) != 0xFF323232u);    /* No N7 TitleBar */
+        assert(canvas_get_pixel(fb, 720, 1292) != 0xFF0092CCu); /* No (( N7 )) circle */
+        assert(canvas_get_pixel(fb, 720, 1420) != 0xFF191919u); /* No N7 ActionBar */
+        if (strcmp(expect_pkg, "com.facebook.lite") == 0 &&
+            afr_top_activity(rt_cold)->root_view != NULL &&
+            !afr_top_activity(rt_cold)->compat.is_compat_inspector) {
+            assert(canvas_get_pixel(fb, 10, 10) == 0xFF3B5998u);
+            assert(canvas_get_pixel(fb, 720, 1420) == 0xFF3B5998u);
+        }
+        /* Escape key in standalone root Activity exits cleanly back to BB10 OS */
+        assert(android_runtime_on_key(rt_cold, ANDROID_KEY_FLAG_DOWN, 0x1B) == 1);
+        assert(android_runtime_wants_exit(rt_cold) == 1);
+    }
     android_runtime_destroy(rt_cold);
 
     printf("[PASS] test_homescreen_shortcuts_and_direct_launch (pin=%d, pkg=%s)\n",

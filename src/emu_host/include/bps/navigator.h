@@ -10,6 +10,7 @@ extern "C" {
 #define NAVIGATOR_EXIT 0x01
 #define NAVIGATOR_WINDOW_ACTIVE 0x02
 #define NAVIGATOR_WINDOW_INACTIVE 0x03
+#define NAVIGATOR_SWIPE_DOWN 0x04
 #define NAVIGATOR_INVOKE_TARGET 0x10
 
 int navigator_get_domain(void);
