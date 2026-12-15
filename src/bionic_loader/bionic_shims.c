@@ -1,28 +1,41 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if defined(__QNXNTO__) && !defined(_QNX_SOURCE)
+#define _QNX_SOURCE
+#endif
 
 #include "bionic_loader.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
 #if defined(__QNXNTO__) || (defined(__linux__) && (defined(__arm__) || defined(__i386__)))
-#include <pthread.h>
+#include <poll.h>
+#include <sched.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #define BIONIC_REAL_SHIMS 1
 #else
 #define BIONIC_REAL_SHIMS 0
+#endif
+
+#if defined(BIONIC_USE_SYSTEM_ZLIB) || defined(HAVE_ZLIB)
+#define BIONIC_ZLIB_SYSTEM 1
+#include <zlib.h>
 #endif
 
 static bionic_log_sink_fn g_log_sink = NULL;
@@ -36,9 +49,46 @@ typedef struct {
     void *addr;
 } bionic_shim_entry_t;
 
+/* --- Dynamic Symbol Registry (ART / JNI / Framework hooks) --- */
+
+#define MAX_DYNAMIC_SHIMS 512
+
+typedef struct {
+    char name[128];
+    void *addr;
+    int in_use;
+} bionic_dyn_shim_t;
+
+static bionic_dyn_shim_t g_dyn_shims[MAX_DYNAMIC_SHIMS];
+static size_t g_dyn_shim_count = 0;
+static pthread_mutex_t g_dyn_shim_lock = PTHREAD_MUTEX_INITIALIZER;
+
+int bionic_register_symbol(const char *name, void *addr) {
+    if (!name || !name[0] || !addr) return -1;
+    pthread_mutex_lock(&g_dyn_shim_lock);
+    for (size_t i = 0; i < g_dyn_shim_count; i++) {
+        if (g_dyn_shims[i].in_use && strcmp(g_dyn_shims[i].name, name) == 0) {
+            g_dyn_shims[i].addr = addr;
+            pthread_mutex_unlock(&g_dyn_shim_lock);
+            return 0;
+        }
+    }
+    if (g_dyn_shim_count >= MAX_DYNAMIC_SHIMS) {
+        pthread_mutex_unlock(&g_dyn_shim_lock);
+        return -1;
+    }
+    snprintf(g_dyn_shims[g_dyn_shim_count].name,
+             sizeof(g_dyn_shims[g_dyn_shim_count].name), "%s", name);
+    g_dyn_shims[g_dyn_shim_count].addr = addr;
+    g_dyn_shims[g_dyn_shim_count].in_use = 1;
+    g_dyn_shim_count++;
+    pthread_mutex_unlock(&g_dyn_shim_lock);
+    return 0;
+}
+
 #if BIONIC_REAL_SHIMS
 
-/* --- Runtime / Errno / Stack Protector --- */
+/* --- Runtime / Errno / Stack Protector / C++ ABI --- */
 
 static uintptr_t shim_stack_chk_guard = 0x514e5837U; /* "QNX7" */
 
@@ -57,7 +107,7 @@ typedef struct {
     void *dso;
 } cxa_atexit_entry_t;
 
-static cxa_atexit_entry_t g_atexit_list[128];
+static cxa_atexit_entry_t g_atexit_list[256];
 static size_t g_atexit_count = 0;
 static pthread_mutex_t g_atexit_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -65,7 +115,7 @@ static int shim_cxa_atexit(void (*func)(void *), void *arg, void *dso) {
     if (!func) return 0;
     pthread_mutex_lock(&g_atexit_lock);
     int rc = -1;
-    if (g_atexit_count < 128) {
+    if (g_atexit_count < 256) {
         g_atexit_list[g_atexit_count].func = func;
         g_atexit_list[g_atexit_count].arg = arg;
         g_atexit_list[g_atexit_count].dso = dso;
@@ -76,13 +126,16 @@ static int shim_cxa_atexit(void (*func)(void *), void *arg, void *dso) {
     return rc;
 }
 
+static int shim_aeabi_atexit(void *arg, void (*func)(void *), void *dso) {
+    return shim_cxa_atexit(func, arg, dso);
+}
+
 static int shim_register_atfork(void (*prepare)(void), void (*parent)(void),
                                 void (*child)(void), void *dso) {
     (void)prepare;
     (void)parent;
     (void)child;
     (void)dso;
-    /* Guest DSOs run in-process without forking QNX; accept registration cleanly. */
     return 0;
 }
 
@@ -106,9 +159,97 @@ static void shim_cxa_finalize(void *dso) {
     pthread_mutex_unlock(&g_atexit_lock);
 }
 
+static void shim_cxa_pure_virtual(void) {
+    fprintf(stderr, "[bionic_shim] pure virtual method called\n");
+    abort();
+}
+
+static void shim_cxa_deleted_virtual(void) {
+    fprintf(stderr, "[bionic_shim] deleted virtual method called\n");
+    abort();
+}
+
+static pthread_mutex_t g_cxa_guard_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cxa_guard_cond = PTHREAD_COND_INITIALIZER;
+
+static int shim_cxa_guard_acquire(uint32_t *guard) {
+    if (!guard) return 0;
+    pthread_mutex_lock(&g_cxa_guard_lock);
+    while ((*guard & 0xffU) == 2U) {
+        pthread_cond_wait(&g_cxa_guard_cond, &g_cxa_guard_lock);
+    }
+    if ((*guard & 0xffU) == 1U) {
+        pthread_mutex_unlock(&g_cxa_guard_lock);
+        return 0;
+    }
+    *guard = 2U;
+    pthread_mutex_unlock(&g_cxa_guard_lock);
+    return 1;
+}
+
+static void shim_cxa_guard_release(uint32_t *guard) {
+    if (!guard) return;
+    pthread_mutex_lock(&g_cxa_guard_lock);
+    *guard = 1U;
+    pthread_cond_broadcast(&g_cxa_guard_cond);
+    pthread_mutex_unlock(&g_cxa_guard_lock);
+}
+
+static void shim_cxa_guard_abort(uint32_t *guard) {
+    if (!guard) return;
+    pthread_mutex_lock(&g_cxa_guard_lock);
+    *guard = 0U;
+    pthread_cond_broadcast(&g_cxa_guard_cond);
+    pthread_mutex_unlock(&g_cxa_guard_lock);
+}
+
+static void *shim_cxa_allocate_exception(size_t thrown_size) {
+    return calloc(1, thrown_size + 64);
+}
+
+static void shim_cxa_free_exception(void *thrown_obj) {
+    free(thrown_obj);
+}
+
+static void shim_cxa_throw(void *thrown_obj, void *tinfo, void (*dest)(void *)) {
+    (void)thrown_obj;
+    (void)tinfo;
+    (void)dest;
+    fprintf(stderr, "[bionic_shim] uncaught C++ exception in guest DSO\n");
+    abort();
+}
+
+static void *shim_cxa_begin_catch(void *exc) { return exc; }
+static void shim_cxa_end_catch(void) {}
+
+static char *shim_cxa_demangle(const char *mangled, char *buf, size_t *len, int *status) {
+    (void)mangled;
+    (void)buf;
+    (void)len;
+    if (status) *status = -2;
+    return NULL;
+}
+
+static void *shim_operator_new(unsigned int sz) {
+    return malloc(sz ? (size_t)sz : 1U);
+}
+
+static void shim_operator_delete(void *ptr) {
+    free(ptr);
+}
+
+static void shim_operator_delete_sized(void *ptr, unsigned int sz) {
+    (void)sz;
+    free(ptr);
+}
+
+/* --- System Calls / Process Info --- */
+
 static long shim_sysconf(int name) {
-    /* Android Bionic _SC_PAGESIZE=39, _SC_NPROCESSORS_CONF=96, _SC_NPROCESSORS_ONLN=97 */
+    /* Android Bionic _SC_* constants */
     switch (name) {
+    case 6:  return sysconf(_SC_CLK_TCK);
+    case 11: return sysconf(_SC_OPEN_MAX);
     case 39: return sysconf(_SC_PAGESIZE);
     case 96: return sysconf(_SC_NPROCESSORS_CONF);
     case 97: return sysconf(_SC_NPROCESSORS_ONLN);
@@ -118,6 +259,87 @@ static long shim_sysconf(int name) {
 
 static pid_t shim_gettid(void) {
     return (pid_t)(uintptr_t)pthread_self();
+}
+
+static char g_prctl_name[16] = "android_thread";
+static pthread_mutex_t g_prctl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int shim_prctl(int option, unsigned long arg2, unsigned long arg3,
+                      unsigned long arg4, unsigned long arg5) {
+    (void)arg3;
+    (void)arg4;
+    (void)arg5;
+    switch (option) {
+    case 15: /* PR_SET_NAME */
+        if (arg2) {
+            pthread_mutex_lock(&g_prctl_lock);
+            snprintf(g_prctl_name, sizeof(g_prctl_name), "%s", (const char *)(uintptr_t)arg2);
+            pthread_mutex_unlock(&g_prctl_lock);
+        }
+        return 0;
+    case 16: /* PR_GET_NAME */
+        if (arg2) {
+            pthread_mutex_lock(&g_prctl_lock);
+            snprintf((char *)(uintptr_t)arg2, 16, "%s", g_prctl_name);
+            pthread_mutex_unlock(&g_prctl_lock);
+        }
+        return 0;
+    case 3:  /* PR_GET_DUMPABLE */
+        return 1;
+    case 4:  /* PR_SET_DUMPABLE */
+    case 38: /* PR_SET_NO_NEW_PRIVS */
+    case 0x53564d41: /* PR_SET_VMA */
+        return 0;
+    default:
+        return 0;
+    }
+}
+
+static long shim_syscall(long number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    long ret = -1;
+
+    if (number == 224) {
+        /* SYS_gettid on ARM32 & i686 */
+        ret = (long)shim_gettid();
+    } else if (number == 240) {
+        /* SYS_futex(uaddr, op, val, timeout, uaddr2, val3) */
+        volatile int32_t *uaddr = va_arg(ap, volatile int32_t *);
+        int op = va_arg(ap, int);
+        int32_t val = va_arg(ap, int32_t);
+        const void *timeout = va_arg(ap, const void *);
+        ret = (long)bionic_futex(uaddr, op, val, timeout);
+    } else if (number == 384 || number == 355) {
+        /* SYS_getrandom(buf, buflen, flags) */
+        uint8_t *buf = va_arg(ap, uint8_t *);
+        size_t len = va_arg(ap, size_t);
+        (void)va_arg(ap, unsigned int);
+        if (!buf) {
+            errno = EFAULT;
+            ret = -1;
+        } else {
+            int fd = open("/dev/urandom", O_RDONLY);
+            if (fd >= 0) {
+                ssize_t nr = read(fd, buf, len);
+                close(fd);
+                ret = (long)nr;
+            } else {
+                uint32_t seed = (uint32_t)time(NULL) ^ (uint32_t)(uintptr_t)buf;
+                for (size_t i = 0; i < len; i++) {
+                    seed = seed * 1664525U + 1013904223U;
+                    buf[i] = (uint8_t)(seed >> 24);
+                }
+                ret = (long)len;
+            }
+        }
+    } else {
+        errno = ENOSYS;
+        ret = -1;
+    }
+
+    va_end(ap);
+    return ret;
 }
 
 /* --- Memory & Mmap --- */
@@ -130,6 +352,10 @@ static void *shim_memalign(size_t alignment, size_t size) {
 }
 
 static void *shim_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
+    if (!(flags & 0x20) && bionic_compat_is_ashmem_fd(fd)) {
+        return bionic_compat_mmap_ashmem(fd, len, prot, flags, (long)offset);
+    }
+
     int qprot = PROT_NONE;
     if (prot & 1) qprot |= PROT_READ;
     if (prot & 2) qprot |= PROT_WRITE;
@@ -152,6 +378,10 @@ static void *shim_mmap(void *addr, size_t len, int prot, int flags, int fd, off_
     return mmap(addr, len, qprot, qflags, fd, offset);
 }
 
+static void *shim_mmap64(void *addr, size_t len, int prot, int flags, int fd, int64_t offset) {
+    return shim_mmap(addr, len, prot, flags, fd, (off_t)offset);
+}
+
 static int shim_mprotect(void *addr, size_t len, int prot) {
     int qprot = PROT_NONE;
     if (prot & 1) qprot |= PROT_READ;
@@ -160,7 +390,101 @@ static int shim_mprotect(void *addr, size_t len, int prot) {
     return mprotect(addr, len, qprot);
 }
 
-/* --- Fortify / String Check Helpers --- */
+static int shim_madvise(void *addr, size_t len, int advice) {
+    (void)addr;
+    (void)len;
+    (void)advice;
+    return 0;
+}
+
+/* --- Strings, Formatting & Fortify Helpers --- */
+
+static char *shim_strndup(const char *s, size_t n) {
+    if (!s) return NULL;
+    size_t len = 0;
+    while (len < n && s[len] != '\0') len++;
+    char *copy = (char *)malloc(len + 1);
+    if (!copy) return NULL;
+    memcpy(copy, s, len);
+    copy[len] = '\0';
+    return copy;
+}
+
+static size_t shim_strlcpy(char *dst, const char *src, size_t siz) {
+    size_t slen = strlen(src);
+    if (siz > 0) {
+        size_t copy = (slen >= siz) ? (siz - 1) : slen;
+        memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return slen;
+}
+
+static size_t shim_strlcat(char *dst, const char *src, size_t siz) {
+    size_t dlen = 0;
+    while (dlen < siz && dst[dlen] != '\0') dlen++;
+    size_t slen = strlen(src);
+    if (dlen == siz) return siz + slen;
+    size_t rem = siz - dlen - 1;
+    size_t copy = (slen < rem) ? slen : rem;
+    if (copy > 0) memcpy(dst + dlen, src, copy);
+    dst[dlen + copy] = '\0';
+    return dlen + slen;
+}
+
+static int shim_vasprintf(char **strp, const char *fmt, va_list ap) {
+    if (!strp || !fmt) return -1;
+    va_list ap_copy;
+    va_copy(ap_copy, ap);
+    int needed = vsnprintf(NULL, 0, fmt, ap_copy);
+    va_end(ap_copy);
+    if (needed < 0) {
+        *strp = NULL;
+        return -1;
+    }
+    char *buf = (char *)malloc((size_t)needed + 1);
+    if (!buf) {
+        *strp = NULL;
+        return -1;
+    }
+    int written = vsnprintf(buf, (size_t)needed + 1, fmt, ap);
+    *strp = buf;
+    return written;
+}
+
+static int shim_asprintf(char **strp, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = shim_vasprintf(strp, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static char *shim_stpcpy(char *dst, const char *src) {
+    while ((*dst = *src) != '\0') {
+        dst++;
+        src++;
+    }
+    return dst;
+}
+
+static int shim_strerror_r(int errnum, char *buf, size_t buflen) {
+    if (!buf || buflen == 0) return EINVAL;
+    const char *msg = strerror(errnum);
+    snprintf(buf, buflen, "%s", msg ? msg : "unknown error");
+    return 0;
+}
+
+static int shim_isalpha(int c) { return isalpha(c); }
+static int shim_isdigit(int c) { return isdigit(c); }
+static int shim_isalnum(int c) { return isalnum(c); }
+static int shim_isspace(int c) { return isspace(c); }
+static int shim_isxdigit(int c) { return isxdigit(c); }
+static int shim_isprint(int c) { return isprint(c); }
+static int shim_islower(int c) { return islower(c); }
+static int shim_isupper(int c) { return isupper(c); }
+static int shim_tolower(int c) { return tolower(c); }
+static int shim_toupper(int c) { return toupper(c); }
 
 static void *shim_memcpy_chk(void *dst, const void *src, size_t len, size_t dst_len) {
     if (len > dst_len) shim_stack_chk_fail();
@@ -181,6 +505,29 @@ static char *shim_strcpy_chk(char *dst, const char *src, size_t dst_len) {
     size_t n = strlen(src) + 1;
     if (n > dst_len) shim_stack_chk_fail();
     return memcpy(dst, src, n);
+}
+
+static char *shim_strncpy_chk(char *dst, const char *src, size_t len, size_t dst_len) {
+    if (len > dst_len) shim_stack_chk_fail();
+    return strncpy(dst, src, len);
+}
+
+static char *shim_strcat_chk(char *dst, const char *src, size_t dst_len) {
+    size_t dlen = strlen(dst);
+    size_t slen = strlen(src);
+    if (dlen + slen + 1 > dst_len) shim_stack_chk_fail();
+    memcpy(dst + dlen, src, slen + 1);
+    return dst;
+}
+
+static size_t shim_strlcpy_chk(char *dst, const char *src, size_t siz, size_t dst_len) {
+    if (siz > dst_len) shim_stack_chk_fail();
+    return shim_strlcpy(dst, src, siz);
+}
+
+static size_t shim_strlcat_chk(char *dst, const char *src, size_t siz, size_t dst_len) {
+    if (siz > dst_len) shim_stack_chk_fail();
+    return shim_strlcat(dst, src, siz);
 }
 
 static size_t shim_strlen_chk(const char *s, size_t s_len) {
@@ -207,7 +554,21 @@ static int shim_snprintf_chk(char *dst, size_t size, int flags, size_t dst_len,
     return r;
 }
 
-/* --- Stdio / File Descriptors --- */
+static int shim_vsprintf_chk(char *dst, int flags, size_t dst_len, const char *fmt, va_list ap) {
+    (void)flags;
+    return vsnprintf(dst, dst_len, fmt, ap);
+}
+
+static int shim_sprintf_chk(char *dst, int flags, size_t dst_len, const char *fmt, ...) {
+    (void)flags;
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(dst, dst_len, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+/* --- Stdio / File Descriptors / Ioctl / Stat --- */
 
 static int shim_stdin_tag = 0;
 static int shim_stdout_tag = 0;
@@ -267,23 +628,103 @@ static long shim_ftell(FILE *f) {
     return ftell(unwrap_file(f));
 }
 
-static int shim_open(const char *path, int bflags, ...) {
+static int shim_open_impl(const char *path, int bflags, mode_t mode) {
+    if (!path) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (strcmp(path, "/dev/ashmem") == 0) {
+        return bionic_ashmem_open_dev();
+    }
     int qflags = bflags & O_ACCMODE;
     if (bflags & 0100) qflags |= O_CREAT;
     if (bflags & 0200) qflags |= O_EXCL;
     if (bflags & 01000) qflags |= O_TRUNC;
     if (bflags & 02000) qflags |= O_APPEND;
     if (bflags & 04000) qflags |= O_NONBLOCK;
+#ifdef O_CLOEXEC
     if (bflags & 02000000) qflags |= O_CLOEXEC;
-    mode_t mode = 0;
+#endif
     if (qflags & O_CREAT) {
+        return open(path, qflags, mode);
+    }
+    return open(path, qflags);
+}
+
+static int shim_open(const char *path, int bflags, ...) {
+    mode_t mode = 0;
+    if (bflags & 0100) {
         va_list ap;
         va_start(ap, bflags);
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
-        return open(path, qflags, mode);
     }
-    return open(path, qflags);
+    return shim_open_impl(path, bflags, mode);
+}
+
+static int shim_open_2(const char *path, int bflags) {
+    return shim_open_impl(path, bflags, 0);
+}
+
+static int shim_close(int fd) {
+    return bionic_compat_close(fd);
+}
+
+static ssize_t shim_read(int fd, void *buf, size_t count) {
+    return (ssize_t)bionic_compat_read(fd, buf, count);
+}
+
+static ssize_t shim_write(int fd, const void *buf, size_t count) {
+    return (ssize_t)bionic_compat_write(fd, buf, count);
+}
+
+static ssize_t shim_read_chk(int fd, void *buf, size_t count, size_t buf_size) {
+    if (count > buf_size) shim_stack_chk_fail();
+    return shim_read(fd, buf, count);
+}
+
+static ssize_t shim_write_chk(int fd, const void *buf, size_t count, size_t buf_size) {
+    if (count > buf_size) shim_stack_chk_fail();
+    return shim_write(fd, buf, count);
+}
+
+static int shim_ioctl(int fd, unsigned long req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+
+    if (bionic_compat_is_ashmem_fd(fd)) {
+        return bionic_ashmem_ioctl(fd, req, arg);
+    }
+    return ioctl(fd, (int)req, (void *)(uintptr_t)arg);
+}
+
+static int shim_fcntl(int fd, int cmd, ...) {
+    va_list ap;
+    va_start(ap, cmd);
+    long arg = va_arg(ap, long);
+    va_end(ap);
+    return fcntl(fd, cmd, arg);
+}
+
+static int shim_pipe2(int pipefd[2], int flags) {
+    if (pipe(pipefd) != 0) return -1;
+    if (flags & 04000) {
+        int fl0 = fcntl(pipefd[0], F_GETFL, 0);
+        int fl1 = fcntl(pipefd[1], F_GETFL, 0);
+        if (fl0 >= 0) (void)fcntl(pipefd[0], F_SETFL, fl0 | O_NONBLOCK);
+        if (fl1 >= 0) (void)fcntl(pipefd[1], F_SETFL, fl1 | O_NONBLOCK);
+    }
+    if (flags & 02000000) {
+        (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+    }
+    return 0;
+}
+
+static int shim_ftruncate64(int fd, int64_t len) {
+    return ftruncate(fd, (off_t)len);
 }
 
 /* --- ABI-Safe QNX Pthread Shims (Android 4-byte mutex/cond -> QNX structs) --- */
@@ -309,6 +750,7 @@ typedef struct {
 static mutex_slot_t g_mutex_slots[MAX_SHIM_SYNC];
 static cond_slot_t g_cond_slots[MAX_SHIM_SYNC];
 static pthread_mutex_t g_sync_table_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_once_cond = PTHREAD_COND_INITIALIZER;
 
 static pthread_mutex_t *resolve_qnx_mutex(bionic_mutex_t *bm, int create_if_missing) {
     if (!bm) return NULL;
@@ -348,8 +790,11 @@ static pthread_mutex_t *resolve_qnx_mutex(bionic_mutex_t *bm, int create_if_miss
 }
 
 static int shim_pthread_mutex_init(bionic_mutex_t *bm, const void *battr) {
-    (void)battr;
     if (!bm) return EINVAL;
+    if (battr) {
+        int attr_val = *(const int *)battr;
+        bm->value = (attr_val & 0x3) << 14;
+    }
     pthread_mutex_t *m = resolve_qnx_mutex(bm, 1);
     return m ? 0 : ENOMEM;
 }
@@ -383,6 +828,25 @@ static int shim_pthread_mutex_trylock(bionic_mutex_t *bm) {
 static int shim_pthread_mutex_unlock(bionic_mutex_t *bm) {
     pthread_mutex_t *m = resolve_qnx_mutex(bm, 0);
     return m ? pthread_mutex_unlock(m) : EINVAL;
+}
+
+static int shim_pthread_mutexattr_init(int *attr) {
+    if (attr) *attr = 0;
+    return 0;
+}
+static int shim_pthread_mutexattr_destroy(int *attr) {
+    (void)attr;
+    return 0;
+}
+static int shim_pthread_mutexattr_settype(int *attr, int type) {
+    if (!attr) return EINVAL;
+    *attr = (*attr & ~0x3) | (type & 0x3);
+    return 0;
+}
+static int shim_pthread_mutexattr_gettype(const int *attr, int *type) {
+    if (!attr || !type) return EINVAL;
+    *type = *attr & 0x3;
+    return 0;
 }
 
 static pthread_cond_t *resolve_qnx_cond(bionic_cond_t *bc, int create_if_missing) {
@@ -443,6 +907,14 @@ static int shim_pthread_cond_wait(bionic_cond_t *bc, bionic_mutex_t *bm) {
     return pthread_cond_wait(c, m);
 }
 
+static int shim_pthread_cond_timedwait(bionic_cond_t *bc, bionic_mutex_t *bm,
+                                       const struct timespec *abstime) {
+    pthread_cond_t *c = resolve_qnx_cond(bc, 1);
+    pthread_mutex_t *m = resolve_qnx_mutex(bm, 1);
+    if (!c || !m || !abstime) return EINVAL;
+    return pthread_cond_timedwait(c, m, abstime);
+}
+
 static int shim_pthread_cond_signal(bionic_cond_t *bc) {
     pthread_cond_t *c = resolve_qnx_cond(bc, 1);
     return c ? pthread_cond_signal(c) : EINVAL;
@@ -453,13 +925,33 @@ static int shim_pthread_cond_broadcast(bionic_cond_t *bc) {
     return c ? pthread_cond_broadcast(c) : EINVAL;
 }
 
+static int shim_pthread_condattr_init(int *attr) { if (attr) *attr = 0; return 0; }
+static int shim_pthread_condattr_destroy(int *attr) { (void)attr; return 0; }
+static int shim_pthread_condattr_setclock(int *attr, int clk) { if (attr) *attr = clk; return 0; }
+
+static int shim_pthread_rwlockattr_init(long *attr) { if (attr) *attr = 0; return 0; }
+static int shim_pthread_rwlockattr_destroy(long *attr) { (void)attr; return 0; }
+static int shim_pthread_rwlockattr_setpshared(long *attr, int p) { if (attr) *attr = p; return 0; }
+static int shim_pthread_rwlockattr_getpshared(const long *attr, int *p) {
+    if (!attr || !p) return EINVAL;
+    *p = (int)*attr;
+    return 0;
+}
+
 static int shim_pthread_once(bionic_once_t *once_ctrl, void (*init_routine)(void)) {
     if (!once_ctrl || !init_routine) return EINVAL;
     pthread_mutex_lock(&g_sync_table_lock);
+    while (*once_ctrl == 1) {
+        pthread_cond_wait(&g_once_cond, &g_sync_table_lock);
+    }
     if (*once_ctrl == 0) {
         *once_ctrl = 1;
         pthread_mutex_unlock(&g_sync_table_lock);
         init_routine();
+        pthread_mutex_lock(&g_sync_table_lock);
+        *once_ctrl = 2;
+        pthread_cond_broadcast(&g_once_cond);
+        pthread_mutex_unlock(&g_sync_table_lock);
         return 0;
     }
     pthread_mutex_unlock(&g_sync_table_lock);
@@ -489,6 +981,23 @@ static long shim_pthread_self(void) {
     return (long)pthread_self();
 }
 
+static int shim_pthread_equal(long t1, long t2) {
+    return pthread_equal((pthread_t)t1, (pthread_t)t2);
+}
+
+static int shim_pthread_attr_init(void *attr) { (void)attr; return 0; }
+static int shim_pthread_attr_destroy(void *attr) { (void)attr; return 0; }
+static int shim_pthread_attr_setdetachstate(void *attr, int state) {
+    (void)attr;
+    (void)state;
+    return 0;
+}
+static int shim_pthread_attr_setstacksize(void *attr, size_t sz) {
+    (void)attr;
+    (void)sz;
+    return 0;
+}
+
 static int shim_pthread_key_create(int *key, void (*dtor)(void *)) {
     pthread_key_t qk;
     int rc = pthread_key_create(&qk, dtor);
@@ -515,9 +1024,9 @@ static int shim_clock_gettime(int bionic_clk_id, struct timespec *tp) {
     switch (bionic_clk_id) {
     case 0: qclk = CLOCK_REALTIME; break;
     case 1:
-    case 7: qclk = CLOCK_MONOTONIC; break;
     case 2:
-    case 3: qclk = CLOCK_MONOTONIC; break;
+    case 3:
+    case 7: qclk = CLOCK_MONOTONIC; break;
     default: qclk = CLOCK_REALTIME; break;
     }
     return clock_gettime(qclk, tp);
@@ -564,14 +1073,18 @@ static void shim_android_log_assert(const char *cond, const char *tag, const cha
 
 /* --- Dynamic Loader (libdl) --- */
 
-static char g_dlerror_buf[256] = "";
-
 static void *shim_dlopen(const char *filename, int flag) {
     (void)flag;
-    return bionic_dlopen(filename, g_dlerror_buf, sizeof(g_dlerror_buf));
+    char errbuf[256];
+    return bionic_dlopen(filename, errbuf, sizeof(errbuf));
 }
 
 static void *shim_dlsym(void *handle, const char *symbol) {
+    uintptr_t hval = (uintptr_t)handle;
+    /* Android Bionic 32-bit RTLD_DEFAULT = (void*)-1, RTLD_NEXT = (void*)-2, POSIX NULL */
+    if (handle == NULL || hval == (uintptr_t)0xffffffffU || hval == (uintptr_t)0xfffffffeU) {
+        return bionic_dlsym_global(symbol);
+    }
     return bionic_dlsym((bionic_handle_t *)handle, symbol);
 }
 
@@ -580,8 +1093,81 @@ static int shim_dlclose(void *handle) {
 }
 
 static const char *shim_dlerror(void) {
-    return g_dlerror_buf[0] ? g_dlerror_buf : NULL;
+    return bionic_dlerror();
 }
+
+/* --- zlib Shims (forwards to system libz when BIONIC_USE_SYSTEM_ZLIB is set) --- */
+
+#ifndef BIONIC_ZLIB_SYSTEM
+
+static unsigned long shim_crc32(unsigned long crc, const uint8_t *buf, unsigned int len) {
+    if (!buf) return 0UL;
+    uint32_t c = (uint32_t)crc ^ 0xffffffffU;
+    for (unsigned int i = 0; i < len; i++) {
+        c ^= (uint32_t)buf[i];
+        for (int b = 0; b < 8; b++) {
+            c = (c >> 1) ^ (0xedb88320U & (0U - (c & 1U)));
+        }
+    }
+    return (unsigned long)(c ^ 0xffffffffU);
+}
+
+static unsigned long shim_adler32(unsigned long adler, const uint8_t *buf, unsigned int len) {
+    if (!buf) return 1UL;
+    uint32_t s1 = (uint32_t)(adler & 0xffffU);
+    uint32_t s2 = (uint32_t)((adler >> 16) & 0xffffU);
+    for (unsigned int i = 0; i < len; i++) {
+        s1 = (s1 + buf[i]) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+    }
+    return (unsigned long)((s2 << 16) | s1);
+}
+
+static const char *shim_zlibVersion(void) { return "1.2.8-bb10"; }
+static int shim_inflateInit_(void *strm, const char *ver, int sz) {
+    (void)strm; (void)ver; (void)sz;
+    return -2; /* Z_STREAM_ERROR */
+}
+static int shim_inflateInit2_(void *strm, int wbits, const char *ver, int sz) {
+    (void)strm; (void)wbits; (void)ver; (void)sz;
+    return -2;
+}
+static int shim_inflate(void *strm, int flush) { (void)strm; (void)flush; return -2; }
+static int shim_inflateEnd(void *strm) { (void)strm; return 0; }
+static int shim_inflateReset(void *strm) { (void)strm; return 0; }
+static int shim_deflateInit_(void *strm, int level, const char *ver, int sz) {
+    (void)strm; (void)level; (void)ver; (void)sz;
+    return -2;
+}
+static int shim_deflateInit2_(void *strm, int level, int method, int wbits,
+                              int memlevel, int strategy, const char *ver, int sz) {
+    (void)strm; (void)level; (void)method; (void)wbits;
+    (void)memlevel; (void)strategy; (void)ver; (void)sz;
+    return -2;
+}
+static int shim_deflate(void *strm, int flush) { (void)strm; (void)flush; return -2; }
+static int shim_deflateEnd(void *strm) { (void)strm; return 0; }
+static int shim_deflateReset(void *strm) { (void)strm; return 0; }
+static int shim_uncompress(uint8_t *dst, unsigned long *dstlen,
+                           const uint8_t *src, unsigned long srclen) {
+    (void)dst; (void)dstlen; (void)src; (void)srclen;
+    return -2;
+}
+static int shim_compress(uint8_t *dst, unsigned long *dstlen,
+                         const uint8_t *src, unsigned long srclen) {
+    (void)dst; (void)dstlen; (void)src; (void)srclen;
+    return -2;
+}
+static int shim_compress2(uint8_t *dst, unsigned long *dstlen,
+                          const uint8_t *src, unsigned long srclen, int level) {
+    (void)dst; (void)dstlen; (void)src; (void)srclen; (void)level;
+    return -2;
+}
+static unsigned long shim_compressBound(unsigned long srclen) {
+    return srclen + (srclen >> 12) + (srclen >> 14) + (srclen >> 25) + 13UL;
+}
+
+#endif /* !BIONIC_ZLIB_SYSTEM */
 
 /* --- ARM EABI Runtime Helpers --- */
 
@@ -616,10 +1202,28 @@ static int g_host_dummy = 0;
 #endif /* BIONIC_REAL_SHIMS */
 
 static const bionic_shim_entry_t g_shims[] = {
-    /* Bionic runtime */
+    /* Bionic runtime & C++ ABI */
     { "__errno", SHIM_FN(shim_errno) },
     { "__cxa_atexit", SHIM_FN(shim_cxa_atexit) },
     { "__cxa_finalize", SHIM_FN(shim_cxa_finalize) },
+    { "__aeabi_atexit", SHIM_FN(shim_aeabi_atexit) },
+    { "__cxa_pure_virtual", SHIM_FN(shim_cxa_pure_virtual) },
+    { "__cxa_deleted_virtual", SHIM_FN(shim_cxa_deleted_virtual) },
+    { "__cxa_guard_acquire", SHIM_FN(shim_cxa_guard_acquire) },
+    { "__cxa_guard_release", SHIM_FN(shim_cxa_guard_release) },
+    { "__cxa_guard_abort", SHIM_FN(shim_cxa_guard_abort) },
+    { "__cxa_allocate_exception", SHIM_FN(shim_cxa_allocate_exception) },
+    { "__cxa_free_exception", SHIM_FN(shim_cxa_free_exception) },
+    { "__cxa_throw", SHIM_FN(shim_cxa_throw) },
+    { "__cxa_begin_catch", SHIM_FN(shim_cxa_begin_catch) },
+    { "__cxa_end_catch", SHIM_FN(shim_cxa_end_catch) },
+    { "__cxa_demangle", SHIM_FN(shim_cxa_demangle) },
+    { "_Znwj", SHIM_FN(shim_operator_new) },
+    { "_Znaj", SHIM_FN(shim_operator_new) },
+    { "_ZdlPv", SHIM_FN(shim_operator_delete) },
+    { "_ZdaPv", SHIM_FN(shim_operator_delete) },
+    { "_ZdlPvj", SHIM_FN(shim_operator_delete_sized) },
+    { "_ZdaPvj", SHIM_FN(shim_operator_delete_sized) },
     { "__register_atfork", SHIM_FN(shim_register_atfork) },
     { "pthread_atfork", SHIM_FN(shim_pthread_atfork) },
     { "__stack_chk_fail", SHIM_FN(shim_stack_chk_fail) },
@@ -628,9 +1232,19 @@ static const bionic_shim_entry_t g_shims[] = {
     { "exit", SHIM_FN(exit) },
     { "_exit", SHIM_FN(_exit) },
     { "getenv", SHIM_FN(getenv) },
+    { "setenv", SHIM_FN(setenv) },
+    { "unsetenv", SHIM_FN(unsetenv) },
     { "sysconf", SHIM_FN(shim_sysconf) },
     { "getpid", SHIM_FN(getpid) },
+    { "getppid", SHIM_FN(getppid) },
+    { "getuid", SHIM_FN(getuid) },
+    { "geteuid", SHIM_FN(geteuid) },
+    { "getgid", SHIM_FN(getgid) },
+    { "getegid", SHIM_FN(getegid) },
     { "gettid", SHIM_FN(shim_gettid) },
+    { "syscall", SHIM_FN(shim_syscall) },
+    { "prctl", SHIM_FN(shim_prctl) },
+    { "sched_yield", SHIM_FN(sched_yield) },
 
     /* Memory */
     { "malloc", SHIM_FN(malloc) },
@@ -640,10 +1254,12 @@ static const bionic_shim_entry_t g_shims[] = {
     { "memalign", SHIM_FN(shim_memalign) },
     { "posix_memalign", SHIM_FN(posix_memalign) },
     { "mmap", SHIM_FN(shim_mmap) },
+    { "mmap64", SHIM_FN(shim_mmap64) },
     { "munmap", SHIM_FN(munmap) },
     { "mprotect", SHIM_FN(shim_mprotect) },
+    { "madvise", SHIM_FN(shim_madvise) },
 
-    /* Strings & formatting */
+    /* Strings, formatting, stdlib & ctype */
     { "memcpy", SHIM_FN(memcpy) },
     { "memmove", SHIM_FN(memmove) },
     { "memset", SHIM_FN(memset) },
@@ -653,39 +1269,116 @@ static const bionic_shim_entry_t g_shims[] = {
     { "strnlen", SHIM_FN(strnlen) },
     { "strcmp", SHIM_FN(strcmp) },
     { "strncmp", SHIM_FN(strncmp) },
+    { "strcasecmp", SHIM_FN(strcasecmp) },
+    { "strncasecmp", SHIM_FN(strncasecmp) },
     { "strcpy", SHIM_FN(strcpy) },
     { "strncpy", SHIM_FN(strncpy) },
+    { "stpcpy", SHIM_FN(shim_stpcpy) },
     { "strcat", SHIM_FN(strcat) },
+    { "strncat", SHIM_FN(strncat) },
+    { "strlcpy", SHIM_FN(shim_strlcpy) },
+    { "strlcat", SHIM_FN(shim_strlcat) },
     { "strchr", SHIM_FN(strchr) },
     { "strrchr", SHIM_FN(strrchr) },
     { "strstr", SHIM_FN(strstr) },
+    { "strcspn", SHIM_FN(strcspn) },
+    { "strspn", SHIM_FN(strspn) },
+    { "strpbrk", SHIM_FN(strpbrk) },
+    { "strtok", SHIM_FN(strtok) },
+    { "strtok_r", SHIM_FN(strtok_r) },
     { "strdup", SHIM_FN(strdup) },
+    { "strndup", SHIM_FN(shim_strndup) },
+    { "strerror", SHIM_FN(strerror) },
+    { "strerror_r", SHIM_FN(shim_strerror_r) },
     { "strtol", SHIM_FN(strtol) },
     { "strtoul", SHIM_FN(strtoul) },
     { "strtoll", SHIM_FN(strtoll) },
+    { "strtoull", SHIM_FN(strtoull) },
     { "strtod", SHIM_FN(strtod) },
+    { "strtof", SHIM_FN(strtof) },
     { "atoi", SHIM_FN(atoi) },
+    { "atol", SHIM_FN(atol) },
+    { "atoll", SHIM_FN(atoll) },
+    { "atof", SHIM_FN(atof) },
+    { "qsort", SHIM_FN(qsort) },
+    { "bsearch", SHIM_FN(bsearch) },
     { "snprintf", SHIM_FN(snprintf) },
     { "vsnprintf", SHIM_FN(vsnprintf) },
     { "sprintf", SHIM_FN(sprintf) },
     { "vsprintf", SHIM_FN(vsprintf) },
+    { "asprintf", SHIM_FN(shim_asprintf) },
+    { "vasprintf", SHIM_FN(shim_vasprintf) },
     { "sscanf", SHIM_FN(sscanf) },
+    { "vsscanf", SHIM_FN(vsscanf) },
+    { "isalpha", SHIM_FN(shim_isalpha) },
+    { "isdigit", SHIM_FN(shim_isdigit) },
+    { "isalnum", SHIM_FN(shim_isalnum) },
+    { "isspace", SHIM_FN(shim_isspace) },
+    { "isxdigit", SHIM_FN(shim_isxdigit) },
+    { "isprint", SHIM_FN(shim_isprint) },
+    { "islower", SHIM_FN(shim_islower) },
+    { "isupper", SHIM_FN(shim_isupper) },
+    { "tolower", SHIM_FN(shim_tolower) },
+    { "toupper", SHIM_FN(shim_toupper) },
     { "__memcpy_chk", SHIM_FN(shim_memcpy_chk) },
     { "__memmove_chk", SHIM_FN(shim_memmove_chk) },
     { "__memset_chk", SHIM_FN(shim_memset_chk) },
     { "__strcpy_chk", SHIM_FN(shim_strcpy_chk) },
+    { "__strncpy_chk", SHIM_FN(shim_strncpy_chk) },
+    { "__strcat_chk", SHIM_FN(shim_strcat_chk) },
+    { "__strlcpy_chk", SHIM_FN(shim_strlcpy_chk) },
+    { "__strlcat_chk", SHIM_FN(shim_strlcat_chk) },
     { "__strlen_chk", SHIM_FN(shim_strlen_chk) },
     { "__vsnprintf_chk", SHIM_FN(shim_vsnprintf_chk) },
     { "__snprintf_chk", SHIM_FN(shim_snprintf_chk) },
+    { "__vsprintf_chk", SHIM_FN(shim_vsprintf_chk) },
+    { "__sprintf_chk", SHIM_FN(shim_sprintf_chk) },
 
-    /* File descriptors & stdio */
+    /* Linux epoll / eventfd / ashmem */
+    { "epoll_create", SHIM_FN(bionic_epoll_create) },
+    { "epoll_create1", SHIM_FN(bionic_epoll_create1) },
+    { "epoll_ctl", SHIM_FN(bionic_epoll_ctl) },
+    { "epoll_wait", SHIM_FN(bionic_epoll_wait) },
+    { "epoll_pwait", SHIM_FN(bionic_epoll_pwait) },
+    { "eventfd", SHIM_FN(bionic_eventfd) },
+    { "eventfd_read", SHIM_FN(bionic_eventfd_read) },
+    { "eventfd_write", SHIM_FN(bionic_eventfd_write) },
+    { "ashmem_create_region", SHIM_FN(bionic_ashmem_create_region) },
+    { "ashmem_set_prot_region", SHIM_FN(bionic_ashmem_set_prot) },
+    { "ashmem_get_size_region", SHIM_FN(bionic_ashmem_get_size) },
+
+    /* File descriptors, stat & stdio */
     { "open", SHIM_FN(shim_open) },
-    { "close", SHIM_FN(close) },
-    { "read", SHIM_FN(read) },
-    { "write", SHIM_FN(write) },
+    { "open64", SHIM_FN(shim_open) },
+    { "__open_2", SHIM_FN(shim_open_2) },
+    { "close", SHIM_FN(shim_close) },
+    { "read", SHIM_FN(shim_read) },
+    { "write", SHIM_FN(shim_write) },
+    { "__read_chk", SHIM_FN(shim_read_chk) },
+    { "__write_chk", SHIM_FN(shim_write_chk) },
+    { "ioctl", SHIM_FN(shim_ioctl) },
+    { "fcntl", SHIM_FN(shim_fcntl) },
+    { "pipe", SHIM_FN(pipe) },
+    { "pipe2", SHIM_FN(shim_pipe2) },
+    { "dup", SHIM_FN(dup) },
+    { "dup2", SHIM_FN(dup2) },
+    { "poll", SHIM_FN(poll) },
     { "lseek", SHIM_FN(lseek) },
+    { "ftruncate", SHIM_FN(ftruncate) },
+    { "ftruncate64", SHIM_FN(shim_ftruncate64) },
+    { "stat", SHIM_FN(bionic_stat_path) },
+    { "stat64", SHIM_FN(bionic_stat_path) },
+    { "lstat", SHIM_FN(bionic_lstat_path) },
+    { "lstat64", SHIM_FN(bionic_lstat_path) },
+    { "fstat", SHIM_FN(bionic_fstat_fd) },
+    { "fstat64", SHIM_FN(bionic_fstat_fd) },
     { "unlink", SHIM_FN(unlink) },
     { "access", SHIM_FN(access) },
+    { "mkdir", SHIM_FN(mkdir) },
+    { "rmdir", SHIM_FN(rmdir) },
+    { "rename", SHIM_FN(rename) },
+    { "getcwd", SHIM_FN(getcwd) },
+    { "chdir", SHIM_FN(chdir) },
     { "stdin", SHIM_DATA(shim_stdin_ptr) },
     { "stdout", SHIM_DATA(shim_stdout_ptr) },
     { "stderr", SHIM_DATA(shim_stderr_ptr) },
@@ -708,16 +1401,40 @@ static const bionic_shim_entry_t g_shims[] = {
     { "pthread_join", SHIM_FN(shim_pthread_join) },
     { "pthread_detach", SHIM_FN(shim_pthread_detach) },
     { "pthread_self", SHIM_FN(shim_pthread_self) },
+    { "pthread_equal", SHIM_FN(shim_pthread_equal) },
+    { "pthread_attr_init", SHIM_FN(shim_pthread_attr_init) },
+    { "pthread_attr_destroy", SHIM_FN(shim_pthread_attr_destroy) },
+    { "pthread_attr_setdetachstate", SHIM_FN(shim_pthread_attr_setdetachstate) },
+    { "pthread_attr_setstacksize", SHIM_FN(shim_pthread_attr_setstacksize) },
     { "pthread_mutex_init", SHIM_FN(shim_pthread_mutex_init) },
     { "pthread_mutex_destroy", SHIM_FN(shim_pthread_mutex_destroy) },
     { "pthread_mutex_lock", SHIM_FN(shim_pthread_mutex_lock) },
     { "pthread_mutex_trylock", SHIM_FN(shim_pthread_mutex_trylock) },
     { "pthread_mutex_unlock", SHIM_FN(shim_pthread_mutex_unlock) },
+    { "pthread_mutexattr_init", SHIM_FN(shim_pthread_mutexattr_init) },
+    { "pthread_mutexattr_destroy", SHIM_FN(shim_pthread_mutexattr_destroy) },
+    { "pthread_mutexattr_settype", SHIM_FN(shim_pthread_mutexattr_settype) },
+    { "pthread_mutexattr_gettype", SHIM_FN(shim_pthread_mutexattr_gettype) },
     { "pthread_cond_init", SHIM_FN(shim_pthread_cond_init) },
     { "pthread_cond_destroy", SHIM_FN(shim_pthread_cond_destroy) },
     { "pthread_cond_wait", SHIM_FN(shim_pthread_cond_wait) },
+    { "pthread_cond_timedwait", SHIM_FN(shim_pthread_cond_timedwait) },
     { "pthread_cond_signal", SHIM_FN(shim_pthread_cond_signal) },
     { "pthread_cond_broadcast", SHIM_FN(shim_pthread_cond_broadcast) },
+    { "pthread_condattr_init", SHIM_FN(shim_pthread_condattr_init) },
+    { "pthread_condattr_destroy", SHIM_FN(shim_pthread_condattr_destroy) },
+    { "pthread_condattr_setclock", SHIM_FN(shim_pthread_condattr_setclock) },
+    { "pthread_rwlock_init", SHIM_FN(bionic_pthread_rwlock_init) },
+    { "pthread_rwlock_destroy", SHIM_FN(bionic_pthread_rwlock_destroy) },
+    { "pthread_rwlock_rdlock", SHIM_FN(bionic_pthread_rwlock_rdlock) },
+    { "pthread_rwlock_tryrdlock", SHIM_FN(bionic_pthread_rwlock_tryrdlock) },
+    { "pthread_rwlock_wrlock", SHIM_FN(bionic_pthread_rwlock_wrlock) },
+    { "pthread_rwlock_trywrlock", SHIM_FN(bionic_pthread_rwlock_trywrlock) },
+    { "pthread_rwlock_unlock", SHIM_FN(bionic_pthread_rwlock_unlock) },
+    { "pthread_rwlockattr_init", SHIM_FN(shim_pthread_rwlockattr_init) },
+    { "pthread_rwlockattr_destroy", SHIM_FN(shim_pthread_rwlockattr_destroy) },
+    { "pthread_rwlockattr_setpshared", SHIM_FN(shim_pthread_rwlockattr_setpshared) },
+    { "pthread_rwlockattr_getpshared", SHIM_FN(shim_pthread_rwlockattr_getpshared) },
     { "pthread_once", SHIM_FN(shim_pthread_once) },
     { "pthread_key_create", SHIM_FN(shim_pthread_key_create) },
     { "pthread_key_delete", SHIM_FN(shim_pthread_key_delete) },
@@ -756,6 +1473,45 @@ static const bionic_shim_entry_t g_shims[] = {
     { "exp", SHIM_FN(exp) },
     { "expf", SHIM_FN(expf) },
 
+    /* zlib (libz) */
+#ifdef BIONIC_ZLIB_SYSTEM
+    { "crc32", SHIM_FN(crc32) },
+    { "adler32", SHIM_FN(adler32) },
+    { "zlibVersion", SHIM_FN(zlibVersion) },
+    { "inflateInit_", SHIM_FN(inflateInit_) },
+    { "inflateInit2_", SHIM_FN(inflateInit2_) },
+    { "inflate", SHIM_FN(inflate) },
+    { "inflateEnd", SHIM_FN(inflateEnd) },
+    { "inflateReset", SHIM_FN(inflateReset) },
+    { "deflateInit_", SHIM_FN(deflateInit_) },
+    { "deflateInit2_", SHIM_FN(deflateInit2_) },
+    { "deflate", SHIM_FN(deflate) },
+    { "deflateEnd", SHIM_FN(deflateEnd) },
+    { "deflateReset", SHIM_FN(deflateReset) },
+    { "uncompress", SHIM_FN(uncompress) },
+    { "compress", SHIM_FN(compress) },
+    { "compress2", SHIM_FN(compress2) },
+    { "compressBound", SHIM_FN(compressBound) },
+#else
+    { "crc32", SHIM_FN(shim_crc32) },
+    { "adler32", SHIM_FN(shim_adler32) },
+    { "zlibVersion", SHIM_FN(shim_zlibVersion) },
+    { "inflateInit_", SHIM_FN(shim_inflateInit_) },
+    { "inflateInit2_", SHIM_FN(shim_inflateInit2_) },
+    { "inflate", SHIM_FN(shim_inflate) },
+    { "inflateEnd", SHIM_FN(shim_inflateEnd) },
+    { "inflateReset", SHIM_FN(shim_inflateReset) },
+    { "deflateInit_", SHIM_FN(shim_deflateInit_) },
+    { "deflateInit2_", SHIM_FN(shim_deflateInit2_) },
+    { "deflate", SHIM_FN(shim_deflate) },
+    { "deflateEnd", SHIM_FN(shim_deflateEnd) },
+    { "deflateReset", SHIM_FN(shim_deflateReset) },
+    { "uncompress", SHIM_FN(shim_uncompress) },
+    { "compress", SHIM_FN(shim_compress) },
+    { "compress2", SHIM_FN(shim_compress2) },
+    { "compressBound", SHIM_FN(shim_compressBound) },
+#endif
+
     /* Android logging (liblog) */
     { "__android_log_print", SHIM_FN(shim_android_log_print) },
     { "__android_log_vprint", SHIM_FN(shim_android_log_vprint) },
@@ -789,6 +1545,18 @@ static const bionic_shim_entry_t g_shims[] = {
 
 void *bionic_resolve_shim(const char *symbol) {
     if (!symbol) return NULL;
+
+    /* Check dynamically registered symbols first (allows ART/JNI/Framework overrides) */
+    pthread_mutex_lock(&g_dyn_shim_lock);
+    for (size_t i = 0; i < g_dyn_shim_count; i++) {
+        if (g_dyn_shims[i].in_use && strcmp(g_dyn_shims[i].name, symbol) == 0) {
+            void *addr = g_dyn_shims[i].addr;
+            pthread_mutex_unlock(&g_dyn_shim_lock);
+            return addr;
+        }
+    }
+    pthread_mutex_unlock(&g_dyn_shim_lock);
+
     size_t n = sizeof(g_shims) / sizeof(g_shims[0]);
     for (size_t i = 0; i < n; i++) {
         if (strcmp(g_shims[i].name, symbol) == 0) {
@@ -799,5 +1567,8 @@ void *bionic_resolve_shim(const char *symbol) {
 }
 
 size_t bionic_shim_count(void) {
-    return sizeof(g_shims) / sizeof(g_shims[0]);
+    pthread_mutex_lock(&g_dyn_shim_lock);
+    size_t dyn = g_dyn_shim_count;
+    pthread_mutex_unlock(&g_dyn_shim_lock);
+    return (sizeof(g_shims) / sizeof(g_shims[0])) + dyn;
 }

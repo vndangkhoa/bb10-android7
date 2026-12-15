@@ -1,11 +1,15 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if defined(__QNXNTO__) && !defined(_QNX_SOURCE)
+#define _QNX_SOURCE
+#endif
 
 #include "bionic_loader.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,6 +80,7 @@
 #define DT_SYMENT 11
 #define DT_INIT 12
 #define DT_FINI 13
+#define DT_SONAME 14
 #define DT_REL 17
 #define DT_RELSZ 18
 #define DT_PLTREL 20
@@ -89,6 +94,13 @@
 #define PAGE_SIZE_ARM 4096U
 #define PAGE_ALIGN_DOWN(x) ((x) & ~(PAGE_SIZE_ARM - 1U))
 #define PAGE_ALIGN_UP(x) (((x) + PAGE_SIZE_ARM - 1U) & ~(PAGE_SIZE_ARM - 1U))
+
+#define MAX_SEARCH_PATHS   32
+#define MAX_LOADED_MODULES 64
+#define MAX_MODULE_DEPS    32
+
+#define MOD_STATE_LOADING  1
+#define MOD_STATE_READY    2
 
 typedef struct {
     uint8_t e_ident[EI_NIDENT];
@@ -141,6 +153,12 @@ typedef struct {
 } Elf32_Rel_t;
 
 struct bionic_handle {
+    char path[512];
+    char soname[128];
+    int refcount;
+    int state;
+    int is_shim_pseudo;
+    int ctors_ran;
     uint8_t *base;
     uintptr_t load_bias;
     size_t map_size;
@@ -153,13 +171,198 @@ struct bionic_handle {
     uint32_t fini_fn;
     uint32_t fini_array;
     uint32_t fini_arraysz;
+    bionic_handle_t *deps[MAX_MODULE_DEPS];
+    size_t dep_count;
 };
 
+/* --- Search Path & Error State & Loaded Module Registry --- */
+
+static char g_search_paths[MAX_SEARCH_PATHS][256];
+static size_t g_search_path_count = 0;
+
+static bionic_handle_t *g_loaded_modules[MAX_LOADED_MODULES];
+static size_t g_loaded_count = 0;
+
+static char g_last_dlerror[256] = "";
+static int g_has_dlerror = 0;
+
+static pthread_mutex_t g_loader_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void set_err(char *errbuf, size_t errbuf_sz, const char *msg) {
+    if (msg && msg[0] != '\0') {
+        snprintf(g_last_dlerror, sizeof(g_last_dlerror), "%s", msg);
+        g_has_dlerror = 1;
+    }
     if (errbuf && errbuf_sz > 0) {
-        snprintf(errbuf, errbuf_sz, "%s", msg ? msg : "unknown error");
+        snprintf(errbuf, errbuf_sz, "%s", msg ? msg : "");
     }
 }
+
+const char *bionic_dlerror(void) {
+    if (!g_has_dlerror) return NULL;
+    g_has_dlerror = 0;
+    return g_last_dlerror;
+}
+
+void bionic_add_search_path(const char *dir) {
+    if (!dir || !dir[0]) return;
+    char norm[256];
+    snprintf(norm, sizeof(norm), "%s", dir);
+    size_t len = strlen(norm);
+    while (len > 1 && norm[len - 1] == '/') {
+        norm[--len] = '\0';
+    }
+
+    pthread_mutex_lock(&g_loader_lock);
+    for (size_t i = 0; i < g_search_path_count; i++) {
+        if (strcmp(g_search_paths[i], norm) == 0) {
+            pthread_mutex_unlock(&g_loader_lock);
+            return;
+        }
+    }
+    if (g_search_path_count < MAX_SEARCH_PATHS) {
+        snprintf(g_search_paths[g_search_path_count],
+                 sizeof(g_search_paths[0]), "%s", norm);
+        g_search_path_count++;
+    }
+    pthread_mutex_unlock(&g_loader_lock);
+}
+
+void bionic_clear_search_paths(void) {
+    pthread_mutex_lock(&g_loader_lock);
+    g_search_path_count = 0;
+    pthread_mutex_unlock(&g_loader_lock);
+}
+
+size_t bionic_loaded_count(void) {
+    pthread_mutex_lock(&g_loader_lock);
+    size_t c = g_loaded_count;
+    pthread_mutex_unlock(&g_loader_lock);
+    return c;
+}
+
+const char *bionic_loaded_name(size_t index) {
+    pthread_mutex_lock(&g_loader_lock);
+    const char *res = NULL;
+    if (index < g_loaded_count && g_loaded_modules[index]) {
+        res = g_loaded_modules[index]->soname;
+    }
+    pthread_mutex_unlock(&g_loader_lock);
+    return res;
+}
+
+static const char *path_basename(const char *path) {
+    if (!path) return "";
+    const char *slash = strrchr(path, '/');
+    return slash ? (slash + 1) : path;
+}
+
+static void path_dirname(const char *path, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!path) return;
+    const char *slash = strrchr(path, '/');
+    if (!slash) return;
+    size_t len = (size_t)(slash - path);
+    if (len == 0) {
+        snprintf(out, out_sz, "/");
+    } else {
+        if (len >= out_sz) len = out_sz - 1;
+        memcpy(out, path, len);
+        out[len] = '\0';
+    }
+}
+
+static int is_system_shimmed_lib(const char *name) {
+    static const char *const k_system_libs[] = {
+        "libc.so",
+        "libm.so",
+        "libdl.so",
+        "liblog.so",
+        "libz.so",
+        "libandroid.so",
+        "libGLESv2.so",
+        "libEGL.so",
+        "libOpenSLES.so",
+        "libstdc++.so",
+        "libc++_shared.so",
+        "libGLESv1_CM.so",
+        "libGLESv3.so",
+        "libjnigraphics.so"
+    };
+    const char *base = path_basename(name);
+    for (size_t i = 0; i < sizeof(k_system_libs) / sizeof(k_system_libs[0]); i++) {
+        if (strcmp(base, k_system_libs[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Resolve a library name to a filesystem path.
+ * Returns:
+ *   1 = found on disk (out_path populated)
+ *   2 = system/shimmed library not overridden in search paths (skip DT_NEEDED)
+ *   0 = not found
+ */
+static int resolve_library_path(const char *name, const char *parent_dir,
+                                int is_needed, char *out_path, size_t out_sz) {
+    if (!name || !name[0]) return 0;
+
+    if (strchr(name, '/') != NULL) {
+        if (access(name, R_OK) == 0) {
+            snprintf(out_path, out_sz, "%s", name);
+            return 1;
+        }
+        return 0;
+    }
+
+    /* 1. Check registered search paths first (allows APK overrides of system/C++ libs) */
+    pthread_mutex_lock(&g_loader_lock);
+    size_t sp_count = g_search_path_count;
+    char sp_copy[MAX_SEARCH_PATHS][256];
+    for (size_t i = 0; i < sp_count; i++) {
+        snprintf(sp_copy[i], sizeof(sp_copy[i]), "%s", g_search_paths[i]);
+    }
+    pthread_mutex_unlock(&g_loader_lock);
+
+    for (size_t i = 0; i < sp_count; i++) {
+        char cand[512];
+        int n = snprintf(cand, sizeof(cand), "%s/%s", sp_copy[i], name);
+        if (n > 0 && (size_t)n < sizeof(cand) && access(cand, R_OK) == 0) {
+            snprintf(out_path, out_sz, "%s", cand);
+            return 1;
+        }
+    }
+
+    /* 2. Skip system/shimmed libraries unless found in search paths */
+    if (is_system_shimmed_lib(name)) {
+        return 2;
+    }
+
+    /* 3. Check parent DSO's directory */
+    if (parent_dir && parent_dir[0]) {
+        char cand[512];
+        int n = snprintf(cand, sizeof(cand), "%s/%s", parent_dir, name);
+        if (n > 0 && (size_t)n < sizeof(cand) && access(cand, R_OK) == 0) {
+            snprintf(out_path, out_sz, "%s", cand);
+            return 1;
+        }
+    }
+
+    /* 4. Check current directory */
+    if (!is_needed || access(name, R_OK) == 0) {
+        if (access(name, R_OK) == 0) {
+            snprintf(out_path, out_sz, "%s", name);
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/* --- ELF Hashing & Symbol Lookup --- */
 
 static uint32_t elf_sysv_hash(const char *name) {
     const uint8_t *p = (const uint8_t *)name;
@@ -374,6 +577,83 @@ static void flush_icache(void *base, size_t len) {
 #endif
 }
 
+static bionic_handle_t *find_loaded_module(const char *path, const char *soname) {
+    const char *base = path ? path_basename(path) : NULL;
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        bionic_handle_t *m = g_loaded_modules[i];
+        if (!m) continue;
+        if (path && m->path[0] && strcmp(m->path, path) == 0) return m;
+        if (soname && soname[0] && strcmp(m->soname, soname) == 0) return m;
+        if (base && base[0] && strcmp(m->soname, base) == 0) return m;
+    }
+    return NULL;
+}
+
+static int register_module(bionic_handle_t *h) {
+    if (g_loaded_count >= MAX_LOADED_MODULES) return -1;
+    g_loaded_modules[g_loaded_count++] = h;
+    return 0;
+}
+
+static void unregister_module(bionic_handle_t *h) {
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        if (g_loaded_modules[i] == h) {
+            for (size_t j = i + 1; j < g_loaded_count; j++) {
+                g_loaded_modules[j - 1] = g_loaded_modules[j];
+            }
+            g_loaded_count--;
+            g_loaded_modules[g_loaded_count] = NULL;
+            return;
+        }
+    }
+}
+
+static void *lookup_own_symbol(bionic_handle_t *h, const char *symbol) {
+    if (!h || !symbol || h->is_shim_pseudo) return NULL;
+    const Elf32_Sym_t *sym = NULL;
+    if (h->gnu_hash) {
+        sym = lookup_sym_gnu(h->gnu_hash, h->symtab, h->strtab, symbol);
+    }
+    if (!sym && h->sysv_hash) {
+        sym = lookup_sym_sysv(h->sysv_hash, h->symtab, h->strtab, symbol);
+    }
+    if (!sym || sym->st_shndx == SHN_UNDEF) return NULL;
+    return (void *)(h->load_bias + sym->st_value);
+}
+
+static void *lookup_symbol_with_deps(bionic_handle_t *h, const char *symbol,
+                                     bionic_handle_t **visited, size_t *visited_cnt) {
+    if (!h || !symbol) return NULL;
+    for (size_t i = 0; i < *visited_cnt; i++) {
+        if (visited[i] == h) return NULL;
+    }
+    if (*visited_cnt < MAX_LOADED_MODULES) {
+        visited[(*visited_cnt)++] = h;
+    }
+
+    if (h->is_shim_pseudo) {
+        return bionic_resolve_shim(symbol);
+    }
+
+    void *addr = lookup_own_symbol(h, symbol);
+    if (addr) return addr;
+
+    for (size_t i = 0; i < h->dep_count; i++) {
+        addr = lookup_symbol_with_deps(h->deps[i], symbol, visited, visited_cnt);
+        if (addr) return addr;
+    }
+    return NULL;
+}
+
+void *bionic_dlsym_global(const char *symbol) {
+    if (!symbol) return NULL;
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        void *addr = lookup_own_symbol(g_loaded_modules[i], symbol);
+        if (addr) return addr;
+    }
+    return bionic_resolve_shim(symbol);
+}
+
 static int resolve_reloc_symbol(bionic_handle_t *h, uint32_t sym_idx,
                                 uint32_t *out_addr, size_t *out_size,
                                 char *errbuf, size_t errbuf_sz) {
@@ -381,19 +661,47 @@ static int resolve_reloc_symbol(bionic_handle_t *h, uint32_t sym_idx,
     const char *name = h->strtab + sym->st_name;
     if (out_size) *out_size = sym->st_size;
 
+    /* 1. Defined in this module itself */
     if (sym->st_shndx != SHN_UNDEF) {
         *out_addr = (uint32_t)(h->load_bias + sym->st_value);
         return 0;
     }
+
+    /* 2. Defined in this module's loaded DT_NEEDED dependencies */
+    bionic_handle_t *visited[MAX_LOADED_MODULES];
+    size_t visited_cnt = 1;
+    visited[0] = h;
+    for (size_t i = 0; i < h->dep_count; i++) {
+        void *dep_sym = lookup_symbol_with_deps(h->deps[i], name, visited, &visited_cnt);
+        if (dep_sym) {
+            *out_addr = (uint32_t)(uintptr_t)dep_sym;
+            return 0;
+        }
+    }
+
+    /* 3. Defined in any other loaded Android DSO */
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        if (g_loaded_modules[i] == h) continue;
+        void *other_sym = lookup_own_symbol(g_loaded_modules[i], name);
+        if (other_sym) {
+            *out_addr = (uint32_t)(uintptr_t)other_sym;
+            return 0;
+        }
+    }
+
+    /* 4. Dynamic registered symbols + built-in Bionic->QNX shims */
     void *shim = bionic_resolve_shim(name);
     if (shim) {
         *out_addr = (uint32_t)(uintptr_t)shim;
         return 0;
     }
+
+    /* 5. Weak undefined symbols resolve to 0 */
     if (ELF32_ST_BIND(sym->st_info) == STB_WEAK) {
         *out_addr = 0;
         return 0;
     }
+
     char msg[256];
     snprintf(msg, sizeof(msg), "unresolved Bionic symbol: %s", name);
     set_err(errbuf, errbuf_sz, msg);
@@ -505,14 +813,60 @@ static int apply_relocs(bionic_handle_t *h, const Elf32_Rel_t *rels, size_t rel_
     return 0;
 }
 
-bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz) {
-    if (!path) {
+static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *parent_dir,
+                                               char *errbuf, size_t errbuf_sz) {
+    if (!path || !path[0]) {
         set_err(errbuf, errbuf_sz, "null path");
         return NULL;
     }
 
+    /* Check if already loaded by requested path or soname */
+    bionic_handle_t *existing = find_loaded_module(path, path_basename(path));
+    if (existing) {
+        existing->refcount++;
+        set_err(errbuf, errbuf_sz, "");
+        return existing;
+    }
+
+    char resolved_path[512];
+    int rrc = resolve_library_path(path, parent_dir, 0, resolved_path, sizeof(resolved_path));
+    if (rrc == 2) {
+        /* Explicit dlopen of a system/shimmed library (e.g., dlopen("libc.so")) */
+        bionic_handle_t *ph = (bionic_handle_t *)calloc(1, sizeof(bionic_handle_t));
+        if (!ph) {
+            set_err(errbuf, errbuf_sz, "out of memory allocating shim handle");
+            return NULL;
+        }
+        snprintf(ph->path, sizeof(ph->path), "%s", path);
+        snprintf(ph->soname, sizeof(ph->soname), "%s", path_basename(path));
+        ph->refcount = 1;
+        ph->state = MOD_STATE_READY;
+        ph->is_shim_pseudo = 1;
+        if (register_module(ph) != 0) {
+            free(ph);
+            set_err(errbuf, errbuf_sz, "loaded module registry full");
+            return NULL;
+        }
+        set_err(errbuf, errbuf_sz, "");
+        return ph;
+    }
+    if (rrc != 1) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "library not found: %s", path);
+        set_err(errbuf, errbuf_sz, msg);
+        return NULL;
+    }
+
+    /* Re-check registry using resolved path */
+    existing = find_loaded_module(resolved_path, path_basename(resolved_path));
+    if (existing) {
+        existing->refcount++;
+        set_err(errbuf, errbuf_sz, "");
+        return existing;
+    }
+
     size_t file_sz = 0;
-    uint8_t *file_buf = read_entire_file(path, &file_sz, errbuf, errbuf_sz);
+    uint8_t *file_buf = read_entire_file(resolved_path, &file_sz, errbuf, errbuf_sz);
     if (!file_buf) return NULL;
 
 #if defined(__i386__) || defined(__X86__)
@@ -585,6 +939,10 @@ bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz)
         return NULL;
     }
 
+    snprintf(h->path, sizeof(h->path), "%s", resolved_path);
+    snprintf(h->soname, sizeof(h->soname), "%s", path_basename(resolved_path));
+    h->refcount = 1;
+    h->state = MOD_STATE_LOADING;
     h->base = (uint8_t *)mapped;
     h->load_bias = load_bias;
     h->map_size = span;
@@ -598,6 +956,8 @@ bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz)
     uint32_t init_fn = 0;
     uint32_t init_array = 0;
     uint32_t init_arraysz = 0;
+    uint32_t soname_off = 0;
+    int has_soname = 0;
 
     for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
         switch (d->d_tag) {
@@ -615,6 +975,10 @@ bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz)
             break;
         case DT_GNU_HASH:
             h->gnu_hash = (const uint32_t *)(load_bias + d->d_un.d_ptr);
+            break;
+        case DT_SONAME:
+            soname_off = d->d_un.d_val;
+            has_soname = 1;
             break;
         case DT_REL:
             rel = (const Elf32_Rel_t *)(load_bias + d->d_un.d_ptr);
@@ -647,7 +1011,7 @@ bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz)
             h->fini_arraysz = d->d_un.d_val;
             break;
         case DT_RELA:
-            set_err(errbuf, errbuf_sz, "DT_RELA unexpected for ARM32");
+            set_err(errbuf, errbuf_sz, "DT_RELA unexpected for ELF32");
             free(h);
             munmap(mapped, span);
             return NULL;
@@ -663,72 +1027,180 @@ bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz)
         return NULL;
     }
 
-    if (apply_relocs(h, rel, relsz, errbuf, errbuf_sz) != 0 ||
-        apply_relocs(h, jmprel, pltrelsz, errbuf, errbuf_sz) != 0) {
+    if (has_soname && h->strtab[soname_off] != '\0') {
+        snprintf(h->soname, sizeof(h->soname), "%s", h->strtab + soname_off);
+    }
+
+    /* Register BEFORE loading DT_NEEDED so circular dependencies terminate cleanly */
+    if (register_module(h) != 0) {
+        set_err(errbuf, errbuf_sz, "loaded module registry full");
         free(h);
         munmap(mapped, span);
         return NULL;
     }
 
-    flush_icache(mapped, span);
+    /* Recursively load DT_NEEDED dependencies */
+    char this_dir[512];
+    path_dirname(resolved_path, this_dir, sizeof(this_dir));
 
-    if (init_fn != 0) {
-        typedef void (*ctor_fn_t)(void);
-        ctor_fn_t fn = (ctor_fn_t)(load_bias + init_fn);
-        fn();
+    for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
+        if (d->d_tag != DT_NEEDED) continue;
+        const char *needed = h->strtab + d->d_un.d_val;
+        if (!needed || !needed[0]) continue;
+
+        /* Already loaded (including self/cycle)? */
+        bionic_handle_t *dep = find_loaded_module(NULL, needed);
+        if (dep) {
+            if (dep != h && h->dep_count < MAX_MODULE_DEPS) {
+                dep->refcount++;
+                h->deps[h->dep_count++] = dep;
+            }
+            continue;
+        }
+
+        char dep_path[512];
+        int dr = resolve_library_path(needed, this_dir, 1, dep_path, sizeof(dep_path));
+        if (dr == 2) {
+            /* System/shimmed library not overridden in search paths -> skip */
+            continue;
+        }
+        if (dr != 1) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "DT_NEEDED library not found: %s", needed);
+            set_err(errbuf, errbuf_sz, msg);
+            goto fail_rollback;
+        }
+
+        dep = bionic_dlopen_internal(dep_path, this_dir, errbuf, errbuf_sz);
+        if (!dep) {
+            goto fail_rollback;
+        }
+        if (dep != h && h->dep_count < MAX_MODULE_DEPS) {
+            h->deps[h->dep_count++] = dep;
+        }
     }
-    if (init_array != 0 && init_arraysz > 0) {
-        typedef void (*ctor_fn_t)(void);
-        const uint32_t *arr = (const uint32_t *)(load_bias + init_array);
-        size_t n = init_arraysz / sizeof(uint32_t);
-        for (size_t i = 0; i < n; i++) {
-            if (arr[i] != 0 && arr[i] != 0xffffffffU) {
-                ctor_fn_t fn = (ctor_fn_t)(uintptr_t)arr[i];
-                fn();
+
+    /* Apply relocations (resolving across loaded DSOs before falling back to shims) */
+    if (apply_relocs(h, rel, relsz, errbuf, errbuf_sz) != 0 ||
+        apply_relocs(h, jmprel, pltrelsz, errbuf, errbuf_sz) != 0) {
+        goto fail_rollback;
+    }
+
+    flush_icache(mapped, span);
+    h->state = MOD_STATE_READY;
+
+    /* Run ELF constructors once */
+    if (!h->ctors_ran) {
+        h->ctors_ran = 1;
+        if (init_fn != 0) {
+            typedef void (*ctor_fn_t)(void);
+            ctor_fn_t fn = (ctor_fn_t)(load_bias + init_fn);
+            fn();
+        }
+        if (init_array != 0 && init_arraysz > 0) {
+            typedef void (*ctor_fn_t)(void);
+            const uint32_t *arr = (const uint32_t *)(load_bias + init_array);
+            size_t n = init_arraysz / sizeof(uint32_t);
+            for (size_t i = 0; i < n; i++) {
+                if (arr[i] != 0 && arr[i] != 0xffffffffU) {
+                    ctor_fn_t fn = (ctor_fn_t)(uintptr_t)arr[i];
+                    fn();
+                }
             }
         }
     }
 
     set_err(errbuf, errbuf_sz, "");
     return h;
+
+fail_rollback:
+    unregister_module(h);
+    for (size_t i = 0; i < h->dep_count; i++) {
+        if (h->deps[i]) {
+            bionic_dlclose(h->deps[i]);
+        }
+    }
+    munmap(mapped, span);
+    free(h);
+    return NULL;
+}
+
+bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz) {
+    return bionic_dlopen_internal(path, NULL, errbuf, errbuf_sz);
 }
 
 void *bionic_dlsym(bionic_handle_t *h, const char *symbol) {
-    if (!h || !symbol) return NULL;
-    const Elf32_Sym_t *sym = NULL;
-    if (h->gnu_hash) {
-        sym = lookup_sym_gnu(h->gnu_hash, h->symtab, h->strtab, symbol);
+    if (!symbol) {
+        set_err(NULL, 0, "null symbol");
+        return NULL;
     }
-    if (!sym && h->sysv_hash) {
-        sym = lookup_sym_sysv(h->sysv_hash, h->symtab, h->strtab, symbol);
+    if (!h) {
+        void *addr = bionic_dlsym_global(symbol);
+        if (!addr) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "symbol not found: %s", symbol);
+            set_err(NULL, 0, msg);
+        }
+        return addr;
     }
-    if (!sym || sym->st_shndx == SHN_UNDEF) return NULL;
-    return (void *)(h->load_bias + sym->st_value);
+    bionic_handle_t *visited[MAX_LOADED_MODULES];
+    size_t visited_cnt = 0;
+    void *addr = lookup_symbol_with_deps(h, symbol, visited, &visited_cnt);
+    if (!addr) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "symbol not found: %s", symbol);
+        set_err(NULL, 0, msg);
+    }
+    return addr;
 }
 
 int bionic_dlclose(bionic_handle_t *h) {
-    if (!h) return -1;
-    if (h->fini_array != 0 && h->fini_arraysz > 0) {
-        typedef void (*dtor_fn_t)(void);
-        const uint32_t *arr = (const uint32_t *)(h->load_bias + h->fini_array);
-        size_t n = h->fini_arraysz / sizeof(uint32_t);
-        for (size_t i = n; i > 0; i--) {
-            uint32_t ptr = arr[i - 1];
-            if (ptr != 0 && ptr != 0xffffffffU) {
-                dtor_fn_t fn = (dtor_fn_t)(uintptr_t)ptr;
-                fn();
+    if (!h) {
+        set_err(NULL, 0, "null handle in dlclose");
+        return -1;
+    }
+    if (h->refcount > 1) {
+        h->refcount--;
+        return 0;
+    }
+
+    unregister_module(h);
+
+    if (!h->is_shim_pseudo) {
+        if (h->fini_array != 0 && h->fini_arraysz > 0) {
+            typedef void (*dtor_fn_t)(void);
+            const uint32_t *arr = (const uint32_t *)(h->load_bias + h->fini_array);
+            size_t n = h->fini_arraysz / sizeof(uint32_t);
+            for (size_t i = n; i > 0; i--) {
+                uint32_t ptr = arr[i - 1];
+                if (ptr != 0 && ptr != 0xffffffffU) {
+                    dtor_fn_t fn = (dtor_fn_t)(uintptr_t)ptr;
+                    fn();
+                }
             }
         }
+        if (h->fini_fn != 0) {
+            typedef void (*dtor_fn_t)(void);
+            dtor_fn_t fn = (dtor_fn_t)(h->load_bias + h->fini_fn);
+            fn();
+        }
+        if (h->base && h->map_size > 0) {
+            munmap(h->base, h->map_size);
+        }
     }
-    if (h->fini_fn != 0) {
-        typedef void (*dtor_fn_t)(void);
-        dtor_fn_t fn = (dtor_fn_t)(h->load_bias + h->fini_fn);
-        fn();
-    }
-    if (h->base && h->map_size > 0) {
-        munmap(h->base, h->map_size);
+
+    bionic_handle_t *deps_copy[MAX_MODULE_DEPS];
+    size_t dep_cnt = h->dep_count;
+    for (size_t i = 0; i < dep_cnt; i++) {
+        deps_copy[i] = h->deps[i];
     }
     free(h);
+
+    for (size_t i = 0; i < dep_cnt; i++) {
+        if (deps_copy[i]) {
+            bionic_dlclose(deps_copy[i]);
+        }
+    }
     return 0;
 }
 
@@ -742,20 +1214,32 @@ bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz)
 
 void *bionic_dlsym(bionic_handle_t *h, const char *symbol) {
     (void)h;
-    (void)symbol;
+    if (!symbol) {
+        set_err(NULL, 0, "null symbol");
+        return NULL;
+    }
+    set_err(NULL, 0, "bionic_dlsym unavailable on 64-bit host");
     return NULL;
+}
+
+void *bionic_dlsym_global(const char *symbol) {
+    return bionic_resolve_shim(symbol);
 }
 
 int bionic_dlclose(bionic_handle_t *h) {
     (void)h;
+    set_err(NULL, 0, "invalid handle");
     return -1;
 }
 
 #endif /* BIONIC_CAN_LOAD_NATIVE */
 
+/* --- Offline / Multi-DSO ELF Inspection --- */
+
 static void inspect_reloc_table(const Elf32_Rel_t *rels, size_t rel_bytes,
                                 uint16_t machine,
                                 const Elf32_Sym_t *symtab, const char *strtab,
+                                char dep_paths[][512], size_t dep_count,
                                 bionic_elf_info_t *info) {
     if (!rels || rel_bytes == 0 || !symtab || !strtab) return;
     size_t count = rel_bytes / sizeof(Elf32_Rel_t);
@@ -785,7 +1269,17 @@ static void inspect_reloc_table(const Elf32_Rel_t *rels, size_t rel_bytes,
         }
         if (duplicate) continue;
 
-        int resolved = (bionic_resolve_shim(name) != NULL);
+        int resolved = 0;
+        for (size_t k = 0; k < dep_count; k++) {
+            if (bionic_elf_has_export(dep_paths[k], name)) {
+                resolved = 1;
+                break;
+            }
+        }
+        if (!resolved) {
+            resolved = (bionic_resolve_shim(name) != NULL);
+        }
+
         uint8_t bind = ELF32_ST_BIND(sym->st_info);
         if (!resolved && bind != STB_WEAK) {
             info->unresolved_required++;
@@ -868,17 +1362,31 @@ int bionic_elf_inspect_file(const char *path, bionic_elf_info_t *info) {
         return -1;
     }
 
+    char this_dir[512];
+    path_dirname(path, this_dir, sizeof(this_dir));
+
+    char dep_paths[16][512];
+    size_t dep_count = 0;
+
     for (const Elf32_Dyn_t *d = dyn; d->d_tag != DT_NULL; d++) {
         if (d->d_tag == DT_NEEDED && info->needed_count < 16) {
-            snprintf(info->needed[info->needed_count++], 64, "%s", strtab + d->d_un.d_val);
+            const char *needed = strtab + d->d_un.d_val;
+            snprintf(info->needed[info->needed_count++], 64, "%s", needed);
+            if (dep_count < 16) {
+                char dp[512];
+                int rc = resolve_library_path(needed, this_dir, 1, dp, sizeof(dp));
+                if (rc == 1) {
+                    snprintf(dep_paths[dep_count++], sizeof(dep_paths[0]), "%s", dp);
+                }
+            }
         }
     }
 
     const Elf32_Rel_t *rels = rel_va ? (const Elf32_Rel_t *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, rel_va) : NULL;
     const Elf32_Rel_t *jmprels = jmprel_va ? (const Elf32_Rel_t *)vaddr_to_file_ptr(buf, file_sz, phdrs, eh->e_phnum, jmprel_va) : NULL;
 
-    inspect_reloc_table(rels, relsz, eh->e_machine, symtab, strtab, info);
-    inspect_reloc_table(jmprels, pltrelsz, eh->e_machine, symtab, strtab, info);
+    inspect_reloc_table(rels, relsz, eh->e_machine, symtab, strtab, dep_paths, dep_count, info);
+    inspect_reloc_table(jmprels, pltrelsz, eh->e_machine, symtab, strtab, dep_paths, dep_count, info);
 
     info->valid = 1;
     free(buf);
