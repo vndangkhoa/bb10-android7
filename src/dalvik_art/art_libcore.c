@@ -51,6 +51,9 @@ static const char *val_to_cstr(art_vm_t *vm, const art_value_t *v, char *tmp, si
             if (s) return s;
             /* Try calling toString() if it's a boxed primitive or user class */
             if (strcmp(v->v.l->class_desc, "Ljava/lang/Integer;") == 0 ||
+                strcmp(v->v.l->class_desc, "Ljava/lang/Short;") == 0 ||
+                strcmp(v->v.l->class_desc, "Ljava/lang/Byte;") == 0 ||
+                strcmp(v->v.l->class_desc, "Ljava/lang/Character;") == 0 ||
                 strcmp(v->v.l->class_desc, "Ljava/lang/Boolean;") == 0 ||
                 strcmp(v->v.l->class_desc, "Ljava/lang/Long;") == 0 ||
                 strcmp(v->v.l->class_desc, "Ljava/lang/Float;") == 0 ||
@@ -568,13 +571,73 @@ int art_libcore_invoke(art_vm_t *vm,
         strcmp(class_desc, "Landroid/text/Spanned;") == 0 ||
         strcmp(class_desc, "Landroid/text/Spannable;") == 0) {
         if (strcmp(method_name, "<init>") == 0) {
-            if (this_obj && arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
-                const char *s = art_obj_get_string(args[0].v.l);
-                if (s) {
-                    free(this_obj->str_buf);
-                    size_t l = strlen(s);
-                    this_obj->str_buf = (char *)malloc(l + 1);
-                    if (this_obj->str_buf) { memcpy(this_obj->str_buf, s, l + 1); this_obj->str_len = l; }
+            if (this_obj) {
+                this_obj->kind = ART_OBJ_STRING;
+                if (arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                    art_object_t *a0 = args[0].v.l;
+                    if (a0->kind == ART_OBJ_ARRAY) {
+                        int off = 0;
+                        int cnt = a0->array_len;
+                        if (arg_count >= 3 && args[1].kind == ART_VAL_INT && args[2].kind == ART_VAL_INT) {
+                            off = args[1].v.i;
+                            cnt = args[2].v.i;
+                        }
+                        if (off < 0) off = 0;
+                        if (cnt < 0) cnt = 0;
+                        if (off + cnt > a0->array_len) cnt = a0->array_len - off;
+                        free(this_obj->str_buf);
+                        if (a0->elem_desc[0] == 'C') {
+                            /* char[] -> UTF-8 */
+                            size_t cap = (size_t)cnt * 3 + 1;
+                            this_obj->str_buf = (char *)malloc(cap);
+                            size_t pos = 0;
+                            if (this_obj->str_buf) {
+                                for (int i = 0; i < cnt; i++) {
+                                    uint32_t cp = (uint32_t)(a0->array_data[off + i].v.i & 0xFFFF);
+                                    if (cp < 0x80U) {
+                                        this_obj->str_buf[pos++] = (char)cp;
+                                    } else if (cp < 0x800U) {
+                                        this_obj->str_buf[pos++] = (char)(0xC0U | (cp >> 6));
+                                        this_obj->str_buf[pos++] = (char)(0x80U | (cp & 0x3FU));
+                                    } else {
+                                        this_obj->str_buf[pos++] = (char)(0xE0U | (cp >> 12));
+                                        this_obj->str_buf[pos++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+                                        this_obj->str_buf[pos++] = (char)(0x80U | (cp & 0x3FU));
+                                    }
+                                }
+                                this_obj->str_buf[pos] = '\0';
+                                this_obj->str_len = pos;
+                                this_obj->str_cap = cap;
+                            }
+                        } else {
+                            /* byte[] -> UTF-8 */
+                            this_obj->str_buf = (char *)malloc((size_t)cnt + 1);
+                            if (this_obj->str_buf) {
+                                for (int i = 0; i < cnt; i++) {
+                                    this_obj->str_buf[i] = (char)(a0->array_data[off + i].v.i & 0xFF);
+                                }
+                                this_obj->str_buf[cnt] = '\0';
+                                this_obj->str_len = (size_t)cnt;
+                                this_obj->str_cap = (size_t)cnt + 1;
+                            }
+                        }
+                    } else {
+                        const char *s = art_obj_get_string(a0);
+                        if (s) {
+                            free(this_obj->str_buf);
+                            size_t l = strlen(s);
+                            this_obj->str_buf = (char *)malloc(l + 1);
+                            if (this_obj->str_buf) {
+                                memcpy(this_obj->str_buf, s, l + 1);
+                                this_obj->str_len = l;
+                                this_obj->str_cap = l + 1;
+                            }
+                        }
+                    }
+                } else if (!this_obj->str_buf) {
+                    this_obj->str_buf = (char *)calloc(1, 1);
+                    this_obj->str_len = 0;
+                    this_obj->str_cap = 1;
                 }
             }
             return 1;
@@ -981,6 +1044,10 @@ int art_libcore_invoke(art_vm_t *vm,
 
     /* 4. java.lang.Math */
     if (strcmp(class_desc, "Ljava/lang/Math;") == 0) {
+        if (strcmp(method_name, "random") == 0) {
+            if (out_ret) *out_ret = art_val_double((double)rand() / ((double)RAND_MAX + 1.0));
+            return 1;
+        }
         if (strcmp(method_name, "abs") == 0 && arg_count >= 1) {
             if (args[0].kind == ART_VAL_INT) { if (out_ret) *out_ret = art_val_int(args[0].v.i < 0 ? -args[0].v.i : args[0].v.i); }
             else if (args[0].kind == ART_VAL_LONG) { if (out_ret) *out_ret = art_val_long(args[0].v.j < 0 ? -args[0].v.j : args[0].v.j); }
@@ -1054,6 +1121,17 @@ int art_libcore_invoke(art_vm_t *vm,
 
     /* 5. Boxed primitives: Integer, Long, Float, Double, Boolean */
     if (strcmp(class_desc, "Ljava/lang/Integer;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj && arg_count >= 1) {
+            int32_t iv = 0;
+            if (args[0].kind == ART_VAL_OBJECT) {
+                long long parsed = 0;
+                if (parse_strict_long(art_obj_get_string(args[0].v.l), 10, &parsed) == 0) iv = (int32_t)parsed;
+            } else {
+                iv = args[0].v.i;
+            }
+            art_obj_set_field(this_obj, "value", art_val_int(iv));
+            return 1;
+        }
         if (strcmp(method_name, "valueOf") == 0 && arg_count >= 1) {
             int32_t iv = 0;
             if (args[0].kind == ART_VAL_OBJECT) {
@@ -1090,10 +1168,19 @@ int art_libcore_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, tmp));
             return 1;
         }
-        if (strcmp(method_name, "intValue") == 0 && this_obj) {
+        if ((strcmp(method_name, "intValue") == 0 || strcmp(method_name, "shortValue") == 0 ||
+             strcmp(method_name, "byteValue") == 0 || strcmp(method_name, "longValue") == 0 ||
+             strcmp(method_name, "floatValue") == 0 || strcmp(method_name, "doubleValue") == 0) && this_obj) {
             art_value_t fv = art_val_int(0);
             art_obj_get_field(this_obj, "value", &fv);
-            if (out_ret) *out_ret = art_val_int(fv.v.i);
+            if (out_ret) {
+                if (strcmp(method_name, "shortValue") == 0) *out_ret = art_val_int((int16_t)fv.v.i);
+                else if (strcmp(method_name, "byteValue") == 0) *out_ret = art_val_int((int8_t)fv.v.i);
+                else if (strcmp(method_name, "longValue") == 0) *out_ret = art_val_long((int64_t)fv.v.i);
+                else if (strcmp(method_name, "floatValue") == 0) *out_ret = art_val_float((float)fv.v.i);
+                else if (strcmp(method_name, "doubleValue") == 0) *out_ret = art_val_double((double)fv.v.i);
+                else *out_ret = art_val_int(fv.v.i);
+            }
             return 1;
         }
     }
@@ -1101,6 +1188,23 @@ int art_libcore_invoke(art_vm_t *vm,
         strcmp(class_desc, "Ljava/lang/Float;") == 0 ||
         strcmp(class_desc, "Ljava/lang/Double;") == 0 ||
         strcmp(class_desc, "Ljava/lang/Boolean;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj && arg_count >= 1) {
+            art_value_t box_val = args[0];
+            if (args[0].kind == ART_VAL_OBJECT) {
+                const char *s = art_obj_get_string(args[0].v.l);
+                if (strcmp(class_desc, "Ljava/lang/Double;") == 0) {
+                    double dv = 0.0; (void)parse_strict_double(s, &dv); box_val = art_val_double(dv);
+                } else if (strcmp(class_desc, "Ljava/lang/Float;") == 0) {
+                    double dv = 0.0; (void)parse_strict_double(s, &dv); box_val = art_val_float((float)dv);
+                } else if (strcmp(class_desc, "Ljava/lang/Long;") == 0) {
+                    long long lv = 0; (void)parse_strict_long(s, 10, &lv); box_val = art_val_long((int64_t)lv);
+                } else if (strcmp(class_desc, "Ljava/lang/Boolean;") == 0) {
+                    box_val = art_val_int((s && (strcmp(s, "true") == 0 || strcmp(s, "TRUE") == 0)) ? 1 : 0);
+                }
+            }
+            art_obj_set_field(this_obj, "value", box_val);
+            return 1;
+        }
         if (strcmp(method_name, "valueOf") == 0 && arg_count >= 1) {
             art_value_t box_val = args[0];
             if (args[0].kind == ART_VAL_OBJECT) {
@@ -1364,7 +1468,12 @@ int art_libcore_invoke(art_vm_t *vm,
         }
         if (strcmp(method_name, "fill") == 0 && arg_count >= 2 && args[0].v.l && args[0].v.l->kind == ART_OBJ_ARRAY) {
             art_object_t *arr = args[0].v.l;
-            for (int32_t i = 0; i < arr->array_len; i++) arr->array_data[i] = args[arg_count - 1];
+            int32_t from = (arg_count >= 4) ? args[1].v.i : 0;
+            int32_t to = (arg_count >= 4) ? args[2].v.i : arr->array_len;
+            if (from < 0) from = 0;
+            if (to > arr->array_len) to = arr->array_len;
+            art_value_t fv = args[arg_count - 1];
+            for (int32_t i = from; i < to; i++) arr->array_data[i] = fv;
             return 1;
         }
         if (strcmp(method_name, "equals") == 0 && arg_count >= 2) {
@@ -1643,6 +1752,16 @@ int art_libcore_invoke(art_vm_t *vm,
             }
             return 1;
         }
+        if (strcmp(method_name, "setClass") == 0 && this_obj && arg_count >= 2) {
+            if (args[1].v.l) {
+                art_value_t nv = art_val_obj(NULL);
+                if (art_obj_get_field(args[1].v.l, "name", &nv) == 0 && nv.v.l) {
+                    art_obj_set_field(this_obj, "__targetClass", nv);
+                }
+            }
+            if (out_ret) *out_ret = art_val_obj(this_obj);
+            return 1;
+        }
         if (strcmp(method_name, "setAction") == 0 && this_obj && arg_count >= 1) {
             art_obj_set_field(this_obj, "__action", args[0]);
             if (out_ret) *out_ret = art_val_obj(this_obj);
@@ -1730,6 +1849,9 @@ int art_libcore_invoke(art_vm_t *vm,
     /* 11. Android Views & Widgets (bridge + headless state mirror) */
     if (is_view_class(vm, class_desc, this_obj)) {
         if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                art_obj_set_field(this_obj, "__ctx", args[0]);
+            }
             const char *vt = view_short_type(this_obj->class_desc);
             if (!vt) vt = view_short_type(class_desc);
             if (!vt) vt = "View";
@@ -1878,8 +2000,111 @@ int art_libcore_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_int(1);
             return 1;
         }
-        if (strcmp(method_name, "clearFocus") == 0 ||
-            strcmp(method_name, "invalidate") == 0 ||
+        if (strcmp(method_name, "invalidate") == 0 || strcmp(method_name, "postInvalidate") == 0) {
+            if (this_obj && vm->has_bridge && vm->bridge.view_invalidate && this_obj->native_peer) {
+                vm->bridge.view_invalidate(vm->bridge.user_data, this_obj->native_peer);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "getWidth") == 0 || strcmp(method_name, "getMeasuredWidth") == 0) {
+            int w = 0, h = 0;
+            if (this_obj && vm->has_bridge && vm->bridge.view_get_size && this_obj->native_peer) {
+                vm->bridge.view_get_size(vm->bridge.user_data, this_obj->native_peer, &w, &h);
+            }
+            if (w <= 0 && this_obj) {
+                art_value_t wv = art_val_int(0);
+                if (art_obj_get_field(this_obj, "__width", &wv) == 0) w = wv.v.i;
+            }
+            if (w <= 0) {
+                int dw = 1440, dh = 1248; float dens = 2.0f;
+                if (vm->has_bridge && vm->bridge.activity_get_display_size) {
+                    vm->bridge.activity_get_display_size(vm->bridge.user_data, &dw, &dh, &dens);
+                }
+                w = dw;
+            }
+            if (out_ret) *out_ret = art_val_int(w);
+            return 1;
+        }
+        if (strcmp(method_name, "getHeight") == 0 || strcmp(method_name, "getMeasuredHeight") == 0) {
+            int w = 0, h = 0;
+            if (this_obj && vm->has_bridge && vm->bridge.view_get_size && this_obj->native_peer) {
+                vm->bridge.view_get_size(vm->bridge.user_data, this_obj->native_peer, &w, &h);
+            }
+            if (h <= 0 && this_obj) {
+                art_value_t hv = art_val_int(0);
+                if (art_obj_get_field(this_obj, "__height", &hv) == 0) h = hv.v.i;
+            }
+            if (h <= 0) {
+                int dw = 1440, dh = 1248; float dens = 2.0f;
+                if (vm->has_bridge && vm->bridge.activity_get_display_size) {
+                    vm->bridge.activity_get_display_size(vm->bridge.user_data, &dw, &dh, &dens);
+                }
+                h = dh;
+            }
+            if (out_ret) *out_ret = art_val_int(h);
+            return 1;
+        }
+        if (strcmp(method_name, "setOnTouchListener") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__onTouchListener", args[0]);
+            if (vm->has_bridge && vm->bridge.view_set_on_touch_listener) {
+                vm->bridge.view_set_on_touch_listener(vm->bridge.user_data, this_obj->native_peer,
+                                                      args[0].v.l, this_obj);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "setOnKeyListener") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__onKeyListener", args[0]);
+            if (vm->has_bridge && vm->bridge.view_set_on_key_listener) {
+                vm->bridge.view_set_on_key_listener(vm->bridge.user_data, this_obj->native_peer,
+                                                    args[0].v.l, this_obj);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "setImageBitmap") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__imageBitmap", args[0]);
+            if (vm->has_bridge && vm->bridge.view_set_image_bitmap) {
+                vm->bridge.view_set_image_bitmap(vm->bridge.user_data, this_obj->native_peer,
+                                                 args[0].v.l ? args[0].v.l->native_peer : NULL);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "getLocationOnScreen") == 0 && arg_count >= 1 && args[0].v.l &&
+            args[0].v.l->kind == ART_OBJ_ARRAY && args[0].v.l->array_len >= 2) {
+            args[0].v.l->array_data[0] = art_val_int(0);
+            args[0].v.l->array_data[1] = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "getWindowVisibleDisplayFrame") == 0 && arg_count >= 1 && args[0].v.l) {
+            int dw = 1440, dh = 1248; float dens = 2.0f;
+            if (vm->has_bridge && vm->bridge.activity_get_display_size) {
+                vm->bridge.activity_get_display_size(vm->bridge.user_data, &dw, &dh, &dens);
+            }
+            art_obj_set_field(args[0].v.l, "left", art_val_int(0));
+            art_obj_set_field(args[0].v.l, "top", art_val_int(0));
+            art_obj_set_field(args[0].v.l, "right", art_val_int(dw));
+            art_obj_set_field(args[0].v.l, "bottom", art_val_int(dh));
+            return 1;
+        }
+        if (strcmp(method_name, "getWindowToken") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_object(vm, "Landroid/os/Binder;"));
+            return 1;
+        }
+        if (strcmp(method_name, "dispatchTouchEvent") == 0 || strcmp(method_name, "onTouchEvent") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "setMinLines") == 0 || strcmp(method_name, "setMaxLines") == 0 ||
+            strcmp(method_name, "setSingleLine") == 0 || strcmp(method_name, "setFilters") == 0 ||
+            strcmp(method_name, "setInputType") == 0 || strcmp(method_name, "setImeOptions") == 0 ||
+            strcmp(method_name, "setSelection") == 0 || strcmp(method_name, "setTransformationMethod") == 0 ||
+            strcmp(method_name, "setOnFocusChangeListener") == 0 ||
+            strcmp(method_name, "setOnEditorActionListener") == 0 ||
+            strcmp(method_name, "setHintTextColor") == 0 || strcmp(method_name, "setTypeface") == 0 ||
+            strcmp(method_name, "setMaxEms") == 0 || strcmp(method_name, "setEllipsize") == 0 ||
+            strcmp(method_name, "setAdapter") == 0 || strcmp(method_name, "setOnItemClickListener") == 0 ||
+            strcmp(method_name, "onMeasure") == 0 || strcmp(method_name, "onLayout") == 0 ||
+            strcmp(method_name, "onDraw") == 0 || strcmp(method_name, "setMeasuredDimension") == 0 ||
+            strcmp(method_name, "clearFocus") == 0 ||
             strcmp(method_name, "requestLayout") == 0 ||
             strcmp(method_name, "setGravity") == 0 ||
             strcmp(method_name, "setClickable") == 0 ||
@@ -1890,7 +2115,11 @@ int art_libcore_invoke(art_vm_t *vm,
             strcmp(method_name, "setImageDrawable") == 0 ||
             strcmp(method_name, "setBackgroundResource") == 0 ||
             strcmp(method_name, "setBackgroundDrawable") == 0 ||
-            strcmp(method_name, "setError") == 0) {
+            strcmp(method_name, "setError") == 0 ||
+            strcmp(method_name, "setWillNotDraw") == 0 ||
+            strcmp(method_name, "setZOrderOnTop") == 0 ||
+            strcmp(method_name, "setZOrderMediaOverlay") == 0 ||
+            strcmp(method_name, "bringToFront") == 0) {
             return 1;
         }
         if (strcmp(method_name, "setLayoutParams") == 0 && this_obj && arg_count >= 1) {
@@ -1917,14 +2146,26 @@ int art_libcore_invoke(art_vm_t *vm,
             return 1;
         }
         if (strcmp(method_name, "getContext") == 0) {
-            art_object_t *ctx = vm->application_obj ? vm->application_obj : art_vm_new_object(vm, "Landroid/content/Context;");
+            art_value_t cv = art_val_obj(NULL);
+            if (this_obj && art_obj_get_field(this_obj, "__ctx", &cv) == 0 && cv.v.l) {
+                if (out_ret) *out_ret = cv;
+                return 1;
+            }
+            art_object_t *ctx = vm->main_activity_obj ? vm->main_activity_obj
+                              : (vm->application_obj ? vm->application_obj
+                                 : art_vm_new_object(vm, "Landroid/content/Context;"));
             if (out_ret) *out_ret = art_val_obj(ctx);
             return 1;
         }
         if (strcmp(method_name, "getHolder") == 0 && this_obj) {
-            art_object_t *h = art_vm_new_object(vm, "Landroid/view/SurfaceHolder;");
-            art_obj_set_field(h, "__view", art_val_obj(this_obj));
-            if (out_ret) *out_ret = art_val_obj(h);
+            art_value_t hv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__holder", &hv) != 0 || !hv.v.l) {
+                art_object_t *h = art_vm_new_object(vm, "Landroid/view/SurfaceHolder;");
+                art_obj_set_field(h, "__view", art_val_obj(this_obj));
+                hv = art_val_obj(h);
+                art_obj_set_field(this_obj, "__holder", hv);
+            }
+            if (out_ret) *out_ret = hv;
             return 1;
         }
         if (strcmp(method_name, "setId") == 0 && this_obj && arg_count >= 1) {
@@ -2148,11 +2389,30 @@ int art_libcore_invoke(art_vm_t *vm,
             return 1;
         }
         if (strcmp(method_name, "openFileInput") == 0 && arg_count >= 1) {
-            art_vm_throw(vm, "Ljava/io/FileNotFoundException;", art_obj_get_string(args[0].v.l));
+            const char *dir = (vm->has_bridge && vm->bridge.context_get_files_dir)
+                              ? vm->bridge.context_get_files_dir(vm->bridge.user_data) : "data/files";
+            const char *fn = art_obj_get_string(args[0].v.l);
+            char pbuf[512];
+            snprintf(pbuf, sizeof(pbuf), "%.250s/%.200s", dir ? dir : "data/files", fn ? fn : "");
+            art_object_t *fis = art_vm_new_object(vm, "Ljava/io/FileInputStream;");
+            art_value_t fa = art_val_obj(art_vm_new_string(vm, pbuf));
+            art_value_t dummy = art_val_void();
+            (void)art_vm_invoke_resolved(vm, "Ljava/io/FileInputStream;", "<init>", "(Ljava/lang/String;)V",
+                                         fis, &fa, 1, 0, &dummy);
+            if (out_ret) *out_ret = art_val_obj(fis);
             return 1;
         }
         if (strcmp(method_name, "openFileOutput") == 0 && arg_count >= 1) {
+            const char *dir = (vm->has_bridge && vm->bridge.context_get_files_dir)
+                              ? vm->bridge.context_get_files_dir(vm->bridge.user_data) : "data/files";
+            const char *fn = art_obj_get_string(args[0].v.l);
+            char pbuf[512];
+            snprintf(pbuf, sizeof(pbuf), "%.250s/%.200s", dir ? dir : "data/files", fn ? fn : "");
             art_object_t *fos = art_vm_new_object(vm, "Ljava/io/FileOutputStream;");
+            art_value_t fa = art_val_obj(art_vm_new_string(vm, pbuf));
+            art_value_t dummy = art_val_void();
+            (void)art_vm_invoke_resolved(vm, "Ljava/io/FileOutputStream;", "<init>", "(Ljava/lang/String;)V",
+                                         fos, &fa, 1, 0, &dummy);
             if (out_ret) *out_ret = art_val_obj(fos);
             return 1;
         }
@@ -2239,6 +2499,28 @@ int art_libcore_invoke(art_vm_t *vm,
         }
         if (strcmp(method_name, "getBaseContext") == 0) {
             if (out_ret) *out_ret = art_val_obj(this_obj);
+            return 1;
+        }
+        if (strcmp(method_name, "startService") == 0 || strcmp(method_name, "stopService") == 0) {
+            if (out_ret) *out_ret = (strcmp(method_name, "stopService") == 0) ? art_val_int(1) : art_val_obj(NULL);
+            return 1;
+        }
+        if (strcmp(method_name, "sendBroadcast") == 0 || strcmp(method_name, "unbindService") == 0) {
+            return 1;
+        }
+        if (strcmp(method_name, "bindService") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "getDatabasePath") == 0 && arg_count >= 1) {
+            const char *dir = (vm->has_bridge && vm->bridge.context_get_files_dir)
+                              ? vm->bridge.context_get_files_dir(vm->bridge.user_data) : "data/files";
+            const char *dn = art_obj_get_string(args[0].v.l);
+            char pbuf[512];
+            snprintf(pbuf, sizeof(pbuf), "%.250s/%.200s", dir ? dir : "data/files", dn ? dn : "app.db");
+            art_object_t *f = art_vm_new_object(vm, "Ljava/io/File;");
+            art_obj_set_field(f, "path", art_val_obj(art_vm_new_string(vm, pbuf)));
+            if (out_ret) *out_ret = art_val_obj(f);
             return 1;
         }
         if (strcmp(method_name, "getFilesDir") == 0 || strcmp(method_name, "getCacheDir") == 0 ||
@@ -2865,16 +3147,31 @@ int art_libcore_invoke(art_vm_t *vm,
     if (strcmp(class_desc, "Ljava/nio/charset/Charset;") == 0) {
         if (strcmp(method_name, "forName") == 0 || strcmp(method_name, "defaultCharset") == 0) {
             art_object_t *cs = art_vm_new_object(vm, "Ljava/nio/charset/Charset;");
-            if (arg_count >= 1) art_obj_set_field(cs, "__name", args[0]);
+            art_obj_set_field(cs, "__name", (arg_count >= 1 && args[0].v.l) ? args[0] : art_val_obj(art_vm_new_string(vm, "UTF-8")));
             if (out_ret) *out_ret = art_val_obj(cs);
+            return 1;
+        }
+        if (strcmp(method_name, "name") == 0 || strcmp(method_name, "displayName") == 0) {
+            art_value_t nv = art_val_obj(NULL);
+            if (this_obj) art_obj_get_field(this_obj, "__name", &nv);
+            if (out_ret) *out_ret = nv.v.l ? nv : art_val_obj(art_vm_new_string(vm, "UTF-8"));
             return 1;
         }
     }
     if (strcmp(class_desc, "Ljava/lang/Byte;") == 0 || strcmp(class_desc, "Ljava/lang/Short;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "value", args[0]);
+            return 1;
+        }
         if (strcmp(method_name, "valueOf") == 0 && arg_count >= 1) {
             art_object_t *o = art_vm_new_object(vm, class_desc);
             art_obj_set_field(o, "value", args[0]);
             if (out_ret) *out_ret = art_val_obj(o);
+            return 1;
+        }
+        if ((strcmp(method_name, "toString") == 0) && arg_count >= 1) {
+            snprintf(tmp, sizeof(tmp), "%d", args[0].v.i);
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, tmp));
             return 1;
         }
         if ((strcmp(method_name, "byteValue") == 0 || strcmp(method_name, "shortValue") == 0) && this_obj) {
@@ -2911,6 +3208,21 @@ int art_libcore_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_int(0);
             return 1;
         }
+        if (strcmp(method_name, "getNetworkOperator") == 0 || strcmp(method_name, "getSimOperator") == 0 ||
+            strcmp(method_name, "getNetworkOperatorName") == 0 || strcmp(method_name, "getSimOperatorName") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, "310260"));
+            return 1;
+        }
+        if (strcmp(method_name, "getNetworkCountryIso") == 0 || strcmp(method_name, "getSimCountryIso") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, "us"));
+            return 1;
+        }
+        if (strcmp(method_name, "getDeviceId") == 0 || strcmp(method_name, "getSubscriberId") == 0 ||
+            strcmp(method_name, "getLine1Number") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, "358240051111110"));
+            return 1;
+        }
+        if (strcmp(method_name, "getSimState") == 0) { if (out_ret) *out_ret = art_val_int(5); return 1; }
         if (strcmp(method_name, "getAllProviders") == 0 || strcmp(method_name, "getProviders") == 0) {
             if (out_ret) *out_ret = art_val_obj(art_vm_new_object(vm, "Ljava/util/ArrayList;"));
             return 1;
@@ -2942,6 +3254,12 @@ int art_libcore_invoke(art_vm_t *vm,
             art_value_t v = art_val_obj(NULL);
             art_obj_get_field(this_obj, "__pkg", &v);
             if (out_ret) *out_ret = v.v.l ? v : art_val_obj(art_vm_new_string(vm, "com.bb10.android7"));
+            return 1;
+        }
+        if (strcmp(method_name, "getShortClassName") == 0 && this_obj) {
+            art_value_t v = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__cls", &v);
+            if (out_ret) *out_ret = v.v.l ? v : art_val_obj(art_vm_new_string(vm, ""));
             return 1;
         }
         if (strcmp(method_name, "getClassName") == 0 && this_obj) {
@@ -3266,6 +3584,14 @@ int art_libcore_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_obj(f);
             return 1;
         }
+        if (strcmp(method_name, "isInstance") == 0 && this_obj && arg_count >= 1) {
+            art_value_t nv = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "name", &nv);
+            const char *cname = nv.v.l ? art_obj_get_string(nv.v.l) : NULL;
+            int ok = (args[0].v.l && cname) ? art_obj_is_instance_of(vm, args[0].v.l, cname) : 0;
+            if (out_ret) *out_ret = art_val_int(ok);
+            return 1;
+        }
         if (strcmp(method_name, "getMethods") == 0 || strcmp(method_name, "getDeclaredMethods") == 0) {
             if (out_ret) *out_ret = art_val_obj(art_vm_new_array(vm, "Ljava/lang/reflect/Method;", 0));
             return 1;
@@ -3495,8 +3821,15 @@ int art_libcore_invoke(art_vm_t *vm,
             const char *res = d;
             if (vm->has_bridge && vm->bridge.prefs_get_string && k) {
                 res = vm->bridge.prefs_get_string(vm->bridge.user_data, pname, k, d ? d : "");
+            } else if (k) {
+                char pkey[192];
+                snprintf(pkey, sizeof(pkey), "__sp_%.80s_%.80s", pname, k);
+                art_value_t sv = art_val_obj(NULL);
+                if (art_vm_get_static_field(vm, "Landroid/content/SharedPreferences;", pkey, &sv) == 0 && sv.v.l) {
+                    res = art_obj_get_string(sv.v.l);
+                }
             }
-            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, res ? res : ""));
+            if (out_ret) *out_ret = res ? art_val_obj(art_vm_new_string(vm, res)) : art_val_obj(NULL);
             return 1;
         }
         if (strcmp(method_name, "putString") == 0 && arg_count >= 2) {
@@ -3504,6 +3837,11 @@ int art_libcore_invoke(art_vm_t *vm,
             const char *v = art_obj_get_string(args[1].v.l);
             if (vm->has_bridge && vm->bridge.prefs_put_string && k) {
                 vm->bridge.prefs_put_string(vm->bridge.user_data, pname, k, v ? v : "");
+            } else if (k) {
+                char pkey[192];
+                snprintf(pkey, sizeof(pkey), "__sp_%.80s_%.80s", pname, k);
+                art_vm_set_static_field(vm, "Landroid/content/SharedPreferences;", pkey,
+                                        v ? art_val_obj(art_vm_new_string(vm, v)) : art_val_obj(NULL));
             }
             if (out_ret) *out_ret = art_val_obj(this_obj);
             return 1;
@@ -3513,6 +3851,13 @@ int art_libcore_invoke(art_vm_t *vm,
             int32_t res = args[1].v.i;
             if (vm->has_bridge && vm->bridge.prefs_get_int && k) {
                 res = vm->bridge.prefs_get_int(vm->bridge.user_data, pname, k, res);
+            } else if (k) {
+                char pkey[192];
+                snprintf(pkey, sizeof(pkey), "__sp_%.80s_%.80s", pname, k);
+                art_value_t sv = art_val_int(res);
+                if (art_vm_get_static_field(vm, "Landroid/content/SharedPreferences;", pkey, &sv) == 0) {
+                    res = sv.v.i;
+                }
             }
             if (out_ret) *out_ret = art_val_int(res);
             return 1;
@@ -3521,6 +3866,10 @@ int art_libcore_invoke(art_vm_t *vm,
             const char *k = art_obj_get_string(args[0].v.l);
             if (vm->has_bridge && vm->bridge.prefs_put_int && k) {
                 vm->bridge.prefs_put_int(vm->bridge.user_data, pname, k, args[1].v.i);
+            } else if (k) {
+                char pkey[192];
+                snprintf(pkey, sizeof(pkey), "__sp_%.80s_%.80s", pname, k);
+                art_vm_set_static_field(vm, "Landroid/content/SharedPreferences;", pkey, args[1]);
             }
             if (out_ret) *out_ret = art_val_obj(this_obj);
             return 1;
@@ -3530,6 +3879,13 @@ int art_libcore_invoke(art_vm_t *vm,
             int32_t res = args[1].v.i ? 1 : 0;
             if (vm->has_bridge && vm->bridge.prefs_get_int && k) {
                 res = vm->bridge.prefs_get_int(vm->bridge.user_data, pname, k, res);
+            } else if (k) {
+                char pkey[192];
+                snprintf(pkey, sizeof(pkey), "__sp_%.80s_%.80s", pname, k);
+                art_value_t sv = art_val_int(res);
+                if (art_vm_get_static_field(vm, "Landroid/content/SharedPreferences;", pkey, &sv) == 0) {
+                    res = sv.v.i;
+                }
             }
             if (out_ret) *out_ret = art_val_int(res ? 1 : 0);
             return 1;
@@ -3538,6 +3894,10 @@ int art_libcore_invoke(art_vm_t *vm,
             const char *k = art_obj_get_string(args[0].v.l);
             if (vm->has_bridge && vm->bridge.prefs_put_int && k) {
                 vm->bridge.prefs_put_int(vm->bridge.user_data, pname, k, args[1].v.i ? 1 : 0);
+            } else if (k) {
+                char pkey[192];
+                snprintf(pkey, sizeof(pkey), "__sp_%.80s_%.80s", pname, k);
+                art_vm_set_static_field(vm, "Landroid/content/SharedPreferences;", pkey, art_val_int(args[1].v.i ? 1 : 0));
             }
             if (out_ret) *out_ret = art_val_obj(this_obj);
             return 1;
@@ -3630,6 +3990,92 @@ int art_libcore_invoke(art_vm_t *vm,
         }
     }
 
+    if (strcmp(class_desc, "Ljava/util/TimeZone;") == 0) {
+        if (strcmp(method_name, "getDefault") == 0 || strcmp(method_name, "getTimeZone") == 0) {
+            art_object_t *tz = art_vm_new_object(vm, class_desc);
+            art_obj_set_field(tz, "__id", (arg_count >= 1 && args[0].v.l) ? args[0] : art_val_obj(art_vm_new_string(vm, "UTC")));
+            if (out_ret) *out_ret = art_val_obj(tz);
+            return 1;
+        }
+        if (strcmp(method_name, "getID") == 0) {
+            art_value_t v = art_val_obj(NULL);
+            if (this_obj) art_obj_get_field(this_obj, "__id", &v);
+            if (out_ret) *out_ret = v.v.l ? v : art_val_obj(art_vm_new_string(vm, "UTC"));
+            return 1;
+        }
+        if (strcmp(method_name, "getRawOffset") == 0 || strcmp(method_name, "getOffset") == 0 ||
+            strcmp(method_name, "getDSTSavings") == 0 || strcmp(method_name, "inDaylightTime") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+    }
+    if (strcmp(class_desc, "Landroid/view/inputmethod/InputMethodManager;") == 0) {
+        if (strcmp(method_name, "hideSoftInputFromWindow") == 0 || strcmp(method_name, "showSoftInput") == 0 ||
+            strcmp(method_name, "isActive") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "toggleSoftInput") == 0 || strcmp(method_name, "restartInput") == 0) {
+            return 1;
+        }
+    }
+    if (strcmp(class_desc, "Landroid/view/OrientationEventListener;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 || strcmp(method_name, "enable") == 0 ||
+            strcmp(method_name, "disable") == 0 || strcmp(method_name, "onOrientationChanged") == 0) {
+            return 1;
+        }
+        if (strcmp(method_name, "canDetectOrientation") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+    }
+    if (strcmp(class_desc, "Landroid/view/ScaleGestureDetector;") == 0 ||
+        strcmp(class_desc, "Landroid/view/GestureDetector;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 || strcmp(method_name, "setQuickScaleEnabled") == 0 ||
+            strcmp(method_name, "setIsLongpressEnabled") == 0 || strcmp(method_name, "setOnDoubleTapListener") == 0) {
+            return 1;
+        }
+        if (strcmp(method_name, "onTouchEvent") == 0 || strcmp(method_name, "isInProgress") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "getScaleFactor") == 0) { if (out_ret) *out_ret = art_val_float(1.0f); return 1; }
+        if (strcmp(method_name, "getFocusX") == 0 || strcmp(method_name, "getFocusY") == 0) {
+            if (out_ret) *out_ret = art_val_float(0.0f);
+            return 1;
+        }
+    }
+    if (strcmp(class_desc, "Landroid/webkit/WebView;") == 0) {
+        if (strcmp(method_name, "getSettings") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_object(vm, "Landroid/webkit/WebSettings;"));
+            return 1;
+        }
+        if (strcmp(method_name, "setWebViewClient") == 0 || strcmp(method_name, "setWebChromeClient") == 0 ||
+            strcmp(method_name, "loadUrl") == 0 || strcmp(method_name, "stopLoading") == 0 ||
+            strcmp(method_name, "destroy") == 0 || strcmp(method_name, "clearCache") == 0) {
+            return 1;
+        }
+    }
+    if (strcmp(class_desc, "Landroid/webkit/WebSettings;") == 0) {
+        if (strcmp(method_name, "getUserAgentString") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, "Mozilla/5.0 (Linux; Android 7.1.2; BlackBerry Passport)"));
+            return 1;
+        }
+        return 1;
+    }
+    if (strcmp(class_desc, "Landroid/content/pm/PackageManager;") == 0) {
+        if (strcmp(method_name, "setComponentEnabledSetting") == 0) return 1;
+        if (strcmp(method_name, "getComponentEnabledSetting") == 0) { if (out_ret) *out_ret = art_val_int(0); return 1; }
+        if (strcmp(method_name, "getInstallerPackageName") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, "com.android.vending"));
+            return 1;
+        }
+    }
+    if (strcmp(class_desc, "Landroid/view/WindowManager$LayoutParams;") == 0) {
+        if (strcmp(method_name, "<init>") == 0) return 1;
+        if (strcmp(method_name, "copyFrom") == 0) { if (out_ret) *out_ret = art_val_int(0); return 1; }
+    }
+
     if (strcmp(class_desc, "Lcom/google/android/gms/common/GoogleApiAvailability;") == 0) {
         if (strcmp(method_name, "getInstance") == 0) {
             if (out_ret) *out_ret = art_val_obj(art_vm_new_object(vm, class_desc));
@@ -3658,6 +4104,16 @@ int art_libcore_invoke(art_vm_t *vm,
         art_value_t mv = art_val_obj(NULL);
         art_obj_get_field(this_obj, "detailMessage", &mv);
         if (out_ret) *out_ret = mv;
+        return 1;
+    }
+    if (strcmp(method_name, "getCause") == 0 && this_obj) {
+        art_value_t cv = art_val_obj(NULL);
+        art_obj_get_field(this_obj, "__cause", &cv);
+        if (out_ret) *out_ret = cv;
+        return 1;
+    }
+    if (strcmp(method_name, "printStackTrace") == 0 || strcmp(method_name, "fillInStackTrace") == 0) {
+        if (out_ret) *out_ret = art_val_obj(this_obj);
         return 1;
     }
     if (strcmp(method_name, "getStackTrace") == 0 && this_obj) {

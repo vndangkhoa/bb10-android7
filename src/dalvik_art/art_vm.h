@@ -77,6 +77,45 @@ static inline art_value_t art_val_obj(art_object_t *o) {
     return r;
 }
 
+#define ART_BRIDGE_HAS_CANVAS_V2 1
+
+#define ART_PAINT_STYLE_FILL            0
+#define ART_PAINT_STYLE_STROKE          1
+#define ART_PAINT_STYLE_FILL_AND_STROKE 2
+
+#define ART_PAINT_ALIGN_LEFT   0
+#define ART_PAINT_ALIGN_CENTER 1
+#define ART_PAINT_ALIGN_RIGHT  2
+
+#define ART_PAINT_FLAG_AA          1
+#define ART_PAINT_FLAG_FAKE_BOLD   2
+#define ART_PAINT_FLAG_UNDERLINE   4
+#define ART_PAINT_FLAG_STRIKE_THRU 8
+
+typedef struct {
+    uint32_t color;
+    float stroke_width;
+    float text_size;
+    int style;
+    int text_align;
+    int flags;
+} art_paint_state_t;
+
+#define ART_PATH_OP_MOVE_TO  0
+#define ART_PATH_OP_LINE_TO  1
+#define ART_PATH_OP_QUAD_TO  2
+#define ART_PATH_OP_CUBIC_TO 3
+#define ART_PATH_OP_CLOSE    4
+
+typedef struct {
+    int op;
+    float x1, y1, x2, y2, x3, y3;
+} art_path_cmd_t;
+
+typedef struct {
+    float top, ascent, descent, bottom, leading;
+} art_font_metrics_t;
+
 /**
  * Framework callback table implemented by src/framework/ so DEX bytecode calling
  * Android Framework APIs drives live native Views, Activities, Toasts, SharedPreferences,
@@ -171,6 +210,101 @@ typedef struct art_framework_bridge {
     void (*view_set_on_click_method)(void *user_data, void *view_peer,
                                      art_object_t *activity_obj, const char *method_name);
     void (*activity_get_display_size)(void *user_data, int *out_w, int *out_h, float *out_density);
+
+    /* Canvas V2: SurfaceHolder / View / Bitmap / Canvas / Paint bridges */
+    void (*surface_add_callback)(void *ud, void *view_peer,
+                                 art_object_t *holder_obj, art_object_t *cb_obj);
+    void (*surface_remove_callback)(void *ud, void *view_peer, art_object_t *cb_obj);
+    void (*surface_get_size)(void *ud, void *view_peer, int *out_w, int *out_h);
+    void *(*surface_lock_canvas)(void *ud, void *view_peer,
+                                 int has_dirty, int l, int t, int r, int b);
+    void (*surface_unlock_canvas_and_post)(void *ud, void *view_peer, void *canvas_peer);
+    void (*view_invalidate)(void *ud, void *view_peer);
+    void (*view_get_size)(void *ud, void *view_peer, int *out_w, int *out_h);
+    void (*view_set_on_touch_listener)(void *ud, void *view_peer,
+                                       art_object_t *listener_obj, art_object_t *view_obj);
+    void (*view_set_on_key_listener)(void *ud, void *view_peer,
+                                     art_object_t *listener_obj, art_object_t *view_obj);
+    void (*view_set_image_bitmap)(void *ud, void *view_peer, void *bitmap_peer);
+
+    /* Bitmap & BitmapFactory */
+    void *(*bitmap_create)(void *ud, int w, int h, int config);
+    void *(*bitmap_decode_bytes)(void *ud, const uint8_t *data, size_t len, int sample_size);
+    void *(*bitmap_decode_resource)(void *ud, int32_t res_id, int sample_size);
+    void *(*bitmap_copy)(void *ud, void *bmp, int is_mutable);
+    void (*bitmap_recycle)(void *ud, void *bmp);
+    int (*bitmap_get_width)(void *ud, void *bmp);
+    int (*bitmap_get_height)(void *ud, void *bmp);
+    uint32_t (*bitmap_get_pixel)(void *ud, void *bmp, int x, int y);
+    void (*bitmap_set_pixel)(void *ud, void *bmp, int x, int y, uint32_t argb);
+    void (*bitmap_get_pixels)(void *ud, void *bmp, int32_t *dst,
+                              int offset, int stride, int x, int y, int w, int h);
+    void (*bitmap_set_pixels)(void *ud, void *bmp, const int32_t *src,
+                              int offset, int stride, int x, int y, int w, int h);
+    void (*bitmap_erase_color)(void *ud, void *bmp, uint32_t argb);
+
+    /* Canvas */
+    void *(*canvas_create_for_bitmap)(void *ud, void *bmp);
+    void (*canvas_set_bitmap)(void *ud, void *cnv, void *bmp);
+    void (*canvas_destroy_peer)(void *ud, void *cnv);
+    int (*canvas_get_width)(void *ud, void *cnv);
+    int (*canvas_get_height)(void *ud, void *cnv);
+    int (*canvas_save)(void *ud, void *cnv);
+    void (*canvas_restore)(void *ud, void *cnv);
+    void (*canvas_restore_to_count)(void *ud, void *cnv, int count);
+    int (*canvas_get_save_count)(void *ud, void *cnv);
+    void (*canvas_translate)(void *ud, void *cnv, float dx, float dy);
+    void (*canvas_scale)(void *ud, void *cnv, float sx, float sy, float px, float py);
+    void (*canvas_rotate)(void *ud, void *cnv, float deg, float px, float py);
+    int (*canvas_clip_rect)(void *ud, void *cnv, float l, float t, float r, float b);
+    int (*canvas_get_clip_bounds)(void *ud, void *cnv, int *l, int *t, int *r, int *b);
+    void (*canvas_draw_color)(void *ud, void *cnv, uint32_t argb, int mode);
+    void (*canvas_draw_rect)(void *ud, void *cnv,
+                             float l, float t, float r, float b,
+                             const art_paint_state_t *p);
+    void (*canvas_draw_round_rect)(void *ud, void *cnv,
+                                   float l, float t, float r, float b,
+                                   float rx, float ry,
+                                   const art_paint_state_t *p);
+    void (*canvas_draw_line)(void *ud, void *cnv,
+                             float x0, float y0, float x1, float y1,
+                             const art_paint_state_t *p);
+    void (*canvas_draw_circle)(void *ud, void *cnv,
+                               float cx, float cy, float rad,
+                               const art_paint_state_t *p);
+    void (*canvas_draw_oval)(void *ud, void *cnv,
+                             float l, float t, float r, float b,
+                             const art_paint_state_t *p);
+    void (*canvas_draw_arc)(void *ud, void *cnv,
+                            float l, float t, float r, float b,
+                            float start_deg, float sweep_deg, int use_center,
+                            const art_paint_state_t *p);
+    void (*canvas_draw_path)(void *ud, void *cnv,
+                             const art_path_cmd_t *cmds, size_t n,
+                             const art_paint_state_t *p);
+    void (*canvas_draw_text)(void *ud, void *cnv,
+                             const char *utf8, size_t len,
+                             float x, float y,
+                             const art_paint_state_t *p);
+    void (*canvas_draw_bitmap)(void *ud, void *cnv, void *bmp,
+                               int has_src, int sl, int st, int sr, int sb,
+                               float dl, float dt, float dr, float db,
+                               const art_paint_state_t *p);
+
+    /* Paint metrics */
+    float (*paint_measure_text)(void *ud, const art_paint_state_t *p,
+                                const char *utf8, size_t len);
+    int (*paint_get_text_widths)(void *ud, const art_paint_state_t *p,
+                                 const char *utf8, size_t len,
+                                 float *widths, int max_w);
+    void (*paint_get_text_bounds)(void *ud, const art_paint_state_t *p,
+                                  const char *utf8, size_t len,
+                                  int *l, int *t, int *r, int *b);
+    void (*paint_get_font_metrics)(void *ud, const art_paint_state_t *p,
+                                   art_font_metrics_t *out_fm);
+    int (*paint_break_text)(void *ud, const art_paint_state_t *p,
+                            const char *utf8, size_t len,
+                            float max_w, float *out_w);
 } art_framework_bridge_t;
 
 /* --- VM Lifecycle & Loading --- */
@@ -239,6 +373,19 @@ int art_vm_activity_on_resume(art_vm_t *vm, art_object_t *activity_obj);
 int art_vm_activity_on_pause(art_vm_t *vm, art_object_t *activity_obj);
 int art_vm_activity_on_destroy(art_vm_t *vm, art_object_t *activity_obj);
 int art_vm_invoke_click_listener(art_vm_t *vm, art_object_t *listener_obj, art_object_t *view_obj);
+
+/* --- SurfaceHolder, View Draw, Input & Looper Dispatch --- */
+
+int art_vm_dispatch_surface_created(art_vm_t *vm, art_object_t *holder_obj, art_object_t *cb_obj);
+int art_vm_dispatch_surface_changed(art_vm_t *vm, art_object_t *holder_obj, art_object_t *cb_obj,
+                                    int fmt, int w, int h);
+int art_vm_dispatch_surface_destroyed(art_vm_t *vm, art_object_t *holder_obj, art_object_t *cb_obj);
+int art_vm_dispatch_view_draw(art_vm_t *vm, art_object_t *view_obj, void *canvas_peer);
+int art_vm_dispatch_touch(art_vm_t *vm, art_object_t *view_obj, art_object_t *listener_obj,
+                          int action, float x, float y, int64_t time_ms);
+int art_vm_dispatch_key(art_vm_t *vm, art_object_t *activity_obj, art_object_t *view_obj,
+                        art_object_t *listener_obj, int action, int keycode, int unicode_char);
+int art_vm_tick(art_vm_t *vm);
 
 /* --- JNI 1.6 Support --- */
 
