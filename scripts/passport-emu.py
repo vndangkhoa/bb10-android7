@@ -88,12 +88,14 @@ gcc -std=c99 -DBB10_EMU_HOST -I/work/src/emu_host/include \
     /work/src/emu_host/bionic_qemu_bridge.c \
     /work/src/apk/apk_reader.c \
     /work/src/apk/axml_parser.c \
+    /work/src/apk/axml_layout.c \
     /work/src/dalvik_art/dex_parser.c \
     /work/src/dalvik_art/art_vm.c \
     /work/src/dalvik_art/art_libcore.c \
     /work/src/dalvik_art/art_jni.c \
     /work/src/render/gl_canvas.c \
     /work/src/framework/android_views.c \
+    /work/src/framework/android_inflater.c \
     /work/src/framework/android_framework.c \
     /work/src/framework/android_m5_bridges.c \
     -lX11 -lEGL -lGLESv2 -lpthread -lm -lz \
