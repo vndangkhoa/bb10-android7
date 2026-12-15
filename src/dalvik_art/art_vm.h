@@ -155,6 +155,22 @@ typedef struct art_framework_bridge {
     int (*http_get)(void *user_data, const char *url,
                     char *resp_buf, size_t resp_buf_sz, int *out_status);
     int (*gms_is_available)(void *user_data); /* 0 = ConnectionResult.SUCCESS */
+
+    /* Binary AXML LayoutInflater, Resources & Extended View Bridges */
+    art_object_t *(*layout_inflate)(void *user_data, art_vm_t *vm,
+                                    art_object_t *activity_obj, int32_t layout_res_id);
+    art_object_t *(*view_get_java_obj)(void *user_data, void *view_peer);
+    const char *(*res_get_string)(void *user_data, int32_t res_id);
+    int (*res_get_color)(void *user_data, int32_t res_id, uint32_t *out_argb);
+    float (*res_get_dimension)(void *user_data, int32_t res_id);
+    void (*view_set_checked)(void *user_data, void *view_peer, int checked);
+    int (*view_get_checked)(void *user_data, void *view_peer);
+    void (*view_set_enabled)(void *user_data, void *view_peer, int enabled);
+    void (*view_set_weight)(void *user_data, void *view_peer, float weight);
+    void (*view_set_text_watcher)(void *user_data, void *view_peer, art_object_t *watcher_obj);
+    void (*view_set_on_click_method)(void *user_data, void *view_peer,
+                                     art_object_t *activity_obj, const char *method_name);
+    void (*activity_get_display_size)(void *user_data, int *out_w, int *out_h, float *out_density);
 } art_framework_bridge_t;
 
 /* --- VM Lifecycle & Loading --- */

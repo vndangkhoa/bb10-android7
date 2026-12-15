@@ -490,28 +490,109 @@ int art_vm_has_class(const art_vm_t *vm, const char *class_name) {
 
 static const char *builtin_superclass(const char *desc) {
     if (strcmp(desc, "Ljava/lang/Object;") == 0) return NULL;
+    if (strcmp(desc, "Landroid/widget/AutoCompleteTextView;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatEditText;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatAutoCompleteTextView;") == 0 ||
+        strcmp(desc, "Landroid/support/v7/widget/AppCompatEditText;") == 0 ||
+        strcmp(desc, "Lcom/google/android/material/textfield/TextInputEditText;") == 0) {
+        return "Landroid/widget/EditText;";
+    }
+    if (strcmp(desc, "Landroid/widget/RadioButton;") == 0 ||
+        strcmp(desc, "Landroid/widget/CheckBox;") == 0 ||
+        strcmp(desc, "Landroid/widget/Switch;") == 0 ||
+        strcmp(desc, "Landroid/widget/ToggleButton;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatRadioButton;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatCheckBox;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/SwitchCompat;") == 0) {
+        return "Landroid/widget/CompoundButton;";
+    }
+    if (strcmp(desc, "Landroid/widget/CompoundButton;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatButton;") == 0 ||
+        strcmp(desc, "Landroid/support/v7/widget/AppCompatButton;") == 0 ||
+        strcmp(desc, "Lcom/google/android/material/button/MaterialButton;") == 0) {
+        return "Landroid/widget/Button;";
+    }
     if (strcmp(desc, "Landroid/widget/Button;") == 0 ||
-        strcmp(desc, "Landroid/widget/EditText;") == 0) return "Landroid/widget/TextView;";
-    if (strcmp(desc, "Landroid/widget/TextView;") == 0 ||
-        strcmp(desc, "Landroid/widget/LinearLayout;") == 0 ||
+        strcmp(desc, "Landroid/widget/EditText;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatTextView;") == 0 ||
+        strcmp(desc, "Landroid/support/v7/widget/AppCompatTextView;") == 0) {
+        return "Landroid/widget/TextView;";
+    }
+    if (strcmp(desc, "Landroid/widget/RadioGroup;") == 0 ||
+        strcmp(desc, "Landroid/widget/TableLayout;") == 0 ||
+        strcmp(desc, "Landroid/widget/TableRow;") == 0 ||
+        strcmp(desc, "Lcom/google/android/material/textfield/TextInputLayout;") == 0) {
+        return "Landroid/widget/LinearLayout;";
+    }
+    if (strcmp(desc, "Landroid/widget/ImageButton;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatImageView;") == 0 ||
+        strcmp(desc, "Landroidx/appcompat/widget/AppCompatImageButton;") == 0) {
+        return "Landroid/widget/ImageView;";
+    }
+    if (strcmp(desc, "Landroid/widget/LinearLayout;") == 0 ||
         strcmp(desc, "Landroid/widget/FrameLayout;") == 0 ||
+        strcmp(desc, "Landroid/widget/RelativeLayout;") == 0 ||
+        strcmp(desc, "Landroid/widget/GridLayout;") == 0 ||
         strcmp(desc, "Landroid/widget/ScrollView;") == 0 ||
+        strcmp(desc, "Landroidx/core/widget/NestedScrollView;") == 0 ||
+        strcmp(desc, "Landroidx/constraintlayout/widget/ConstraintLayout;") == 0 ||
+        strcmp(desc, "Landroid/support/constraint/ConstraintLayout;") == 0 ||
+        strcmp(desc, "Landroidx/coordinatorlayout/widget/CoordinatorLayout;") == 0 ||
+        strcmp(desc, "Landroid/webkit/WebView;") == 0) {
+        return "Landroid/view/ViewGroup;";
+    }
+    if (strcmp(desc, "Landroid/widget/TextView;") == 0 ||
+        strcmp(desc, "Landroid/widget/ImageView;") == 0 ||
+        strcmp(desc, "Landroid/widget/ProgressBar;") == 0 ||
+        strcmp(desc, "Landroid/widget/Space;") == 0 ||
         strcmp(desc, "Landroid/view/SurfaceView;") == 0 ||
-        strcmp(desc, "Landroid/view/ViewGroup;") == 0) return "Landroid/view/View;";
+        strcmp(desc, "Landroid/view/ViewGroup;") == 0) {
+        return "Landroid/view/View;";
+    }
+    if (strcmp(desc, "Landroidx/appcompat/app/AppCompatActivity;") == 0) {
+        return "Landroidx/fragment/app/FragmentActivity;";
+    }
+    if (strcmp(desc, "Landroid/support/v7/app/AppCompatActivity;") == 0) {
+        return "Landroid/support/v4/app/FragmentActivity;";
+    }
+    if (strcmp(desc, "Landroidx/fragment/app/FragmentActivity;") == 0 ||
+        strcmp(desc, "Landroid/support/v4/app/FragmentActivity;") == 0 ||
+        strcmp(desc, "Landroidx/activity/ComponentActivity;") == 0 ||
+        strcmp(desc, "Landroidx/core/app/ComponentActivity;") == 0 ||
+        strcmp(desc, "Landroid/app/ListActivity;") == 0 ||
+        strcmp(desc, "Landroid/app/ActivityGroup;") == 0) {
+        return "Landroid/app/Activity;";
+    }
     if (strcmp(desc, "Landroid/app/Activity;") == 0 ||
         strcmp(desc, "Landroid/app/Application;") == 0 ||
-        strcmp(desc, "Landroid/app/Service;") == 0) return "Landroid/content/ContextWrapper;";
+        strcmp(desc, "Landroid/app/Service;") == 0) {
+        return "Landroid/content/ContextWrapper;";
+    }
     if (strcmp(desc, "Landroid/content/ContextWrapper;") == 0) return "Landroid/content/Context;";
     if (strcmp(desc, "Ljava/lang/UnsatisfiedLinkError;") == 0) return "Ljava/lang/LinkageError;";
     if (strcmp(desc, "Ljava/lang/LinkageError;") == 0) return "Ljava/lang/Error;";
     if (strcmp(desc, "Ljava/lang/Error;") == 0 ||
         strcmp(desc, "Ljava/lang/Exception;") == 0) return "Ljava/lang/Throwable;";
-    if (strcmp(desc, "Ljava/lang/RuntimeException;") == 0) return "Ljava/lang/Exception;";
+    if (strcmp(desc, "Ljava/io/FileNotFoundException;") == 0 ||
+        strcmp(desc, "Ljava/io/EOFException;") == 0) {
+        return "Ljava/io/IOException;";
+    }
+    if (strcmp(desc, "Ljava/lang/RuntimeException;") == 0 ||
+        strcmp(desc, "Ljava/lang/ReflectiveOperationException;") == 0 ||
+        strcmp(desc, "Ljava/io/IOException;") == 0) return "Ljava/lang/Exception;";
+    if (strcmp(desc, "Ljava/lang/ClassNotFoundException;") == 0 ||
+        strcmp(desc, "Ljava/lang/NoSuchMethodException;") == 0 ||
+        strcmp(desc, "Ljava/lang/NoSuchFieldException;") == 0) {
+        return "Ljava/lang/ReflectiveOperationException;";
+    }
+    if (strcmp(desc, "Ljava/lang/NumberFormatException;") == 0) return "Ljava/lang/IllegalArgumentException;";
+    if (strcmp(desc, "Ljava/lang/ArrayIndexOutOfBoundsException;") == 0) return "Ljava/lang/IndexOutOfBoundsException;";
     if (strcmp(desc, "Ljava/lang/NullPointerException;") == 0 ||
         strcmp(desc, "Ljava/lang/ArithmeticException;") == 0 ||
-        strcmp(desc, "Ljava/lang/ArrayIndexOutOfBoundsException;") == 0 ||
+        strcmp(desc, "Ljava/lang/IndexOutOfBoundsException;") == 0 ||
         strcmp(desc, "Ljava/lang/ClassCastException;") == 0 ||
         strcmp(desc, "Ljava/lang/IllegalArgumentException;") == 0 ||
+        strcmp(desc, "Ljava/lang/IllegalStateException;") == 0 ||
         strcmp(desc, "Ljava/lang/UnsupportedOperationException;") == 0) return "Ljava/lang/RuntimeException;";
     return "Ljava/lang/Object;";
 }
@@ -536,7 +617,10 @@ int art_obj_is_instance_of(art_vm_t *vm, const art_object_t *obj, const char *cl
     char target[192];
     art_normalize_class_desc(class_name, target, sizeof(target));
     if (strcmp(target, "Ljava/lang/Object;") == 0) return 1;
-    if (strcmp(target, "Ljava/lang/CharSequence;") == 0 &&
+    if ((strcmp(target, "Ljava/lang/CharSequence;") == 0 ||
+         strcmp(target, "Landroid/text/Editable;") == 0 ||
+         strcmp(target, "Landroid/text/Spanned;") == 0 ||
+         strcmp(target, "Landroid/text/Spannable;") == 0) &&
         (strcmp(obj->class_desc, "Ljava/lang/String;") == 0 ||
          strcmp(obj->class_desc, "Ljava/lang/StringBuilder;") == 0)) return 1;
 
@@ -1793,6 +1877,29 @@ done_method:
 
 /* --- Unified Method Dispatch --- */
 
+/* Framework-level AndroidX / Support Library classes whose methods should route
+ * directly to our native Activity / LayoutInflater / View framework bridge rather
+ * than executing heavyweight support-library delegate bytecode bundled in APKs. */
+static int is_intercepted_support_class(const char *desc) {
+    if (!desc) return 0;
+    return strcmp(desc, "Landroidx/appcompat/app/AppCompatActivity;") == 0 ||
+           strcmp(desc, "Landroid/support/v7/app/AppCompatActivity;") == 0 ||
+           strcmp(desc, "Landroidx/fragment/app/FragmentActivity;") == 0 ||
+           strcmp(desc, "Landroid/support/v4/app/FragmentActivity;") == 0 ||
+           strcmp(desc, "Landroidx/activity/ComponentActivity;") == 0 ||
+           strcmp(desc, "Landroidx/core/app/ComponentActivity;") == 0 ||
+           strcmp(desc, "Lcom/google/android/material/textfield/TextInputLayout;") == 0 ||
+           strcmp(desc, "Landroidx/appcompat/widget/AppCompatButton;") == 0 ||
+           strcmp(desc, "Landroid/support/v7/widget/AppCompatButton;") == 0 ||
+           strcmp(desc, "Landroidx/appcompat/widget/AppCompatTextView;") == 0 ||
+           strcmp(desc, "Landroid/support/v7/widget/AppCompatTextView;") == 0 ||
+           strcmp(desc, "Landroidx/appcompat/widget/AppCompatEditText;") == 0 ||
+           strcmp(desc, "Landroidx/appcompat/widget/AppCompatAutoCompleteTextView;") == 0 ||
+           strcmp(desc, "Landroidx/appcompat/widget/AppCompatRadioButton;") == 0 ||
+           strcmp(desc, "Landroidx/appcompat/widget/AppCompatCheckBox;") == 0 ||
+           strcmp(desc, "Landroidx/appcompat/widget/AppCompatImageView;") == 0;
+}
+
 int art_vm_invoke_resolved(art_vm_t *vm,
                            const char *class_desc,
                            const char *method_name,
@@ -1820,6 +1927,10 @@ int art_vm_invoke_resolved(art_vm_t *vm,
     }
 
     dex_encoded_method_t *dm = art_vm_find_dex_method(vm, lookup_cls, method_name, method_sig, 1);
+    if (dm && is_intercepted_support_class(dm->class_desc)) {
+        /* Route inherited Support/AndroidX Activity & widget methods to native framework */
+        dm = NULL;
+    }
     if (dm) {
         if ((dm->access_flags & ACC_STATIC) != 0) {
             art_vm_ensure_clinit(vm, dm->class_desc);
@@ -1851,9 +1962,12 @@ int art_vm_invoke_resolved(art_vm_t *vm,
     /* 4. Tolerate base constructors / Object.<init> / Activity lifecycle super calls */
     if (strcmp(method_name, "<init>") == 0 ||
         strcmp(method_name, "onCreate") == 0 ||
+        strcmp(method_name, "onStart") == 0 ||
         strcmp(method_name, "onResume") == 0 ||
         strcmp(method_name, "onPause") == 0 ||
+        strcmp(method_name, "onStop") == 0 ||
         strcmp(method_name, "onDestroy") == 0 ||
+        strcmp(method_name, "onSaveInstanceState") == 0 ||
         strcmp(method_name, "attachBaseContext") == 0) {
         return 0;
     }

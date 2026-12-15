@@ -45,21 +45,34 @@ android_view_t *aview_create(android_view_kind_t kind) {
     if (!v) return NULL;
     v->kind = kind;
     v->visibility = AVIEW_VISIBLE;
-    v->orientation = AORIENT_VERTICAL;
+    v->orientation = (kind == AVIEW_TABLE_ROW) ? AORIENT_HORIZONTAL : AORIENT_VERTICAL;
     v->text_size_sp = 16.0f;
+    v->enabled = 1;
     return v;
 }
 
 android_view_t *aview_create_by_name(const char *type_name) {
     if (!type_name) return aview_create(AVIEW_BASE);
-    if (strstr(type_name, "LinearLayout")) return aview_create(AVIEW_LINEAR_LAYOUT);
-    if (strstr(type_name, "FrameLayout"))  return aview_create(AVIEW_FRAME_LAYOUT);
-    if (strstr(type_name, "ScrollView"))   return aview_create(AVIEW_SCROLL_VIEW);
-    if (strstr(type_name, "EditText"))     return aview_create(AVIEW_EDIT_TEXT);
-    if (strstr(type_name, "Button"))       return aview_create(AVIEW_BUTTON);
-    if (strstr(type_name, "TextView"))     return aview_create(AVIEW_TEXT_VIEW);
-    if (strstr(type_name, "SurfaceView"))  return aview_create(AVIEW_SURFACE_VIEW);
-    if (strstr(type_name, "WebView"))      return aview_create(AVIEW_WEB_VIEW);
+    if (strstr(type_name, "TableLayout"))    return aview_create(AVIEW_TABLE_LAYOUT);
+    if (strstr(type_name, "TableRow"))       return aview_create(AVIEW_TABLE_ROW);
+    if (strstr(type_name, "GridLayout"))     return aview_create(AVIEW_GRID_LAYOUT);
+    if (strstr(type_name, "RelativeLayout") || strstr(type_name, "ConstraintLayout") ||
+        strstr(type_name, "CoordinatorLayout")) return aview_create(AVIEW_RELATIVE_LAYOUT);
+    if (strstr(type_name, "LinearLayout") || strstr(type_name, "RadioGroup") ||
+        strstr(type_name, "TextInputLayout")) return aview_create(AVIEW_LINEAR_LAYOUT);
+    if (strstr(type_name, "FrameLayout"))    return aview_create(AVIEW_FRAME_LAYOUT);
+    if (strstr(type_name, "ScrollView"))     return aview_create(AVIEW_SCROLL_VIEW);
+    if (strstr(type_name, "RadioButton"))    return aview_create(AVIEW_RADIO_BUTTON);
+    if (strstr(type_name, "CheckBox"))       return aview_create(AVIEW_CHECK_BOX);
+    if (strstr(type_name, "Switch") || strstr(type_name, "ToggleButton")) return aview_create(AVIEW_SWITCH);
+    if (strstr(type_name, "EditText") || strstr(type_name, "AutoCompleteTextView")) return aview_create(AVIEW_EDIT_TEXT);
+    if (strstr(type_name, "Button"))         return aview_create(AVIEW_BUTTON);
+    if (strstr(type_name, "TextView"))       return aview_create(AVIEW_TEXT_VIEW);
+    if (strstr(type_name, "ImageView"))      return aview_create(AVIEW_IMAGE_VIEW);
+    if (strstr(type_name, "ProgressBar"))    return aview_create(AVIEW_PROGRESS_BAR);
+    if (strstr(type_name, "Space"))          return aview_create(AVIEW_SPACE);
+    if (strstr(type_name, "SurfaceView"))    return aview_create(AVIEW_SURFACE_VIEW);
+    if (strstr(type_name, "WebView"))        return aview_create(AVIEW_WEB_VIEW);
     return aview_create(AVIEW_BASE);
 }
 
@@ -185,13 +198,20 @@ static void view_padding_px(const android_view_t *v, int ui_scale,
         *pb = b * s;
         return;
     }
-    if (v->kind == AVIEW_LINEAR_LAYOUT || v->kind == AVIEW_FRAME_LAYOUT) {
-        int def = (v->parent == NULL) ? (16 * s) : (6 * s);
+    if (v->kind == AVIEW_LINEAR_LAYOUT || v->kind == AVIEW_FRAME_LAYOUT ||
+        v->kind == AVIEW_RELATIVE_LAYOUT || v->kind == AVIEW_TABLE_LAYOUT ||
+        v->kind == AVIEW_GRID_LAYOUT) {
+        int def = (v->parent == NULL) ? (16 * s) : (4 * s);
         *pl = def; *pt = def; *pr = def; *pb = def;
+    } else if (v->kind == AVIEW_TABLE_ROW) {
+        *pl = 2 * s; *pt = 2 * s; *pr = 2 * s; *pb = 2 * s;
     } else if (v->kind == AVIEW_TEXT_VIEW || v->kind == AVIEW_WEB_VIEW) {
         *pl = 8 * s; *pt = 6 * s; *pr = 8 * s; *pb = 6 * s;
     } else if (v->kind == AVIEW_BUTTON) {
         *pl = 16 * s; *pt = 10 * s; *pr = 16 * s; *pb = 10 * s;
+    } else if (v->kind == AVIEW_RADIO_BUTTON || v->kind == AVIEW_CHECK_BOX ||
+               v->kind == AVIEW_SWITCH) {
+        *pl = 12 * s; *pt = 10 * s; *pr = 12 * s; *pb = 10 * s;
     } else if (v->kind == AVIEW_EDIT_TEXT) {
         *pl = 14 * s; *pt = 10 * s; *pr = 14 * s; *pb = 10 * s;
     } else {
@@ -242,6 +262,31 @@ static void aview_measure(android_view_t *v, int avail_w, int avail_h, int ui_sc
             if (v->measured_h < 56 * s) v->measured_h = 56 * s;
             break;
         }
+        case AVIEW_RADIO_BUTTON:
+        case AVIEW_CHECK_BOX:
+        case AVIEW_SWITCH: {
+            int fscale = view_font_scale(v, s);
+            int th = FONT8X16_HEIGHT * fscale;
+            v->measured_w = avail_w;
+            v->measured_h = th + pt + pb;
+            if (v->measured_h < 48 * s) v->measured_h = 48 * s;
+            break;
+        }
+        case AVIEW_IMAGE_VIEW: {
+            v->measured_w = avail_w;
+            v->measured_h = 48 * s;
+            break;
+        }
+        case AVIEW_PROGRESS_BAR: {
+            v->measured_w = avail_w;
+            v->measured_h = 20 * s;
+            break;
+        }
+        case AVIEW_SPACE: {
+            v->measured_w = avail_w;
+            v->measured_h = 12 * s;
+            break;
+        }
         case AVIEW_SURFACE_VIEW: {
             v->measured_w = avail_w;
             v->measured_h = 200 * s;
@@ -273,19 +318,65 @@ static void aview_measure(android_view_t *v, int avail_w, int avail_h, int ui_sc
             if (v->parent == NULL && v->measured_h < avail_h) v->measured_h = avail_h;
             break;
         }
-        case AVIEW_LINEAR_LAYOUT: {
-            int gap = 12 * s;
-            if (v->orientation == AORIENT_HORIZONTAL) {
-                int vis_cnt = 0;
-                for (size_t i = 0; i < v->child_count; i++) {
-                    if (v->children[i] && v->children[i]->visibility != AVIEW_GONE) vis_cnt++;
+        case AVIEW_GRID_LAYOUT: {
+            int gap = 8 * s;
+            int vis_cnt = 0;
+            for (size_t i = 0; i < v->child_count; i++) {
+                if (v->children[i] && v->children[i]->visibility != AVIEW_GONE) vis_cnt++;
+            }
+            int cols = (vis_cnt <= 0) ? 1 : (vis_cnt < 4 ? vis_cnt : 4);
+            int cell_w = (inner_w - gap * (cols - 1)) / cols;
+            if (cell_w < 32 * s) cell_w = 32 * s;
+            int total_h = pt + pb;
+            int col = 0, row_h = 0, row_idx = 0;
+            for (size_t i = 0; i < v->child_count; i++) {
+                android_view_t *ch = v->children[i];
+                if (!ch || ch->visibility == AVIEW_GONE) continue;
+                aview_measure(ch, cell_w, avail_h, s);
+                if (ch->measured_h > row_h) row_h = ch->measured_h;
+                col++;
+                if (col >= cols) {
+                    if (row_idx > 0) total_h += gap;
+                    total_h += row_h;
+                    col = 0; row_h = 0; row_idx++;
                 }
-                int cell_w = vis_cnt > 0 ? (inner_w - gap * (vis_cnt - 1)) / vis_cnt : inner_w;
-                if (cell_w < 32 * s) cell_w = 32 * s;
+            }
+            if (col > 0) {
+                if (row_idx > 0) total_h += gap;
+                total_h += row_h;
+            }
+            v->content_h = total_h;
+            v->measured_w = avail_w;
+            v->measured_h = total_h;
+            if (v->parent == NULL && v->measured_h < avail_h) v->measured_h = avail_h;
+            break;
+        }
+        case AVIEW_TABLE_ROW:
+        case AVIEW_TABLE_LAYOUT:
+        case AVIEW_RELATIVE_LAYOUT:
+        case AVIEW_LINEAR_LAYOUT: {
+            int is_horiz = (v->kind == AVIEW_TABLE_ROW) ||
+                           (v->kind == AVIEW_LINEAR_LAYOUT && v->orientation == AORIENT_HORIZONTAL);
+            int gap = (v->kind == AVIEW_TABLE_ROW || v->kind == AVIEW_TABLE_LAYOUT) ? (6 * s) : (10 * s);
+            if (is_horiz) {
+                int vis_cnt = 0;
+                float weight_sum = 0.0f;
+                for (size_t i = 0; i < v->child_count; i++) {
+                    android_view_t *ch = v->children[i];
+                    if (ch && ch->visibility != AVIEW_GONE) {
+                        vis_cnt++;
+                        weight_sum += (ch->layout_weight > 0.0f) ? ch->layout_weight : 1.0f;
+                    }
+                }
+                int avail_cells_w = inner_w - (vis_cnt > 1 ? gap * (vis_cnt - 1) : 0);
+                if (avail_cells_w < 32 * s) avail_cells_w = 32 * s;
                 int max_h = 0;
                 for (size_t i = 0; i < v->child_count; i++) {
                     android_view_t *ch = v->children[i];
                     if (!ch || ch->visibility == AVIEW_GONE) continue;
+                    float w = (ch->layout_weight > 0.0f) ? ch->layout_weight : 1.0f;
+                    int cell_w = (weight_sum > 0.0f) ? (int)((float)avail_cells_w * (w / weight_sum)) : avail_cells_w;
+                    if (cell_w < 24 * s) cell_w = 24 * s;
                     aview_measure(ch, cell_w, avail_h - pt - pb, s);
                     if (ch->measured_h > max_h) max_h = ch->measured_h;
                 }
@@ -355,18 +446,53 @@ static void aview_layout(android_view_t *v, int x, int y, int w, int h, int ui_s
             aview_layout(ch, inner_x, inner_y, inner_w,
                          ch->measured_h < inner_h ? ch->measured_h : inner_h, s);
         }
-    } else if (v->kind == AVIEW_LINEAR_LAYOUT) {
-        int gap = 12 * s;
-        if (v->orientation == AORIENT_HORIZONTAL) {
-            int vis_cnt = 0;
-            for (size_t i = 0; i < v->child_count; i++) {
-                if (v->children[i] && v->children[i]->visibility != AVIEW_GONE) vis_cnt++;
+    } else if (v->kind == AVIEW_GRID_LAYOUT) {
+        int gap = 8 * s;
+        int vis_cnt = 0;
+        for (size_t i = 0; i < v->child_count; i++) {
+            if (v->children[i] && v->children[i]->visibility != AVIEW_GONE) vis_cnt++;
+        }
+        int cols = (vis_cnt <= 0) ? 1 : (vis_cnt < 4 ? vis_cnt : 4);
+        int cell_w = (inner_w - gap * (cols - 1)) / cols;
+        if (cell_w < 24 * s) cell_w = 24 * s;
+        int col = 0, cy = inner_y, row_h = 0;
+        for (size_t i = 0; i < v->child_count; i++) {
+            android_view_t *ch = v->children[i];
+            if (!ch || ch->visibility == AVIEW_GONE) continue;
+            int cx = inner_x + col * (cell_w + gap);
+            aview_layout(ch, cx, cy, cell_w, ch->measured_h, s);
+            if (ch->measured_h > row_h) row_h = ch->measured_h;
+            col++;
+            if (col >= cols) {
+                cy += row_h + gap;
+                col = 0;
+                row_h = 0;
             }
-            int cell_w = vis_cnt > 0 ? (inner_w - gap * (vis_cnt - 1)) / vis_cnt : inner_w;
+        }
+    } else if (v->kind == AVIEW_LINEAR_LAYOUT || v->kind == AVIEW_RELATIVE_LAYOUT ||
+               v->kind == AVIEW_TABLE_LAYOUT || v->kind == AVIEW_TABLE_ROW) {
+        int is_horiz = (v->kind == AVIEW_TABLE_ROW) ||
+                       (v->kind == AVIEW_LINEAR_LAYOUT && v->orientation == AORIENT_HORIZONTAL);
+        int gap = (v->kind == AVIEW_TABLE_ROW || v->kind == AVIEW_TABLE_LAYOUT) ? (6 * s) : (10 * s);
+        if (is_horiz) {
+            int vis_cnt = 0;
+            float weight_sum = 0.0f;
+            for (size_t i = 0; i < v->child_count; i++) {
+                android_view_t *ch = v->children[i];
+                if (ch && ch->visibility != AVIEW_GONE) {
+                    vis_cnt++;
+                    weight_sum += (ch->layout_weight > 0.0f) ? ch->layout_weight : 1.0f;
+                }
+            }
+            int avail_cells_w = inner_w - (vis_cnt > 1 ? gap * (vis_cnt - 1) : 0);
+            if (avail_cells_w < 24 * s) avail_cells_w = 24 * s;
             int cx = inner_x;
             for (size_t i = 0; i < v->child_count; i++) {
                 android_view_t *ch = v->children[i];
                 if (!ch || ch->visibility == AVIEW_GONE) continue;
+                float wt = (ch->layout_weight > 0.0f) ? ch->layout_weight : 1.0f;
+                int cell_w = (weight_sum > 0.0f) ? (int)((float)avail_cells_w * (wt / weight_sum)) : avail_cells_w;
+                if (cell_w < 24 * s) cell_w = 24 * s;
                 aview_layout(ch, cx, inner_y, cell_w, ch->measured_h, s);
                 cx += cell_w + gap;
             }
@@ -375,14 +501,26 @@ static void aview_layout(android_view_t *v, int x, int y, int w, int h, int ui_s
             if (max_scroll < 0) max_scroll = 0;
             if (v->scroll_y < 0) v->scroll_y = 0;
             if (v->scroll_y > max_scroll) v->scroll_y = max_scroll;
+            int extra_h = (inner_h > v->content_h - pt - pb) ? (inner_h - (v->content_h - pt - pb)) : 0;
+            float weight_sum = 0.0f;
+            for (size_t i = 0; i < v->child_count; i++) {
+                android_view_t *ch = v->children[i];
+                if (ch && ch->visibility != AVIEW_GONE && ch->layout_weight > 0.0f) {
+                    weight_sum += ch->layout_weight;
+                }
+            }
             int cy = inner_y - v->scroll_y;
             int vis_idx = 0;
             for (size_t i = 0; i < v->child_count; i++) {
                 android_view_t *ch = v->children[i];
                 if (!ch || ch->visibility == AVIEW_GONE) continue;
                 if (vis_idx > 0) cy += gap;
-                aview_layout(ch, inner_x, cy, inner_w, ch->measured_h, s);
-                cy += ch->measured_h;
+                int ch_h = ch->measured_h;
+                if (extra_h > 0 && weight_sum > 0.0f && ch->layout_weight > 0.0f) {
+                    ch_h += (int)((float)extra_h * (ch->layout_weight / weight_sum));
+                }
+                aview_layout(ch, inner_x, cy, inner_w, ch_h, s);
+                cy += ch_h;
                 vis_idx++;
             }
         }
@@ -484,6 +622,75 @@ void aview_render_tree(canvas_t *c, const android_view_t *v, int ui_scale, unsig
             canvas_clip_pop(c);
             break;
         }
+        case AVIEW_RADIO_BUTTON:
+        case AVIEW_CHECK_BOX:
+        case AVIEW_SWITCH: {
+            uint32_t bg = v->pressed ? BB10_FOCUS_BG :
+                          (v->has_bg_color ? v->bg_color : (v->checked ? 0xFF0A2430u : 0xFF161616u));
+            canvas_fill_round_rect(c, v->x, v->y, v->w, v->h, 4 * s, bg);
+            canvas_stroke_rect(c, v->x, v->y, v->w, v->h, s, v->checked ? BB10_PRIMARY : BB10_DIVIDER);
+            int cy = v->y + v->h / 2;
+            int text_x = v->x + pl;
+            if (v->kind == AVIEW_RADIO_BUTTON) {
+                int r = 10 * s;
+                int cx = v->x + pl + r;
+                canvas_stroke_circle(c, cx, cy, r, 2 * s, v->checked ? BB10_PRIMARY : BB10_MUTED);
+                if (v->checked) {
+                    canvas_fill_circle(c, cx, cy, 5 * s, BB10_PRIMARY);
+                }
+                text_x = cx + r + 10 * s;
+            } else if (v->kind == AVIEW_CHECK_BOX) {
+                int sz = 20 * s;
+                int bx = v->x + pl;
+                int by = cy - sz / 2;
+                if (v->checked) {
+                    canvas_fill_round_rect(c, bx, by, sz, sz, 2 * s, BB10_PRIMARY);
+                    canvas_draw_text_bold(c, bx + 4 * s, by + 2 * s, "X", s, BB10_TEXT_WHITE);
+                } else {
+                    canvas_stroke_rect(c, bx, by, sz, sz, 2 * s, BB10_MUTED);
+                }
+                text_x = bx + sz + 10 * s;
+            } else {
+                int pw = 40 * s, ph = 20 * s;
+                int bx = v->x + pl;
+                int by = cy - ph / 2;
+                canvas_fill_round_rect(c, bx, by, pw, ph, ph / 2, v->checked ? BB10_PRIMARY : BB10_SURFACE);
+                int kx = v->checked ? (bx + pw - ph / 2) : (bx + ph / 2);
+                canvas_fill_circle(c, kx, cy, ph / 2 - 2 * s, BB10_TEXT_WHITE);
+                text_x = bx + pw + 10 * s;
+            }
+            uint32_t fg = v->has_text_color ? v->text_color :
+                          (v->checked ? BB10_TEXT_WHITE : BB10_TEXT);
+            int fscale = view_font_scale(v, s);
+            int th = FONT8X16_HEIGHT * fscale;
+            const char *lbl = v->text[0] ? v->text : (v->kind == AVIEW_RADIO_BUTTON ? "Option" : "Toggle");
+            canvas_clip_push(c, text_x, v->y, v->x + v->w - text_x - 4 * s, v->h);
+            canvas_draw_text(c, text_x, v->y + (v->h - th) / 2, lbl, fscale, fg);
+            canvas_clip_pop(c);
+            break;
+        }
+        case AVIEW_IMAGE_VIEW: {
+            if (!v->has_bg_color) {
+                canvas_fill_round_rect(c, v->x, v->y, v->w, v->h, 2 * s, 0xFF141414u);
+            }
+            canvas_stroke_rect(c, v->x, v->y, v->w, v->h, s, BB10_DIVIDER);
+            break;
+        }
+        case AVIEW_PROGRESS_BAR: {
+            int bh = 6 * s;
+            int by = v->y + (v->h - bh) / 2;
+            canvas_fill_round_rect(c, v->x, by, v->w, bh, 3 * s, BB10_SURFACE);
+            int seg_w = v->w / 3;
+            int sx = v->x + (int)((frame * 4u) % (unsigned int)(v->w > 0 ? v->w : 1));
+            if (sx + seg_w > v->x + v->w) seg_w = v->x + v->w - sx;
+            if (seg_w > 0) {
+                canvas_fill_round_rect(c, sx, by, seg_w, bh, 3 * s, BB10_PRIMARY);
+            }
+            break;
+        }
+        case AVIEW_SPACE: {
+            break;
+        }
         case AVIEW_SURFACE_VIEW: {
             if (!v->has_bg_color) {
                 canvas_fill_rect(c, v->x, v->y, v->w, v->h, 0xFF0A0A0Au);
@@ -501,6 +708,10 @@ void aview_render_tree(canvas_t *c, const android_view_t *v, int ui_scale, unsig
         }
         case AVIEW_SCROLL_VIEW:
         case AVIEW_LINEAR_LAYOUT:
+        case AVIEW_RELATIVE_LAYOUT:
+        case AVIEW_TABLE_LAYOUT:
+        case AVIEW_TABLE_ROW:
+        case AVIEW_GRID_LAYOUT:
         case AVIEW_FRAME_LAYOUT:
         case AVIEW_BASE:
         default: {
@@ -508,7 +719,8 @@ void aview_render_tree(canvas_t *c, const android_view_t *v, int ui_scale, unsig
             for (size_t i = 0; i < v->child_count; i++) {
                 aview_render_tree(c, v->children[i], s, frame);
             }
-            if ((v->kind == AVIEW_SCROLL_VIEW || v->kind == AVIEW_LINEAR_LAYOUT) &&
+            if ((v->kind == AVIEW_SCROLL_VIEW || v->kind == AVIEW_LINEAR_LAYOUT ||
+                 v->kind == AVIEW_RELATIVE_LAYOUT || v->kind == AVIEW_TABLE_LAYOUT) &&
                 v->content_h > v->h && v->h > 20 * s) {
                 int bar_h = (v->h * v->h) / v->content_h;
                 if (bar_h < 24 * s) bar_h = 24 * s;
@@ -543,7 +755,8 @@ android_view_t *aview_hit_test(android_view_t *v, int px, int py) {
 
 android_view_t *aview_find_scroll_ancestor(android_view_t *v) {
     while (v) {
-        if ((v->kind == AVIEW_SCROLL_VIEW || v->kind == AVIEW_LINEAR_LAYOUT) &&
+        if ((v->kind == AVIEW_SCROLL_VIEW || v->kind == AVIEW_LINEAR_LAYOUT ||
+             v->kind == AVIEW_RELATIVE_LAYOUT || v->kind == AVIEW_TABLE_LAYOUT) &&
             v->content_h > v->h) {
             return v;
         }
