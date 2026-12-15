@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* --- Mock Framework Bridge for Headless Verification --- */
 
@@ -321,6 +322,26 @@ static void test_demo_apk(const char *apk_path) {
     assert(strstr(counter->text, "JNI1.6-Verified(count=2)") != NULL);
     assert(strstr(mctx.last_toast, "45") != NULL);
 
+    /* Verify native ABI listing and compat report on demo APK */
+    char demo_abis[4][32];
+    size_t demo_abi_cnt = 0;
+    assert(apk_list_native_abis(apk, demo_abis, 4, &demo_abi_cnt) == 0);
+    assert(demo_abi_cnt == 2);
+    assert(apk_count_native_libs(apk, "armeabi-v7a") == 1);
+    assert(apk_count_native_libs(apk, "x86") == 1);
+    assert(apk_count_native_libs(apk, NULL) == 2);
+
+    art_compat_report_t rep;
+    assert(art_vm_get_compat_report(vm, apk, &mf, &rep) == 0);
+    assert(strcmp(rep.package_name, "com.bb10.android7.demo") == 0);
+    assert(rep.dex_count == 1);
+    assert(rep.abi_compatible == 1);
+    assert(rep.main_activity_found == 1);
+    assert(rep.created_views >= 5);
+    assert(rep.instructions_executed > 0);
+    printf("  Compat report summary: %s (insns=%u, loaded=%zu/%zu)\n",
+           rep.summary, rep.instructions_executed, rep.loaded_classes, rep.total_classes);
+
     art_vm_destroy(vm);
     apk_close(apk);
     printf("  [PASS] sample-api25-app.apk\n");
@@ -419,6 +440,92 @@ static void test_libcore_and_vm_primitives(void) {
     printf("  [PASS] libcore primitives\n");
 }
 
+static int file_exists(const char *path) {
+    struct stat st;
+    return (path && stat(path, &st) == 0 && st.st_size > 0) ? 1 : 0;
+}
+
+static void test_real_production_apk(const char *apk_path,
+                                     const char *expected_pkg,
+                                     const char *expected_label) {
+    printf("  Testing real-world APK: %s\n", apk_path);
+    char err[256] = {0};
+    apk_archive_t *apk = apk_open(apk_path, err, sizeof(err));
+    if (!apk) {
+        fprintf(stderr, "FAIL: apk_open(%s): %s\n", apk_path, err);
+        exit(1);
+    }
+    assert(apk_entry_count(apk) > 100);
+    assert(apk_count_dex_files(apk) >= 1);
+
+    apk_manifest_t mf;
+    if (apk_parse_manifest(apk, &mf, err, sizeof(err)) != 0) {
+        fprintf(stderr, "FAIL: apk_parse_manifest(%s): %s\n", apk_path, err);
+        exit(1);
+    }
+    assert(strcmp(mf.package_name, expected_pkg) == 0);
+    assert(strcmp(mf.app_label, expected_label) == 0);
+    assert(mf.min_sdk_version > 0 && mf.min_sdk_version <= 25);
+    assert(mf.main_activity[0] != '\0');
+    assert(mf.application_class[0] != '\0');
+    assert(mf.total_activity_count >= mf.activity_count);
+    assert(mf.total_permission_count >= mf.permission_count);
+
+    char abis[8][32];
+    size_t abi_cnt = 0;
+    assert(apk_list_native_abis(apk, abis, 8, &abi_cnt) == 0);
+    assert(abi_cnt >= 1);
+
+    art_vm_t *vm = art_vm_create();
+    assert(vm != NULL);
+    if (art_vm_load_apk(vm, apk, NULL, err, sizeof(err)) != 0) {
+        fprintf(stderr, "FAIL: art_vm_load_apk(%s): %s\n", apk_path, err);
+        exit(1);
+    }
+    assert(art_vm_dex_count(vm) == (size_t)apk_count_dex_files(apk));
+    assert(art_vm_class_count(vm) > 1000);
+
+    (void)art_vm_init_application(vm, mf.application_class);
+    art_object_t *act = art_vm_create_activity(vm, mf.main_activity);
+    assert(act != NULL);
+    (void)art_vm_activity_on_create(vm, act, NULL);
+
+    art_compat_report_t rep;
+    assert(art_vm_get_compat_report(vm, apk, &mf, &rep) == 0);
+    assert(strcmp(rep.package_name, expected_pkg) == 0);
+    assert(rep.loaded_classes > 0 && rep.loaded_classes < rep.total_classes);
+    assert(rep.summary[0] != '\0');
+    printf("    [PASS] %s (%s v%s, sdk %d..%d, %zu DEX, %zu/%zu classes loaded, %zu acts, %zu perms)\n",
+           rep.app_label, rep.package_name, rep.version_name,
+           rep.min_sdk_version, rep.target_sdk_version,
+           rep.dex_count, rep.loaded_classes, rep.total_classes,
+           rep.total_activities, rep.total_permissions);
+    printf("    Summary: %s\n", rep.summary);
+
+    art_vm_destroy(vm);
+    apk_close(apk);
+}
+
+static void test_optional_real_apks(void) {
+    const char *dir = getenv("BB10_REAL_APK_DIR");
+    if (!dir || !*dir) dir = "simulator/apks";
+    char fb_path[512], ig_path[512];
+    snprintf(fb_path, sizeof(fb_path), "%s/facebook.apk", dir);
+    snprintf(ig_path, sizeof(ig_path), "%s/instagram.apk", dir);
+
+    if (!file_exists(fb_path) && !file_exists(ig_path)) {
+        printf("[4/4] Real-world APKs not present under '%s' — skipping optional real-APK check\n", dir);
+        return;
+    }
+    printf("[4/4] Testing real-world production APKs under '%s'...\n", dir);
+    if (file_exists(fb_path)) {
+        test_real_production_apk(fb_path, "com.facebook.katana", "Facebook");
+    }
+    if (file_exists(ig_path)) {
+        test_real_production_apk(ig_path, "com.instagram.android", "Instagram");
+    }
+}
+
 int main(int argc, char **argv) {
     const char *demo_apk  = (argc > 1) ? argv[1] : "dist/sample-api25-app.apk";
     const char *notes_apk = (argc > 2) ? argv[2] : "dist/bb10-notes-api25.apk";
@@ -426,6 +533,7 @@ int main(int argc, char **argv) {
     test_demo_apk(demo_apk);
     test_notes_multidex_apk(notes_apk);
     test_libcore_and_vm_primitives();
+    test_optional_real_apks();
 
     printf("=== test_apk_art: ALL TESTS PASSED ===\n");
     return 0;

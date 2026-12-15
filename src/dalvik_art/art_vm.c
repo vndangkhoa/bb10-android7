@@ -6,7 +6,51 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define ART_MAX_CALL_DEPTH 128
+#define ART_MAX_CALL_DEPTH    128
+#define ART_MAX_TOTAL_STEPS   1000000U
+
+static void compat_add_unique(char list[ART_COMPAT_MAX_ITEMS][192],
+                              size_t *count,
+                              size_t *total,
+                              const char *item) {
+    if (!item || !*item) return;
+    if (total) (*total)++;
+    for (size_t i = 0; i < *count; i++) {
+        if (strcmp(list[i], item) == 0) return;
+    }
+    if (*count < ART_COMPAT_MAX_ITEMS) {
+        snprintf(list[*count], 192, "%.191s", item);
+        (*count)++;
+    }
+}
+
+void art_compat_record_missing_method(art_vm_t *vm, const char *class_desc,
+                                      const char *method_name, const char *method_sig) {
+    if (!vm || !class_desc || !method_name) return;
+    char buf[192];
+    snprintf(buf, sizeof(buf), "%s.%s%s",
+             class_desc, method_name, method_sig ? method_sig : "");
+    compat_add_unique(vm->compat.missing_methods,
+                      &vm->compat.missing_method_count,
+                      &vm->compat.total_missing_methods,
+                      buf);
+}
+
+void art_compat_record_missing_class(art_vm_t *vm, const char *class_desc) {
+    if (!vm || !class_desc) return;
+    compat_add_unique(vm->compat.missing_classes,
+                      &vm->compat.missing_class_count,
+                      &vm->compat.total_missing_classes,
+                      class_desc);
+}
+
+void art_compat_record_missing_native(art_vm_t *vm, const char *name_or_err) {
+    if (!vm || !name_or_err) return;
+    compat_add_unique(vm->compat.missing_natives,
+                      &vm->compat.missing_native_count,
+                      &vm->compat.total_missing_natives,
+                      name_or_err);
+}
 
 typedef struct {
     uint32_t u;
@@ -103,12 +147,15 @@ void art_vm_clear_exception(art_vm_t *vm) {
 
 void art_vm_throw(art_vm_t *vm, const char *exc_class_desc, const char *msg) {
     if (!vm) return;
-    art_object_t *exc = art_vm_new_object(vm, exc_class_desc ? exc_class_desc : "Ljava/lang/RuntimeException;");
+    const char *ec = exc_class_desc ? exc_class_desc : "Ljava/lang/RuntimeException;";
+    art_object_t *exc = art_vm_new_object(vm, ec);
     if (exc && msg) {
         art_obj_set_field(exc, "detailMessage", art_val_obj(art_vm_new_string(vm, msg)));
     }
     vm->pending_exception = exc;
-    art_vm_set_error(vm, "%s: %s", exc_class_desc ? exc_class_desc : "Exception", msg ? msg : "");
+    snprintf(vm->compat.last_exception, sizeof(vm->compat.last_exception),
+             "%.120s: %.120s", ec, msg ? msg : "");
+    art_vm_set_error(vm, "%s: %s", ec, msg ? msg : "");
 }
 
 /* --- Heap Object Management --- */
@@ -350,6 +397,34 @@ int art_vm_load_apk(art_vm_t *vm, const apk_archive_t *apk,
                     const char *native_cache_dir,
                     char *errbuf, size_t errbuf_sz) {
     if (!vm || !apk) return -1;
+
+    /* Populate APK-level compatibility metadata */
+    snprintf(vm->compat.host_abi, sizeof(vm->compat.host_abi), "%s", apk_host_abi());
+    vm->compat.apk_abi_count = 0;
+    (void)apk_list_native_abis(apk, vm->compat.apk_abis, ART_COMPAT_MAX_ABIS,
+                               &vm->compat.apk_abi_count);
+    vm->compat.host_abi_lib_count = apk_count_native_libs(apk, vm->compat.host_abi);
+    vm->compat.total_native_lib_count = apk_count_native_libs(apk, NULL);
+    vm->compat.abi_compatible = (vm->compat.total_native_lib_count == 0 ||
+                                 vm->compat.host_abi_lib_count > 0) ? 1 : 0;
+    vm->compat.has_secondary_dex_assets = apk_has_secondary_dex_assets(apk);
+
+    apk_manifest_t man;
+    memset(&man, 0, sizeof(man));
+    if (apk_parse_manifest(apk, &man, NULL, 0) == 0) {
+        snprintf(vm->compat.package_name, sizeof(vm->compat.package_name), "%s", man.package_name);
+        snprintf(vm->compat.app_label, sizeof(vm->compat.app_label), "%s", man.app_label);
+        snprintf(vm->compat.version_name, sizeof(vm->compat.version_name), "%s", man.version_name);
+        vm->compat.version_code = man.version_code;
+        vm->compat.min_sdk_version = man.min_sdk_version;
+        vm->compat.target_sdk_version = man.target_sdk_version;
+        snprintf(vm->compat.application_class, sizeof(vm->compat.application_class), "%s", man.application_class);
+        snprintf(vm->compat.main_activity, sizeof(vm->compat.main_activity), "%s", man.main_activity);
+        snprintf(vm->compat.main_activity_alias, sizeof(vm->compat.main_activity_alias), "%s", man.main_activity_alias);
+        vm->compat.total_activities = man.total_activity_count ? man.total_activity_count : man.activity_count;
+        vm->compat.total_permissions = man.total_permission_count ? man.total_permission_count : man.permission_count;
+    }
+
     int dex_cnt = apk_count_dex_files(apk);
     if (dex_cnt <= 0) {
         if (errbuf && errbuf_sz > 0) snprintf(errbuf, errbuf_sz, "apk has no classes.dex");
@@ -366,6 +441,16 @@ int art_vm_load_apk(art_vm_t *vm, const apk_archive_t *apk,
         free(buf);
         if (rc != 0) return -1;
     }
+    vm->compat.dex_count = art_vm_dex_count(vm);
+    vm->compat.total_classes = art_vm_class_count(vm);
+
+    if (vm->compat.application_class[0] != '\0') {
+        vm->compat.app_class_found = art_vm_has_class(vm, vm->compat.application_class);
+    }
+    if (vm->compat.main_activity[0] != '\0') {
+        vm->compat.main_activity_found = art_vm_has_class(vm, vm->compat.main_activity);
+    }
+
     if (native_cache_dir && *native_cache_dir) {
         size_t extracted = 0;
         if (apk_extract_native_libs(apk, NULL, native_cache_dir, NULL, 0, &extracted) == 0) {
@@ -393,12 +478,8 @@ dex_class_def_t *art_vm_find_class_def(art_vm_t *vm, const char *class_desc) {
     char norm[192];
     art_normalize_class_desc(class_desc, norm, sizeof(norm));
     for (size_t d = 0; d < vm->dex_count; d++) {
-        dex_file_t *dex = vm->dex_files[d];
-        for (uint32_t c = 0; c < dex->class_count; c++) {
-            if (strcmp(dex->classes[c].class_desc, norm) == 0) {
-                return &dex->classes[c];
-            }
-        }
+        dex_class_def_t *cd = dex_find_class(vm->dex_files[d], norm);
+        if (cd) return cd;
     }
     return NULL;
 }
@@ -417,7 +498,10 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Landroid/widget/ScrollView;") == 0 ||
         strcmp(desc, "Landroid/view/SurfaceView;") == 0 ||
         strcmp(desc, "Landroid/view/ViewGroup;") == 0) return "Landroid/view/View;";
-    if (strcmp(desc, "Landroid/app/Activity;") == 0) return "Landroid/content/Context;";
+    if (strcmp(desc, "Landroid/app/Activity;") == 0 ||
+        strcmp(desc, "Landroid/app/Application;") == 0 ||
+        strcmp(desc, "Landroid/app/Service;") == 0) return "Landroid/content/ContextWrapper;";
+    if (strcmp(desc, "Landroid/content/ContextWrapper;") == 0) return "Landroid/content/Context;";
     if (strcmp(desc, "Ljava/lang/UnsatisfiedLinkError;") == 0) return "Ljava/lang/LinkageError;";
     if (strcmp(desc, "Ljava/lang/LinkageError;") == 0) return "Ljava/lang/Error;";
     if (strcmp(desc, "Ljava/lang/Error;") == 0 ||
@@ -427,8 +511,24 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Ljava/lang/ArithmeticException;") == 0 ||
         strcmp(desc, "Ljava/lang/ArrayIndexOutOfBoundsException;") == 0 ||
         strcmp(desc, "Ljava/lang/ClassCastException;") == 0 ||
-        strcmp(desc, "Ljava/lang/IllegalArgumentException;") == 0) return "Ljava/lang/RuntimeException;";
+        strcmp(desc, "Ljava/lang/IllegalArgumentException;") == 0 ||
+        strcmp(desc, "Ljava/lang/UnsupportedOperationException;") == 0) return "Ljava/lang/RuntimeException;";
     return "Ljava/lang/Object;";
+}
+
+static int desc_implements_interface(art_vm_t *vm, const char *desc, const char *target, int depth) {
+    if (!desc || !target || depth > 16) return 0;
+    if (strcmp(desc, target) == 0) return 1;
+    dex_class_def_t *cd = art_vm_find_class_def(vm, desc);
+    if (!cd) return 0;
+    (void)dex_ensure_class_loaded(cd);
+    for (size_t i = 0; i < cd->interface_count; i++) {
+        const char *iface = cd->interfaces[i];
+        if (!iface || !*iface) continue;
+        if (strcmp(iface, target) == 0) return 1;
+        if (desc_implements_interface(vm, iface, target, depth + 1)) return 1;
+    }
+    return 0;
 }
 
 int art_obj_is_instance_of(art_vm_t *vm, const art_object_t *obj, const char *class_name) {
@@ -445,6 +545,7 @@ int art_obj_is_instance_of(art_vm_t *vm, const art_object_t *obj, const char *cl
         if (strcmp(cur, target) == 0) return 1;
         dex_class_def_t *cd = art_vm_find_class_def(vm, cur);
         if (cd) {
+            if (desc_implements_interface(vm, cur, target, 0)) return 1;
             if (strcmp(cd->super_desc, cur) == 0) break;
             cur = cd->super_desc;
         } else {
@@ -510,6 +611,7 @@ static dex_encoded_method_t *find_method_in_class(dex_class_def_t *cls,
                                                   const char *name,
                                                   const char *sig) {
     if (!cls || !name) return NULL;
+    (void)dex_ensure_class_loaded(cls);
     for (size_t i = 0; i < cls->direct_method_count; i++) {
         dex_encoded_method_t *m = &cls->direct_methods[i];
         if (m->name && strcmp(m->name, name) == 0 &&
@@ -664,7 +766,7 @@ static int exec_dex_method(art_vm_t *vm,
                            const art_value_t *args,
                            int arg_count,
                            art_value_t *out_ret) {
-    if (!method || !method->has_code || !method->dex) {
+    if (!method || !method->dex || dex_ensure_method_code(method) != 0 || !method->has_code) {
         art_vm_set_error(vm, "method %s.%s has no bytecode",
                          method ? method->class_desc : "?",
                          method ? method->name : "?");
@@ -675,6 +777,9 @@ static int exec_dex_method(art_vm_t *vm,
         art_vm_throw(vm, "Ljava/lang/StackOverflowError;", "max ART call depth exceeded");
         return -1;
     }
+    if (vm->call_depth == 0) {
+        vm->total_steps = 0;
+    }
 
     dex_file_t *dex = method->dex;
     const dex_code_item_t *code = &method->code;
@@ -682,13 +787,14 @@ static int exec_dex_method(art_vm_t *vm,
     uint32_t insns_size = code->insns_size;
     uint16_t reg_count = code->registers_size > 0 ? code->registers_size : 1;
 
-    art_reg_t stack_regs[64];
+    /* Allocate +2 guard slots so wide register reads on corrupt/edge indices cannot OOB */
+    art_reg_t stack_regs[66];
     art_reg_t *regs = stack_regs;
     if (reg_count > 64) {
-        regs = (art_reg_t *)calloc(reg_count, sizeof(art_reg_t));
+        regs = (art_reg_t *)calloc((size_t)reg_count + 2, sizeof(art_reg_t));
         if (!regs) return -1;
     } else {
-        memset(stack_regs, 0, reg_count * sizeof(art_reg_t));
+        memset(stack_regs, 0, ((size_t)reg_count + 2) * sizeof(art_reg_t));
     }
 
     /* Populate incoming arguments into last ins_size registers */
@@ -730,12 +836,13 @@ static int exec_dex_method(art_vm_t *vm,
     uint32_t step_guard = 0;
 
     while (pc < insns_size) {
-        if (++step_guard > 2000000U) {
-            art_vm_set_error(vm, "ART interpreter step limit exceeded in %s.%s",
-                             method->class_desc, method->name);
+        if (++step_guard > 200000U || ++vm->total_steps > ART_MAX_TOTAL_STEPS) {
+            art_vm_set_error(vm, "ART interpreter step limit (%u) exceeded in %s.%s",
+                             vm->total_steps, method->class_desc, method->name);
             rc = -1;
             break;
         }
+        vm->compat.instructions_executed++;
 
         uint32_t fault_pc = pc;
         uint16_t inst = insn_u16(insns, pc);
@@ -1361,20 +1468,34 @@ static int exec_dex_method(art_vm_t *vm,
 
                 if (midx < dex->method_count) {
                     const dex_method_id_t *mid = &dex->methods[midx];
+                    const char *msig = dex_method_get_sig(dex, midx);
+                    int valid_regs = 1;
+                    for (int k = 0; k < wcnt; k++) {
+                        if (rlist[k] >= reg_count) { valid_regs = 0; break; }
+                    }
+                    if (!valid_regs) {
+                        art_vm_set_error(vm, "register OOB in invoke at pc=%u in %s.%s",
+                                         pc, method->class_desc, method->name);
+                        rc = -1;
+                        goto done_method;
+                    }
                     art_object_t *callee_this = NULL;
                     art_value_t call_args[32];
-                    int argc = unpack_invoke_args(mid->sig, regs, rlist, wcnt, is_static,
+                    int argc = unpack_invoke_args(msig, regs, rlist, wcnt, is_static,
                                                   &callee_this, call_args, 32);
                     if (!is_static && !callee_this) {
                         art_vm_throw(vm, "Ljava/lang/NullPointerException;", mid->name);
                     } else {
                         const char *target_cls = mid->class_desc;
-                        /* Virtual & interface dispatch use runtime class of receiver */
-                        if (!is_static && !is_super && base_op != 0x70 && callee_this) {
+                        if (is_super && method->class_desc && method->class_desc[0] != '\0') {
+                            /* Dalvik invoke-super resolves starting in caller's superclass */
+                            target_cls = method->class_desc;
+                        } else if (!is_static && !is_super && base_op != 0x70 && callee_this) {
+                            /* Virtual & interface dispatch use runtime class of receiver */
                             target_cls = callee_this->class_desc;
                         }
                         last_result = art_val_void();
-                        art_vm_invoke_resolved(vm, target_cls, mid->name, mid->sig,
+                        art_vm_invoke_resolved(vm, target_cls, mid->name, msig,
                                                callee_this, call_args, argc,
                                                is_super, &last_result);
                     }
@@ -1579,8 +1700,8 @@ static int exec_dex_method(art_vm_t *vm,
                         case 0xd0: r = x + lit; break;
                         case 0xd1: r = lit - x; break; /* rsub-int */
                         case 0xd2: r = x * lit; break;
-                        case 0xd3: r = x / lit; break;
-                        case 0xd4: r = x % lit; break;
+                        case 0xd3: r = (x == INT32_MIN && lit == -1) ? INT32_MIN : (x / lit); break;
+                        case 0xd4: r = (x == INT32_MIN && lit == -1) ? 0 : (x % lit); break;
                         case 0xd5: r = x & lit; break;
                         case 0xd6: r = x | lit; break;
                         case 0xd7: r = x ^ lit; break;
@@ -1608,8 +1729,8 @@ static int exec_dex_method(art_vm_t *vm,
                         case 0xd8: r = x + lit; break;
                         case 0xd9: r = lit - x; break; /* rsub-int/lit8 */
                         case 0xda: r = x * lit; break;
-                        case 0xdb: r = x / lit; break;
-                        case 0xdc: r = x % lit; break;
+                        case 0xdb: r = (x == INT32_MIN && lit == -1) ? INT32_MIN : (x / lit); break;
+                        case 0xdc: r = (x == INT32_MIN && lit == -1) ? 0 : (x % lit); break;
                         case 0xdd: r = x & lit; break;
                         case 0xde: r = x | lit; break;
                         case 0xdf: r = x ^ lit; break;
@@ -1623,6 +1744,25 @@ static int exec_dex_method(art_vm_t *vm,
                 pc += 2;
                 break;
             }
+
+            /* --- DEX v038+ MethodHandle / InvokePolymorphic / InvokeCustom --- */
+            case 0xfa: /* invoke-polymorphic */
+            case 0xfb: /* invoke-polymorphic/range */
+                art_compat_record_missing_method(vm, method->class_desc, "invoke-polymorphic", "");
+                art_vm_throw(vm, "Ljava/lang/UnsupportedOperationException;", "invoke-polymorphic");
+                pc += 4;
+                break;
+            case 0xfc: /* invoke-custom */
+            case 0xfd: /* invoke-custom/range */
+                art_compat_record_missing_method(vm, method->class_desc, "invoke-custom", "");
+                art_vm_throw(vm, "Ljava/lang/UnsupportedOperationException;", "invoke-custom");
+                pc += 3;
+                break;
+            case 0xfe: /* const-method-handle */
+            case 0xff: /* const-method-type */
+                art_vm_throw(vm, "Ljava/lang/UnsupportedOperationException;", "method-handle/type");
+                pc += 2;
+                break;
 
             default:
                 art_vm_set_error(vm, "unimplemented Dalvik opcode 0x%02x at pc=%u in %s.%s",
@@ -1708,15 +1848,17 @@ int art_vm_invoke_resolved(art_vm_t *vm,
         return vm->pending_exception ? -1 : 0;
     }
 
-    /* 4. Tolerate base constructors / Object.<init> / Activity.<init> / Activity.onCreate super calls */
+    /* 4. Tolerate base constructors / Object.<init> / Activity lifecycle super calls */
     if (strcmp(method_name, "<init>") == 0 ||
         strcmp(method_name, "onCreate") == 0 ||
         strcmp(method_name, "onResume") == 0 ||
         strcmp(method_name, "onPause") == 0 ||
-        strcmp(method_name, "onDestroy") == 0) {
+        strcmp(method_name, "onDestroy") == 0 ||
+        strcmp(method_name, "attachBaseContext") == 0) {
         return 0;
     }
 
+    art_compat_record_missing_method(vm, lookup_cls, method_name, method_sig);
     art_vm_set_error(vm, "unresolved method %s.%s%s",
                      lookup_cls, method_name, method_sig ? method_sig : "");
     return -1;
@@ -1748,24 +1890,162 @@ int art_vm_call_method(art_vm_t *vm,
                                   this_obj, args, arg_count, 0, out_ret);
 }
 
+int art_vm_init_application(art_vm_t *vm, const char *app_class_name) {
+    if (!vm || !app_class_name || !*app_class_name) return 0;
+    char norm[192];
+    art_normalize_class_desc(app_class_name, norm, sizeof(norm));
+    if (!art_vm_find_class_def(vm, norm)) {
+        vm->compat.app_class_found = 0;
+        art_compat_record_missing_class(vm, norm);
+        vm->compat.app_on_create_rc = -1;
+        return -1;
+    }
+    vm->compat.app_class_found = 1;
+    art_vm_ensure_clinit(vm, norm);
+    art_object_t *app = art_vm_new_object(vm, norm);
+    if (!app) {
+        vm->compat.app_on_create_rc = -1;
+        return -1;
+    }
+    vm->application_obj = app;
+    art_value_t dummy = art_val_void();
+    (void)art_vm_call_method(vm, app, "<init>", "()V", NULL, 0, &dummy);
+    art_vm_clear_exception(vm);
+    int rc = art_vm_call_method(vm, app, "onCreate", "()V", NULL, 0, &dummy);
+    vm->compat.app_on_create_rc = rc;
+    art_vm_clear_exception(vm);
+    return rc;
+}
+
 art_object_t *art_vm_create_activity(art_vm_t *vm, const char *activity_class_name) {
     if (!vm || !activity_class_name) return NULL;
     char norm[192];
     art_normalize_class_desc(activity_class_name, norm, sizeof(norm));
-    art_vm_ensure_clinit(vm, norm);
+    int found = (art_vm_find_class_def(vm, norm) != NULL);
+    vm->compat.main_activity_found = found;
+    if (!found) {
+        art_compat_record_missing_class(vm, norm);
+        if (vm->compat.has_secondary_dex_assets) {
+            art_vm_set_error(vm,
+                             "class %s not in primary DEX (APK packs compressed secondary DEX assets)",
+                             activity_class_name);
+        } else {
+            art_vm_set_error(vm, "activity class %s not found in loaded DEX", activity_class_name);
+        }
+    } else {
+        art_vm_ensure_clinit(vm, norm);
+    }
     art_object_t *act = art_vm_new_object(vm, norm);
     if (!act) return NULL;
-    art_value_t dummy = art_val_void();
-    art_vm_call_method(vm, act, "<init>", "()V", NULL, 0, &dummy);
+    if (found) {
+        art_value_t dummy = art_val_void();
+        (void)art_vm_call_method(vm, act, "<init>", "()V", NULL, 0, &dummy);
+    }
     return act;
 }
 
 int art_vm_activity_on_create(art_vm_t *vm, art_object_t *activity_obj, art_object_t *bundle_obj) {
     if (!vm || !activity_obj) return -1;
+    if (!art_vm_find_class_def(vm, activity_obj->class_desc)) {
+        vm->compat.main_activity_found = 0;
+        vm->compat.activity_on_create_rc = -1;
+        art_compat_record_missing_class(vm, activity_obj->class_desc);
+        if (vm->compat.has_secondary_dex_assets) {
+            art_vm_set_error(vm,
+                             "activity %s missing from primary DEX (uses Superpack/XZ secondary DEX)",
+                             activity_obj->class_desc);
+        } else {
+            art_vm_set_error(vm, "activity %s not found in loaded DEX", activity_obj->class_desc);
+        }
+        return -1;
+    }
+    vm->compat.main_activity_found = 1;
     art_value_t arg = art_val_obj(bundle_obj);
     art_value_t ret = art_val_void();
-    return art_vm_call_method(vm, activity_obj, "onCreate", "(Landroid/os/Bundle;)V",
-                              &arg, 1, &ret);
+    int rc = art_vm_call_method(vm, activity_obj, "onCreate", "(Landroid/os/Bundle;)V",
+                                &arg, 1, &ret);
+    vm->compat.activity_on_create_rc = rc;
+    return rc;
+}
+
+int art_vm_get_compat_report(const art_vm_t *vm,
+                             const apk_archive_t *apk,
+                             const apk_manifest_t *manifest,
+                             art_compat_report_t *out_report) {
+    if (!out_report) return -1;
+    memset(out_report, 0, sizeof(*out_report));
+
+    if (vm) {
+        *out_report = vm->compat;
+        out_report->dex_count = art_vm_dex_count(vm);
+        out_report->total_classes = art_vm_class_count(vm);
+        size_t loaded = 0;
+        for (size_t i = 0; i < vm->dex_count; i++) {
+            loaded += vm->dex_files[i]->loaded_class_count;
+        }
+        out_report->loaded_classes = loaded;
+        snprintf(out_report->last_error, sizeof(out_report->last_error), "%s", vm->last_error);
+    }
+
+    if (out_report->host_abi[0] == '\0') {
+        snprintf(out_report->host_abi, sizeof(out_report->host_abi), "%s", apk_host_abi());
+    }
+
+    if (apk) {
+        out_report->apk_abi_count = 0;
+        (void)apk_list_native_abis(apk, out_report->apk_abis, ART_COMPAT_MAX_ABIS,
+                                   &out_report->apk_abi_count);
+        out_report->host_abi_lib_count = apk_count_native_libs(apk, out_report->host_abi);
+        out_report->total_native_lib_count = apk_count_native_libs(apk, NULL);
+        out_report->abi_compatible = (out_report->total_native_lib_count == 0 ||
+                                      out_report->host_abi_lib_count > 0) ? 1 : 0;
+        out_report->has_secondary_dex_assets = apk_has_secondary_dex_assets(apk);
+        if (out_report->dex_count == 0) {
+            out_report->dex_count = (size_t)apk_count_dex_files(apk);
+        }
+    }
+
+    if (manifest) {
+        snprintf(out_report->package_name, sizeof(out_report->package_name), "%s", manifest->package_name);
+        snprintf(out_report->app_label, sizeof(out_report->app_label), "%s", manifest->app_label);
+        snprintf(out_report->version_name, sizeof(out_report->version_name), "%s", manifest->version_name);
+        out_report->version_code = manifest->version_code;
+        out_report->min_sdk_version = manifest->min_sdk_version;
+        out_report->target_sdk_version = manifest->target_sdk_version;
+        snprintf(out_report->application_class, sizeof(out_report->application_class), "%s", manifest->application_class);
+        snprintf(out_report->main_activity, sizeof(out_report->main_activity), "%s", manifest->main_activity);
+        snprintf(out_report->main_activity_alias, sizeof(out_report->main_activity_alias), "%s", manifest->main_activity_alias);
+        out_report->total_activities = manifest->total_activity_count ? manifest->total_activity_count : manifest->activity_count;
+        out_report->total_permissions = manifest->total_permission_count ? manifest->total_permission_count : manifest->permission_count;
+    }
+
+    /* Build human-readable one-line compatibility summary for BB10 Inspector */
+    if (out_report->created_views > 0 && out_report->activity_on_create_rc == 0) {
+        snprintf(out_report->summary, sizeof(out_report->summary),
+                 "Running (%d views, %zu DEX, %zu classes)",
+                 out_report->created_views, out_report->dex_count, out_report->total_classes);
+    } else if (!out_report->main_activity_found && out_report->has_secondary_dex_assets) {
+        snprintf(out_report->summary, sizeof(out_report->summary),
+                 "Uses compressed secondary DEX (Superpack/XZ); main Activity not in primary classes.dex");
+    } else if (!out_report->abi_compatible && out_report->apk_abi_count > 0) {
+        snprintf(out_report->summary, sizeof(out_report->summary),
+                 "ABI mismatch (host=%s, APK=%s) + %zu unimplemented AOSP methods",
+                 out_report->host_abi, out_report->apk_abis[0],
+                 out_report->total_missing_methods);
+    } else if (out_report->last_exception[0] != '\0') {
+        snprintf(out_report->summary, sizeof(out_report->summary),
+                 "Stopped on %.200s (%zu missing AOSP methods)",
+                 out_report->last_exception, out_report->total_missing_methods);
+    } else if (out_report->last_error[0] != '\0') {
+        snprintf(out_report->summary, sizeof(out_report->summary), "%.500s", out_report->last_error);
+    } else {
+        snprintf(out_report->summary, sizeof(out_report->summary),
+                 "Parsed (%zu DEX, %zu classes, %zu missing methods)",
+                 out_report->dex_count, out_report->total_classes,
+                 out_report->total_missing_methods);
+    }
+
+    return 0;
 }
 
 int art_vm_activity_on_resume(art_vm_t *vm, art_object_t *activity_obj) {

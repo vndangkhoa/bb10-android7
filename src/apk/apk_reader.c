@@ -8,15 +8,28 @@
 #include <sys/types.h>
 #include <zlib.h>
 
-#define ZIP_SIG_LOCAL   0x04034b50U
-#define ZIP_SIG_CENTRAL 0x02014b50U
-#define ZIP_SIG_EOCD    0x06054b50U
+#define ZIP_SIG_LOCAL       0x04034b50U
+#define ZIP_SIG_CENTRAL     0x02014b50U
+#define ZIP_SIG_EOCD        0x06054b50U
+#define ZIP_SIG_ZIP64_LOC   0x07064b50U
+#define ZIP_SIG_ZIP64_EOCD  0x06064b50U
 
 struct apk_archive {
     char path[512];
     apk_entry_t *entries;
     size_t entry_count;
+    size_t *name_hash;    /* open-addressing hash table storing (index + 1), 0 = empty */
+    size_t name_hash_cap; /* power of 2 */
 };
+
+static uint32_t fnv1a_str(const char *s) {
+    uint32_t h = 2166136261U;
+    while (*s) {
+        h ^= (uint8_t)(*s++);
+        h *= 16777619U;
+    }
+    return h;
+}
 
 static uint16_t rd_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -27,6 +40,10 @@ static uint32_t rd_u32(const uint8_t *p) {
            ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd_u64(const uint8_t *p) {
+    return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32);
 }
 
 static void set_err(char *errbuf, size_t errbuf_sz, const char *msg) {
@@ -121,18 +138,33 @@ apk_archive_t *apk_open(const char *apk_path, char *errbuf, size_t errbuf_sz) {
         return NULL;
     }
 
-    uint16_t total_entries = rd_u16(tail + eocd_pos + 10);
-    uint32_t cd_size = rd_u32(tail + eocd_pos + 12);
-    uint32_t cd_offset = rd_u32(tail + eocd_pos + 16);
+    uint64_t total_entries = rd_u16(tail + eocd_pos + 10);
+    uint64_t cd_size = rd_u32(tail + eocd_pos + 12);
+    uint64_t cd_offset = rd_u32(tail + eocd_pos + 16);
+
+    /* Check for ZIP64 End of Central Directory Locator right before EOCD */
+    if ((total_entries == 0xFFFFU || cd_size == 0xFFFFFFFFU || cd_offset == 0xFFFFFFFFU) &&
+        eocd_pos >= 20 && rd_u32(tail + eocd_pos - 20) == ZIP_SIG_ZIP64_LOC) {
+        uint64_t z64_off = rd_u64(tail + eocd_pos - 12);
+        uint8_t z64_hdr[56];
+        if (z64_off + sizeof(z64_hdr) <= (uint64_t)file_sz &&
+            fseek(fp, (long)z64_off, SEEK_SET) == 0 &&
+            fread(z64_hdr, 1, sizeof(z64_hdr), fp) == sizeof(z64_hdr) &&
+            rd_u32(z64_hdr) == ZIP_SIG_ZIP64_EOCD) {
+            total_entries = rd_u64(z64_hdr + 32);
+            cd_size = rd_u64(z64_hdr + 40);
+            cd_offset = rd_u64(z64_hdr + 48);
+        }
+    }
     free(tail);
 
-    if ((size_t)cd_offset + (size_t)cd_size > file_sz) {
+    if (cd_offset > (uint64_t)file_sz || cd_size > (uint64_t)file_sz - cd_offset) {
         fclose(fp);
         set_err(errbuf, errbuf_sz, "apk_open: central directory out of bounds");
         return NULL;
     }
 
-    uint8_t *cd = (uint8_t *)malloc(cd_size > 0 ? cd_size : 1);
+    uint8_t *cd = (uint8_t *)malloc(cd_size > 0 ? (size_t)cd_size : 1);
     if (!cd) {
         fclose(fp);
         set_err(errbuf, errbuf_sz, "apk_open: OOM reading CD");
@@ -140,7 +172,7 @@ apk_archive_t *apk_open(const char *apk_path, char *errbuf, size_t errbuf_sz) {
     }
     if (cd_size > 0) {
         if (fseek(fp, (long)cd_offset, SEEK_SET) != 0 ||
-            fread(cd, 1, cd_size, fp) != cd_size) {
+            fread(cd, 1, (size_t)cd_size, fp) != (size_t)cd_size) {
             free(cd);
             fclose(fp);
             set_err(errbuf, errbuf_sz, "apk_open: failed to read central directory");
@@ -157,8 +189,14 @@ apk_archive_t *apk_open(const char *apk_path, char *errbuf, size_t errbuf_sz) {
     }
     snprintf(apk->path, sizeof(apk->path), "%s", apk_path);
 
-    if (total_entries > 0) {
-        apk->entries = (apk_entry_t *)calloc(total_entries, sizeof(apk_entry_t));
+    /* Cap initial pre-allocation based on minimum 46-byte CD entry size to guard corrupt files */
+    size_t max_possible = (size_t)(cd_size / 46);
+    size_t entry_cap = (size_t)total_entries;
+    if (entry_cap > max_possible) entry_cap = max_possible;
+    if (entry_cap == 0 && max_possible > 0) entry_cap = 64;
+
+    if (entry_cap > 0) {
+        apk->entries = (apk_entry_t *)calloc(entry_cap, sizeof(apk_entry_t));
         if (!apk->entries) {
             free(cd);
             free(apk);
@@ -169,7 +207,7 @@ apk_archive_t *apk_open(const char *apk_path, char *errbuf, size_t errbuf_sz) {
 
     size_t pos = 0;
     size_t parsed = 0;
-    while (pos + 46 <= cd_size && parsed < total_entries) {
+    while (pos + 46 <= (size_t)cd_size) {
         if (rd_u32(cd + pos) != ZIP_SIG_CENTRAL) {
             break;
         }
@@ -182,8 +220,44 @@ apk_archive_t *apk_open(const char *apk_path, char *errbuf, size_t errbuf_sz) {
         uint16_t comment_len = rd_u16(cd + pos + 32);
         uint32_t local_off = rd_u32(cd + pos + 42);
 
-        if (pos + 46 + name_len + extra_len + comment_len > cd_size) {
+        if (pos + 46 + name_len + extra_len + comment_len > (size_t)cd_size) {
             break;
+        }
+
+        /* Handle ZIP64 extra field (tag 0x0001) if any 32-bit field is 0xFFFFFFFF */
+        if (extra_len >= 4 &&
+            (uncomp_sz == 0xFFFFFFFFU || comp_sz == 0xFFFFFFFFU || local_off == 0xFFFFFFFFU)) {
+            const uint8_t *ex = cd + pos + 46 + name_len;
+            size_t epos = 0;
+            while (epos + 4 <= extra_len) {
+                uint16_t hid = rd_u16(ex + epos);
+                uint16_t hsz = rd_u16(ex + epos + 2);
+                if (epos + 4 + hsz > extra_len) break;
+                if (hid == 0x0001U) {
+                    size_t fp_off = epos + 4;
+                    if (uncomp_sz == 0xFFFFFFFFU && fp_off + 8 <= epos + 4 + hsz) {
+                        uncomp_sz = (uint32_t)rd_u64(ex + fp_off);
+                        fp_off += 8;
+                    }
+                    if (comp_sz == 0xFFFFFFFFU && fp_off + 8 <= epos + 4 + hsz) {
+                        comp_sz = (uint32_t)rd_u64(ex + fp_off);
+                        fp_off += 8;
+                    }
+                    if (local_off == 0xFFFFFFFFU && fp_off + 8 <= epos + 4 + hsz) {
+                        local_off = (uint32_t)rd_u64(ex + fp_off);
+                    }
+                    break;
+                }
+                epos += 4 + hsz;
+            }
+        }
+
+        if (parsed >= entry_cap) {
+            size_t ncap = entry_cap ? entry_cap * 2 : 64;
+            apk_entry_t *ne = (apk_entry_t *)realloc(apk->entries, ncap * sizeof(apk_entry_t));
+            if (!ne) break;
+            apk->entries = ne;
+            entry_cap = ncap;
         }
 
         apk_entry_t *e = &apk->entries[parsed];
@@ -202,11 +276,31 @@ apk_archive_t *apk_open(const char *apk_path, char *errbuf, size_t errbuf_sz) {
 
     apk->entry_count = parsed;
     free(cd);
+
+    /* Build O(1) open-addressing name hash table */
+    if (parsed > 0) {
+        size_t hcap = 16;
+        while (hcap < parsed * 2) hcap <<= 1;
+        apk->name_hash = (size_t *)calloc(hcap, sizeof(size_t));
+        if (apk->name_hash) {
+            apk->name_hash_cap = hcap;
+            size_t mask = hcap - 1;
+            for (size_t i = 0; i < parsed; i++) {
+                size_t slot = fnv1a_str(apk->entries[i].name) & mask;
+                while (apk->name_hash[slot] != 0) {
+                    slot = (slot + 1) & mask;
+                }
+                apk->name_hash[slot] = i + 1;
+            }
+        }
+    }
+
     return apk;
 }
 
 void apk_close(apk_archive_t *apk) {
     if (!apk) return;
+    free(apk->name_hash);
     free(apk->entries);
     free(apk);
 }
@@ -226,6 +320,18 @@ const apk_entry_t *apk_entry_at(const apk_archive_t *apk, size_t idx) {
 
 const apk_entry_t *apk_find_entry(const apk_archive_t *apk, const char *name) {
     if (!apk || !name) return NULL;
+    if (apk->name_hash && apk->name_hash_cap > 0) {
+        size_t mask = apk->name_hash_cap - 1;
+        size_t slot = fnv1a_str(name) & mask;
+        while (apk->name_hash[slot] != 0) {
+            size_t idx = apk->name_hash[slot] - 1;
+            if (strcmp(apk->entries[idx].name, name) == 0) {
+                return &apk->entries[idx];
+            }
+            slot = (slot + 1) & mask;
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < apk->entry_count; i++) {
         if (strcmp(apk->entries[i].name, name) == 0) {
             return &apk->entries[i];
@@ -403,10 +509,97 @@ int apk_extract_native_libs(const apk_archive_t *apk,
     return 0;
 }
 
+int apk_list_native_abis(const apk_archive_t *apk,
+                         char (*out_abis)[32],
+                         size_t max_abis,
+                         size_t *out_count) {
+    if (out_count) *out_count = 0;
+    if (!apk) return -1;
+
+    char seen[16][32];
+    size_t seen_cnt = 0;
+
+    for (size_t i = 0; i < apk->entry_count; i++) {
+        const char *ename = apk->entries[i].name;
+        if (strncmp(ename, "lib/", 4) != 0) continue;
+        const char *abi_start = ename + 4;
+        const char *slash = strchr(abi_start, '/');
+        if (!slash || slash == abi_start) continue;
+        const char *base = slash + 1;
+        size_t blen = strlen(base);
+        if (blen < 4 || strcmp(base + blen - 3, ".so") != 0) continue;
+
+        size_t alen = (size_t)(slash - abi_start);
+        if (alen >= 32) alen = 31;
+        char abi[32];
+        memcpy(abi, abi_start, alen);
+        abi[alen] = '\0';
+
+        int dup = 0;
+        for (size_t k = 0; k < seen_cnt; k++) {
+            if (strcmp(seen[k], abi) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (!dup && seen_cnt < 16) {
+            snprintf(seen[seen_cnt], sizeof(seen[seen_cnt]), "%s", abi);
+            if (out_abis && seen_cnt < max_abis) {
+                snprintf(out_abis[seen_cnt], 32, "%s", abi);
+            }
+            seen_cnt++;
+        }
+    }
+
+    if (out_count) *out_count = seen_cnt;
+    return 0;
+}
+
+size_t apk_count_native_libs(const apk_archive_t *apk, const char *abi) {
+    if (!apk) return 0;
+    char prefix[128];
+    size_t prefix_len = 0;
+    if (abi && *abi) {
+        snprintf(prefix, sizeof(prefix), "lib/%s/", abi);
+        prefix_len = strlen(prefix);
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < apk->entry_count; i++) {
+        const char *ename = apk->entries[i].name;
+        if (prefix_len > 0) {
+            if (strncmp(ename, prefix, prefix_len) != 0) continue;
+            const char *base = ename + prefix_len;
+            if (!*base || strchr(base, '/') != NULL) continue;
+            size_t blen = strlen(base);
+            if (blen >= 4 && strcmp(base + blen - 3, ".so") == 0) count++;
+        } else {
+            if (strncmp(ename, "lib/", 4) != 0) continue;
+            size_t elen = strlen(ename);
+            if (elen >= 8 && strcmp(ename + elen - 3, ".so") == 0) count++;
+        }
+    }
+    return count;
+}
+
+int apk_has_secondary_dex_assets(const apk_archive_t *apk) {
+    if (!apk) return 0;
+    for (size_t i = 0; i < apk->entry_count; i++) {
+        const char *n = apk->entries[i].name;
+        if (strncmp(n, "assets/secondary-program-dex-jars/", 34) == 0 ||
+            strncmp(n, "assets/longtail/", 16) == 0 ||
+            strstr(n, ".dex.spo") != NULL ||
+            strstr(n, ".dex.jar.xzs") != NULL ||
+            strstr(n, ".dex.jar.zstd") != NULL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int apk_count_dex_files(const apk_archive_t *apk) {
     if (!apk) return 0;
     int count = 0;
-    for (int idx = 0; idx < 64; idx++) {
+    for (int idx = 0; idx < 128; idx++) {
         char name[32];
         if (idx == 0) {
             snprintf(name, sizeof(name), "classes.dex");

@@ -28,10 +28,12 @@
 #define ATTR_ID_LABEL            0x01010001U
 #define ATTR_ID_ICON             0x01010002U
 #define ATTR_ID_NAME             0x01010003U
+#define ATTR_ID_ENABLED          0x0101000eU
 #define ATTR_ID_MIN_SDK_VERSION  0x0101020cU
 #define ATTR_ID_VERSION_CODE     0x0101021bU
 #define ATTR_ID_VERSION_NAME     0x0101021cU
 #define ATTR_ID_TARGET_SDK_VER   0x01010270U
+#define ATTR_ID_TARGET_ACTIVITY  0x01010402U
 
 static uint16_t rd16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -190,6 +192,8 @@ static int res_pool_parse(const uint8_t *chunk, size_t chunk_size, res_string_po
 
 typedef struct {
     uint32_t res_id;
+    uint32_t ref_id;
+    uint8_t is_default_cfg;
     char type_name[32];
     char entry_name[64];
     char *value;
@@ -199,34 +203,102 @@ struct apk_resources {
     res_kv_t *items;
     size_t count;
     size_t capacity;
+    size_t *id_hash;    /* open-addressing hash table storing (idx + 1), 0 = empty */
+    size_t id_hash_cap; /* power of 2 */
 };
+
+static uint32_t hash_u32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return x;
+}
+
+static int res_rehash(apk_resources_t *res, size_t new_cap) {
+    size_t *nh = (size_t *)calloc(new_cap, sizeof(size_t));
+    if (!nh) return -1;
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < res->count; i++) {
+        size_t slot = hash_u32(res->items[i].res_id) & mask;
+        while (nh[slot] != 0) slot = (slot + 1) & mask;
+        nh[slot] = i + 1;
+    }
+    free(res->id_hash);
+    res->id_hash = nh;
+    res->id_hash_cap = new_cap;
+    return 0;
+}
+
+static res_kv_t *res_find_by_id(const apk_resources_t *res, uint32_t res_id) {
+    if (!res || res_id == 0 || !res->id_hash || res->id_hash_cap == 0) return NULL;
+    size_t mask = res->id_hash_cap - 1;
+    size_t slot = hash_u32(res_id) & mask;
+    while (res->id_hash[slot] != 0) {
+        size_t idx = res->id_hash[slot] - 1;
+        if (res->items[idx].res_id == res_id) {
+            return &res->items[idx];
+        }
+        slot = (slot + 1) & mask;
+    }
+    return NULL;
+}
 
 static void res_add_item(apk_resources_t *res, uint32_t res_id,
                          const char *type_name, const char *entry_name,
-                         const char *value) {
-    if (!res || !value) return;
-    /* Keep first (default config) entry for a given res_id */
-    for (size_t i = 0; i < res->count; i++) {
-        if (res->items[i].res_id == res_id) {
-            return;
+                         const char *value, uint32_t ref_id, uint8_t is_default_cfg) {
+    if (!res || (!value && ref_id == 0)) return;
+
+    res_kv_t *existing = res_find_by_id(res, res_id);
+    if (existing) {
+        /* Prefer default-locale config over localized configs */
+        if (!existing->is_default_cfg && is_default_cfg) {
+            free(existing->value);
+            existing->value = NULL;
+            existing->ref_id = ref_id;
+            existing->is_default_cfg = 1;
+            if (value) {
+                size_t vlen = strlen(value);
+                existing->value = (char *)malloc(vlen + 1);
+                if (existing->value) memcpy(existing->value, value, vlen + 1);
+            }
         }
+        return;
     }
+
     if (res->count >= res->capacity) {
-        size_t ncap = res->capacity ? res->capacity * 2 : 64;
+        size_t ncap = res->capacity ? res->capacity * 2 : 256;
         res_kv_t *ni = (res_kv_t *)realloc(res->items, ncap * sizeof(res_kv_t));
         if (!ni) return;
         res->items = ni;
         res->capacity = ncap;
     }
-    res_kv_t *it = &res->items[res->count++];
+    if (res->id_hash_cap == 0 || (res->count + 1) * 2 >= res->id_hash_cap) {
+        size_t hcap = res->id_hash_cap ? res->id_hash_cap * 2 : 512;
+        if (res_rehash(res, hcap) != 0) return;
+    }
+
+    size_t idx = res->count++;
+    res_kv_t *it = &res->items[idx];
     it->res_id = res_id;
+    it->ref_id = ref_id;
+    it->is_default_cfg = is_default_cfg;
     snprintf(it->type_name, sizeof(it->type_name), "%s", type_name ? type_name : "");
     snprintf(it->entry_name, sizeof(it->entry_name), "%s", entry_name ? entry_name : "");
-    size_t vlen = strlen(value);
-    it->value = (char *)malloc(vlen + 1);
-    if (it->value) {
-        memcpy(it->value, value, vlen + 1);
+    it->value = NULL;
+    if (value) {
+        size_t vlen = strlen(value);
+        it->value = (char *)malloc(vlen + 1);
+        if (it->value) {
+            memcpy(it->value, value, vlen + 1);
+        }
     }
+
+    size_t mask = res->id_hash_cap - 1;
+    size_t slot = hash_u32(res_id) & mask;
+    while (res->id_hash[slot] != 0) slot = (slot + 1) & mask;
+    res->id_hash[slot] = idx + 1;
 }
 
 apk_resources_t *apk_resources_parse(const uint8_t *data, size_t size) {
@@ -281,38 +353,78 @@ apk_resources_t *apk_resources_parse(const uint8_t *data, size_t size) {
                 if (s_type == RES_TABLE_TYPE_TYPE && s_hdr >= 20) {
                     const uint8_t *tc = pkg + ppos;
                     uint8_t type_id = tc[8];
+                    uint8_t tflags = tc[9];
                     uint32_t entry_count = rd32(tc + 12);
                     uint32_t entries_start = rd32(tc + 16);
                     const char *tname = (type_id >= 1)
                         ? res_pool_get(&type_pool, (int32_t)(type_id - 1))
                         : "";
 
-                    if ((size_t)s_hdr + (size_t)entry_count * 4 <= s_size &&
+                    /* Check ResTable_config at tc + 20 for default (empty) locale */
+                    uint8_t is_default_cfg = 1;
+                    if (s_hdr >= 32) {
+                        uint32_t cfg_sz = rd32(tc + 20);
+                        if (cfg_sz >= 12) {
+                            if (tc[28] != 0 || tc[29] != 0 || tc[30] != 0 || tc[31] != 0) {
+                                is_default_cfg = 0;
+                            }
+                        }
+                    }
+
+                    int is_sparse = (tflags & 0x01U) != 0;
+                    int is_off16  = (tflags & 0x02U) != 0;
+                    size_t off_elem_sz = is_off16 ? 2 : 4;
+
+                    if ((size_t)s_hdr + (size_t)entry_count * off_elem_sz <= s_size &&
                         entries_start <= s_size) {
                         for (uint32_t e = 0; e < entry_count; e++) {
-                            uint32_t eoff = rd32(tc + s_hdr + e * 4);
+                            uint32_t entry_id = e;
+                            uint32_t eoff = 0xFFFFFFFFU;
+                            if (is_sparse) {
+                                entry_id = rd16(tc + s_hdr + e * 4);
+                                eoff = (uint32_t)rd16(tc + s_hdr + e * 4 + 2) * 4U;
+                            } else if (is_off16) {
+                                uint16_t raw16 = rd16(tc + s_hdr + e * 2);
+                                if (raw16 != 0xFFFFU) eoff = (uint32_t)raw16 * 4U;
+                            } else {
+                                eoff = rd32(tc + s_hdr + e * 4);
+                            }
                             if (eoff == 0xFFFFFFFFU) continue;
                             size_t ep = (size_t)entries_start + (size_t)eoff;
                             if (ep + 8 > s_size) continue;
 
                             uint16_t esize = rd16(tc + ep);
                             uint16_t eflags = rd16(tc + ep + 2);
-                            int32_t key_idx = rds32(tc + ep + 4);
-                            const char *ename = res_pool_get(&key_pool, key_idx);
+                            uint8_t vtype = 0;
+                            uint32_t vdata = 0;
+                            const char *ename = NULL;
 
-                            if ((eflags & 0x0001U) == 0 && ep + esize + 8 <= s_size) {
+                            if (eflags & 0x0008U) {
+                                /* FLAG_COMPACT (aapt2 compact 8-byte entry) */
+                                int32_t key_idx = (int32_t)esize;
+                                ename = res_pool_get(&key_pool, key_idx);
+                                vtype = (uint8_t)((eflags >> 8) & 0xFFU);
+                                vdata = rd32(tc + ep + 4);
+                            } else if ((eflags & 0x0001U) == 0 && ep + esize + 8 <= s_size) {
+                                int32_t key_idx = rds32(tc + ep + 4);
+                                ename = res_pool_get(&key_pool, key_idx);
                                 const uint8_t *val = tc + ep + esize;
-                                uint8_t vtype = val[3];
-                                uint32_t vdata = rd32(val + 4);
-                                uint32_t res_id = ((pkg_id & 0xFFU) << 24) |
-                                                  ((uint32_t)type_id << 16) |
-                                                  (e & 0xFFFFU);
-                                if (vtype == RES_TYPE_STRING) {
-                                    const char *sv = res_pool_get(&global_pool, (int32_t)vdata);
-                                    if (sv) {
-                                        res_add_item(res, res_id, tname, ename, sv);
-                                    }
+                                vtype = val[3];
+                                vdata = rd32(val + 4);
+                            } else {
+                                continue;
+                            }
+
+                            uint32_t res_id = ((pkg_id & 0xFFU) << 24) |
+                                              ((uint32_t)type_id << 16) |
+                                              (entry_id & 0xFFFFU);
+                            if (vtype == RES_TYPE_STRING) {
+                                const char *sv = res_pool_get(&global_pool, (int32_t)vdata);
+                                if (sv) {
+                                    res_add_item(res, res_id, tname, ename, sv, 0, is_default_cfg);
                                 }
+                            } else if (vtype == RES_TYPE_REFERENCE && vdata != 0 && vdata != res_id) {
+                                res_add_item(res, res_id, tname, ename, NULL, vdata, is_default_cfg);
                             }
                         }
                     }
@@ -337,15 +449,19 @@ void apk_resources_free(apk_resources_t *res) {
         free(res->items[i].value);
     }
     free(res->items);
+    free(res->id_hash);
     free(res);
 }
 
 const char *apk_resources_get_string(const apk_resources_t *res, uint32_t res_id) {
     if (!res || res_id == 0) return NULL;
-    for (size_t i = 0; i < res->count; i++) {
-        if (res->items[i].res_id == res_id) {
-            return res->items[i].value;
-        }
+    uint32_t cur = res_id;
+    for (int hop = 0; hop < 8 && cur != 0; hop++) {
+        const res_kv_t *it = res_find_by_id(res, cur);
+        if (!it) return NULL;
+        if (it->value) return it->value;
+        if (it->ref_id == 0 || it->ref_id == cur) return NULL;
+        cur = it->ref_id;
     }
     return NULL;
 }
@@ -357,7 +473,8 @@ const char *apk_resources_get_by_name(const apk_resources_t *res,
     for (size_t i = 0; i < res->count; i++) {
         if (type_name && strcmp(res->items[i].type_name, type_name) != 0) continue;
         if (strcmp(res->items[i].entry_name, entry_name) == 0) {
-            return res->items[i].value;
+            if (res->items[i].value) return res->items[i].value;
+            if (res->items[i].ref_id) return apk_resources_get_string(res, res->items[i].ref_id);
         }
     }
     return NULL;
@@ -414,6 +531,9 @@ int apk_parse_axml_manifest(const uint8_t *axml_data, size_t axml_size,
 
     int in_activity = 0;
     int in_intent_filter = 0;
+    int filter_has_main = 0;
+    int filter_has_launcher = 0;
+    int main_act_priority = 0; /* 3=enabled MAIN+LAUNCHER, 2=disabled MAIN+LAUNCHER, 1=enabled LAUNCHER */
     apk_activity_info_t cur_act;
     memset(&cur_act, 0, sizeof(cur_act));
 
@@ -457,9 +577,15 @@ int apk_parse_axml_manifest(const uint8_t *axml_data, size_t axml_size,
             if (strcmp(elem_name, "activity") == 0 || strcmp(elem_name, "activity-alias") == 0) {
                 in_activity = 1;
                 in_intent_filter = 0;
+                filter_has_main = 0;
+                filter_has_launcher = 0;
                 memset(&cur_act, 0, sizeof(cur_act));
+                cur_act.enabled = 1;
+                cur_act.is_alias = (strcmp(elem_name, "activity-alias") == 0) ? 1 : 0;
             } else if (in_activity && strcmp(elem_name, "intent-filter") == 0) {
                 in_intent_filter = 1;
+                filter_has_main = 0;
+                filter_has_launcher = 0;
             }
 
             for (uint16_t a = 0; a < attr_count; a++) {
@@ -512,13 +638,19 @@ int apk_parse_axml_manifest(const uint8_t *axml_data, size_t axml_size,
                         }
                     }
                 } else if (strcmp(elem_name, "uses-permission") == 0) {
-                    if (attr_matches(aname, ares_id, "name", ATTR_ID_NAME) && sval &&
-                        out_manifest->permission_count < APK_MAX_PERMISSIONS) {
-                        snprintf(out_manifest->permissions[out_manifest->permission_count++],
-                                 128, "%s", sval);
+                    if (attr_matches(aname, ares_id, "name", ATTR_ID_NAME) && sval) {
+                        out_manifest->total_permission_count++;
+                        if (out_manifest->permission_count < APK_MAX_PERMISSIONS) {
+                            snprintf(out_manifest->permissions[out_manifest->permission_count++],
+                                     128, "%s", sval);
+                        }
                     }
                 } else if (strcmp(elem_name, "application") == 0) {
-                    if (attr_matches(aname, ares_id, "label", ATTR_ID_LABEL)) {
+                    if (attr_matches(aname, ares_id, "name", ATTR_ID_NAME) && sval) {
+                        normalize_class_name(out_manifest->package_name, sval,
+                                             out_manifest->application_class,
+                                             sizeof(out_manifest->application_class));
+                    } else if (attr_matches(aname, ares_id, "label", ATTR_ID_LABEL)) {
                         if (vtype == RES_TYPE_REFERENCE) {
                             out_manifest->app_label_res_id = vdata;
                         }
@@ -544,18 +676,33 @@ int apk_parse_axml_manifest(const uint8_t *axml_data, size_t axml_size,
                     if (attr_matches(aname, ares_id, "name", ATTR_ID_NAME) && sval) {
                         normalize_class_name(out_manifest->package_name, sval,
                                              cur_act.name, sizeof(cur_act.name));
+                    } else if (attr_matches(aname, ares_id, "targetActivity", ATTR_ID_TARGET_ACTIVITY) && sval) {
+                        normalize_class_name(out_manifest->package_name, sval,
+                                             cur_act.target_activity, sizeof(cur_act.target_activity));
+                    } else if (attr_matches(aname, ares_id, "enabled", ATTR_ID_ENABLED)) {
+                        if (vtype == RES_TYPE_INT_BOOLEAN || vtype == RES_TYPE_INT_DEC || vtype == RES_TYPE_INT_HEX) {
+                            cur_act.enabled = (vdata != 0) ? 1 : 0;
+                        } else if (sval && strcmp(sval, "false") == 0) {
+                            cur_act.enabled = 0;
+                        }
                     } else if (attr_matches(aname, ares_id, "label", ATTR_ID_LABEL) && sval) {
-                        snprintf(cur_act.label, sizeof(cur_act.label), "%s", sval);
+                        if (strncmp(sval, "@string/", 8) == 0 && res) {
+                            const char *resolved = apk_resources_get_by_name(res, "string", sval + 8);
+                            snprintf(cur_act.label, sizeof(cur_act.label),
+                                     "%s", resolved ? resolved : sval);
+                        } else {
+                            snprintf(cur_act.label, sizeof(cur_act.label), "%s", sval);
+                        }
                     }
                 } else if (in_activity && in_intent_filter && strcmp(elem_name, "action") == 0) {
                     if (attr_matches(aname, ares_id, "name", ATTR_ID_NAME) && sval &&
                         strcmp(sval, "android.intent.action.MAIN") == 0) {
-                        cur_act.is_main = 1;
+                        filter_has_main = 1;
                     }
                 } else if (in_activity && in_intent_filter && strcmp(elem_name, "category") == 0) {
                     if (attr_matches(aname, ares_id, "name", ATTR_ID_NAME) && sval &&
                         strcmp(sval, "android.intent.category.LAUNCHER") == 0) {
-                        cur_act.is_launcher = 1;
+                        filter_has_launcher = 1;
                     }
                 }
             }
@@ -565,21 +712,52 @@ int apk_parse_axml_manifest(const uint8_t *axml_data, size_t axml_size,
             if (!elem_name) elem_name = "";
 
             if (in_activity && strcmp(elem_name, "intent-filter") == 0) {
+                if (filter_has_main && filter_has_launcher) {
+                    cur_act.is_main = 1;
+                    cur_act.is_launcher = 1;
+                } else if (filter_has_launcher) {
+                    cur_act.is_launcher = 1;
+                } else if (filter_has_main) {
+                    cur_act.is_main = 1;
+                }
                 in_intent_filter = 0;
+                filter_has_main = 0;
+                filter_has_launcher = 0;
             } else if (in_activity &&
                        (strcmp(elem_name, "activity") == 0 || strcmp(elem_name, "activity-alias") == 0)) {
                 if (cur_act.name[0] != '\0') {
+                    out_manifest->total_activity_count++;
                     if (out_manifest->activity_count < APK_MAX_ACTIVITIES) {
                         out_manifest->activities[out_manifest->activity_count++] = cur_act;
                     }
-                    if ((cur_act.is_launcher && cur_act.is_main) ||
-                        (out_manifest->main_activity[0] == '\0' && cur_act.is_launcher)) {
-                        snprintf(out_manifest->main_activity, sizeof(out_manifest->main_activity),
-                                 "%s", cur_act.name);
+                    int prio = 0;
+                    if (cur_act.is_main && cur_act.is_launcher) {
+                        prio = cur_act.enabled ? 3 : 2;
+                    } else if (cur_act.is_launcher && cur_act.enabled) {
+                        prio = 1;
+                    }
+                    if (prio > main_act_priority) {
+                        main_act_priority = prio;
+                        if (cur_act.is_alias && cur_act.target_activity[0] != '\0') {
+                            snprintf(out_manifest->main_activity, sizeof(out_manifest->main_activity),
+                                     "%s", cur_act.target_activity);
+                            snprintf(out_manifest->main_activity_alias, sizeof(out_manifest->main_activity_alias),
+                                     "%s", cur_act.name);
+                        } else {
+                            snprintf(out_manifest->main_activity, sizeof(out_manifest->main_activity),
+                                     "%s", cur_act.name);
+                            out_manifest->main_activity_alias[0] = '\0';
+                        }
+                        if (out_manifest->app_label[0] == '\0' && cur_act.label[0] != '\0') {
+                            snprintf(out_manifest->app_label, sizeof(out_manifest->app_label),
+                                     "%s", cur_act.label);
+                        }
                     }
                 }
                 in_activity = 0;
                 in_intent_filter = 0;
+                filter_has_main = 0;
+                filter_has_launcher = 0;
             }
         }
 

@@ -642,6 +642,11 @@ int art_vm_load_native_library(art_vm_t *vm, const char *lib_name) {
     /* On 64-bit host/Docker emu, 32-bit Android ARM/x86 .so cannot be mapped directly into
      * the 64-bit process; fail cleanly so Java try/catch or registered host fns handle it. */
 #if defined(__LP64__) || defined(_LP64) || defined(__x86_64__) || defined(__aarch64__)
+    {
+        char nmsg[192];
+        snprintf(nmsg, sizeof(nmsg), "lib%s.so (64-bit host ABI mismatch)", lib_name);
+        art_compat_record_missing_native(vm, nmsg);
+    }
     art_vm_set_error(vm, "native library '%s' unavailable in 64-bit host process", lib_name);
     return -1;
 #else
@@ -657,6 +662,9 @@ int art_vm_load_native_library(art_vm_t *vm, const char *lib_name) {
     char err[256] = {0};
     bionic_handle_t *h = bionic_dlopen(path, err, sizeof(err));
     if (!h) {
+        char nmsg[192];
+        snprintf(nmsg, sizeof(nmsg), "lib%.60s.so: %.110s", lib_name, err);
+        art_compat_record_missing_native(vm, nmsg);
         art_vm_set_error(vm, "bionic_dlopen(%s) failed: %s", path, err);
         return -1;
     }
@@ -776,6 +784,7 @@ int art_jni_invoke_native(art_vm_t *vm,
     if (!fn) {
         char msg[256];
         snprintf(msg, sizeof(msg), "%s.%s%s", class_desc, method_name, method_sig ? method_sig : "");
+        art_compat_record_missing_native(vm, msg);
         art_vm_throw(vm, "Ljava/lang/UnsatisfiedLinkError;", msg);
         return -1;
     }

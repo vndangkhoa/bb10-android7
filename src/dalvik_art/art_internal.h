@@ -60,11 +60,13 @@ typedef struct {
 typedef struct {
     uint32_t method_idx;
     uint32_t access_flags;
+    uint32_t code_off;
     const char *class_desc;
     const char *name;
     const char *sig;
     const char *ret_desc;
     int has_code;
+    int code_loaded;
     dex_code_item_t code;
     struct dex_file *dex;
 } dex_encoded_method_t;
@@ -73,8 +75,12 @@ typedef struct {
     uint32_t class_idx;
     uint32_t access_flags;
     uint32_t superclass_idx;
+    uint32_t interfaces_off;
+    uint32_t class_data_off;
     const char *class_desc;
     const char *super_desc;
+    const char **interfaces;
+    size_t interface_count;
     dex_encoded_field_t *static_fields;
     size_t static_field_count;
     dex_encoded_field_t *instance_fields;
@@ -85,13 +91,15 @@ typedef struct {
     size_t virtual_method_count;
     uint32_t static_values_off;
     struct dex_file *dex;
+    int data_loaded;
     int clinit_done;
 } dex_class_def_t;
 
 typedef struct {
     const char *shorty;
     const char *ret_desc;
-    char *sig; /* e.g. "(ILjava/lang/String;)V" */
+    uint32_t params_off;
+    char *sig; /* lazily built e.g. "(ILjava/lang/String;)V" */
     uint32_t param_count;
     const char **param_descs;
 } dex_proto_t;
@@ -120,7 +128,7 @@ typedef struct dex_file {
     size_t raw_size;
     char version[8];
 
-    char **strings;
+    const char **strings; /* zero-copy pointers into raw */
     uint32_t string_count;
 
     const char **types;
@@ -137,6 +145,10 @@ typedef struct dex_file {
 
     dex_class_def_t *classes;
     uint32_t class_count;
+    uint32_t loaded_class_count;
+
+    uint32_t *class_hash; /* open-addressing hash table storing (class_idx + 1), 0 = empty */
+    size_t class_hash_cap;
 } dex_file_t;
 
 /* --- Heap Objects & Fields --- */
@@ -226,14 +238,25 @@ struct art_vm {
     void *java_vm;
 
     art_object_t *pending_exception;
+    art_object_t *application_obj;
+    art_object_t *main_looper_obj;
+    art_object_t *main_thread_obj;
     char last_error[512];
     int call_depth;
+    uint32_t total_steps;
+
+    art_compat_report_t compat;
 };
 
 /* --- Internal DEX Parser API (dex_parser.c) --- */
 
 dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, size_t errbuf_sz);
 void dex_file_free(dex_file_t *dex);
+const char *dex_proto_get_sig(dex_file_t *dex, uint32_t proto_idx);
+const char *dex_method_get_sig(dex_file_t *dex, uint32_t method_idx);
+dex_class_def_t *dex_find_class(dex_file_t *dex, const char *class_desc);
+int dex_ensure_class_loaded(dex_class_def_t *cls);
+int dex_ensure_method_code(dex_encoded_method_t *em);
 void dex_init_static_values(art_vm_t *vm, dex_class_def_t *cls);
 
 /* --- Internal VM Helpers (art_vm.c) --- */
@@ -241,6 +264,10 @@ void dex_init_static_values(art_vm_t *vm, dex_class_def_t *cls);
 void art_normalize_class_desc(const char *in, char *out, size_t out_sz);
 void art_vm_set_error(art_vm_t *vm, const char *fmt, ...);
 void art_vm_throw(art_vm_t *vm, const char *exc_class_desc, const char *msg);
+void art_compat_record_missing_method(art_vm_t *vm, const char *class_desc,
+                                      const char *method_name, const char *method_sig);
+void art_compat_record_missing_class(art_vm_t *vm, const char *class_desc);
+void art_compat_record_missing_native(art_vm_t *vm, const char *name_or_err);
 
 dex_class_def_t *art_vm_find_class_def(art_vm_t *vm, const char *class_desc);
 dex_encoded_method_t *art_vm_find_dex_method(art_vm_t *vm, const char *class_desc,

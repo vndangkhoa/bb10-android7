@@ -15,6 +15,16 @@ static uint32_t rd32(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+static uint32_t fnv1a_cstr(const char *s) {
+    uint32_t h = 2166136261U;
+    if (!s) return h;
+    while (*s) {
+        h ^= (uint8_t)(*s++);
+        h *= 16777619U;
+    }
+    return h;
+}
+
 static uint32_t read_uleb128(const uint8_t **pp, const uint8_t *end) {
     uint32_t result = 0;
     int shift = 0;
@@ -118,6 +128,221 @@ static int parse_code_item(dex_file_t *dex, uint32_t code_off, dex_code_item_t *
     return 0;
 }
 
+const char *dex_proto_get_sig(dex_file_t *dex, uint32_t proto_idx) {
+    if (!dex || proto_idx >= dex->proto_count) return "()V";
+    dex_proto_t *pr = &dex->protos[proto_idx];
+    if (pr->sig) return pr->sig;
+
+    const char *ret_desc = pr->ret_desc ? pr->ret_desc : "V";
+    size_t sig_len = 2 + strlen(ret_desc);
+
+    if (pr->params_off > 0 && (size_t)pr->params_off + 4 <= dex->raw_size) {
+        uint32_t pcnt = rd32(dex->raw + pr->params_off);
+        if ((size_t)pr->params_off + 4 + (size_t)pcnt * 2 <= dex->raw_size) {
+            pr->param_count = pcnt;
+            pr->param_descs = (const char **)calloc(pcnt ? pcnt : 1, sizeof(const char *));
+            for (uint32_t k = 0; k < pcnt; k++) {
+                uint16_t tidx = rd16(dex->raw + pr->params_off + 4 + k * 2);
+                const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "Ljava/lang/Object;";
+                if (pr->param_descs) pr->param_descs[k] = td;
+                sig_len += strlen(td);
+            }
+        }
+    }
+
+    pr->sig = (char *)malloc(sig_len + 1);
+    if (!pr->sig) return "()V";
+
+    char *w = pr->sig;
+    *w++ = '(';
+    if (pr->param_descs) {
+        for (uint32_t k = 0; k < pr->param_count; k++) {
+            size_t l = strlen(pr->param_descs[k]);
+            memcpy(w, pr->param_descs[k], l);
+            w += l;
+        }
+    }
+    *w++ = ')';
+    size_t rl = strlen(ret_desc);
+    memcpy(w, ret_desc, rl);
+    w[rl] = '\0';
+    return pr->sig;
+}
+
+const char *dex_method_get_sig(dex_file_t *dex, uint32_t method_idx) {
+    if (!dex || method_idx >= dex->method_count) return "()V";
+    dex_method_id_t *m = &dex->methods[method_idx];
+    if (!m->sig) {
+        m->sig = dex_proto_get_sig(dex, m->proto_idx);
+    }
+    return m->sig ? m->sig : "()V";
+}
+
+dex_class_def_t *dex_find_class(dex_file_t *dex, const char *class_desc) {
+    if (!dex || !class_desc || dex->class_count == 0) return NULL;
+    if (dex->class_hash && dex->class_hash_cap > 0) {
+        size_t mask = dex->class_hash_cap - 1;
+        size_t slot = fnv1a_cstr(class_desc) & mask;
+        while (dex->class_hash[slot] != 0) {
+            uint32_t idx = dex->class_hash[slot] - 1;
+            if (strcmp(dex->classes[idx].class_desc, class_desc) == 0) {
+                return &dex->classes[idx];
+            }
+            slot = (slot + 1) & mask;
+        }
+        return NULL;
+    }
+    for (uint32_t c = 0; c < dex->class_count; c++) {
+        if (strcmp(dex->classes[c].class_desc, class_desc) == 0) {
+            return &dex->classes[c];
+        }
+    }
+    return NULL;
+}
+
+int dex_ensure_class_loaded(dex_class_def_t *c) {
+    if (!c || !c->dex) return -1;
+    if (c->data_loaded) return 0;
+    c->data_loaded = 1;
+
+    dex_file_t *dex = c->dex;
+    const uint8_t *end = dex->raw + dex->raw_size;
+    dex->loaded_class_count++;
+
+    /* Parse implemented interfaces type_list if present */
+    if (c->interfaces_off > 0 && (size_t)c->interfaces_off + 4 <= dex->raw_size) {
+        uint32_t icnt = rd32(dex->raw + c->interfaces_off);
+        if (icnt > 0 && icnt < 1024 &&
+            (size_t)c->interfaces_off + 4 + (size_t)icnt * 2 <= dex->raw_size) {
+            c->interfaces = (const char **)calloc(icnt, sizeof(const char *));
+            if (c->interfaces) {
+                c->interface_count = icnt;
+                for (uint32_t k = 0; k < icnt; k++) {
+                    uint16_t tidx = rd16(dex->raw + c->interfaces_off + 4 + k * 2);
+                    c->interfaces[k] = (tidx < dex->type_count) ? dex->types[tidx] : "";
+                }
+            }
+        }
+    }
+
+    if (c->class_data_off == 0 || c->class_data_off >= dex->raw_size) {
+        return 0;
+    }
+
+    const uint8_t *p = dex->raw + c->class_data_off;
+    uint32_t sf_cnt = read_uleb128(&p, end);
+    uint32_t if_cnt = read_uleb128(&p, end);
+    uint32_t dm_cnt = read_uleb128(&p, end);
+    uint32_t vm_cnt = read_uleb128(&p, end);
+
+    /* Guard against corrupt huge counts */
+    if (sf_cnt > 65535 || if_cnt > 65535 || dm_cnt > 65535 || vm_cnt > 65535) {
+        return -1;
+    }
+
+    if (sf_cnt > 0) {
+        c->static_fields = (dex_encoded_field_t *)calloc(sf_cnt, sizeof(dex_encoded_field_t));
+        if (c->static_fields) c->static_field_count = sf_cnt;
+        uint32_t fidx = 0;
+        for (uint32_t k = 0; k < sf_cnt && p < end; k++) {
+            fidx += read_uleb128(&p, end);
+            uint32_t flags = read_uleb128(&p, end);
+            if (c->static_fields) {
+                c->static_fields[k].field_idx = fidx;
+                c->static_fields[k].access_flags = flags;
+                if (fidx < dex->field_count) {
+                    c->static_fields[k].name = dex->fields[fidx].name;
+                    c->static_fields[k].type_desc = dex->fields[fidx].type_desc;
+                }
+            }
+        }
+    }
+
+    if (if_cnt > 0) {
+        c->instance_fields = (dex_encoded_field_t *)calloc(if_cnt, sizeof(dex_encoded_field_t));
+        if (c->instance_fields) c->instance_field_count = if_cnt;
+        uint32_t fidx = 0;
+        for (uint32_t k = 0; k < if_cnt && p < end; k++) {
+            fidx += read_uleb128(&p, end);
+            uint32_t flags = read_uleb128(&p, end);
+            if (c->instance_fields) {
+                c->instance_fields[k].field_idx = fidx;
+                c->instance_fields[k].access_flags = flags;
+                if (fidx < dex->field_count) {
+                    c->instance_fields[k].name = dex->fields[fidx].name;
+                    c->instance_fields[k].type_desc = dex->fields[fidx].type_desc;
+                }
+            }
+        }
+    }
+
+    if (dm_cnt > 0) {
+        c->direct_methods = (dex_encoded_method_t *)calloc(dm_cnt, sizeof(dex_encoded_method_t));
+        if (c->direct_methods) c->direct_method_count = dm_cnt;
+        uint32_t midx = 0;
+        for (uint32_t k = 0; k < dm_cnt && p < end; k++) {
+            midx += read_uleb128(&p, end);
+            uint32_t flags = read_uleb128(&p, end);
+            uint32_t coff = read_uleb128(&p, end);
+            if (c->direct_methods) {
+                dex_encoded_method_t *em = &c->direct_methods[k];
+                em->method_idx = midx;
+                em->access_flags = flags;
+                em->code_off = coff;
+                em->has_code = (coff != 0) ? 1 : 0;
+                em->code_loaded = 0;
+                em->dex = dex;
+                if (midx < dex->method_count) {
+                    em->class_desc = dex->methods[midx].class_desc;
+                    em->name = dex->methods[midx].name;
+                    em->sig = dex_method_get_sig(dex, midx);
+                    em->ret_desc = dex->methods[midx].ret_desc;
+                }
+            }
+        }
+    }
+
+    if (vm_cnt > 0) {
+        c->virtual_methods = (dex_encoded_method_t *)calloc(vm_cnt, sizeof(dex_encoded_method_t));
+        if (c->virtual_methods) c->virtual_method_count = vm_cnt;
+        uint32_t midx = 0;
+        for (uint32_t k = 0; k < vm_cnt && p < end; k++) {
+            midx += read_uleb128(&p, end);
+            uint32_t flags = read_uleb128(&p, end);
+            uint32_t coff = read_uleb128(&p, end);
+            if (c->virtual_methods) {
+                dex_encoded_method_t *em = &c->virtual_methods[k];
+                em->method_idx = midx;
+                em->access_flags = flags;
+                em->code_off = coff;
+                em->has_code = (coff != 0) ? 1 : 0;
+                em->code_loaded = 0;
+                em->dex = dex;
+                if (midx < dex->method_count) {
+                    em->class_desc = dex->methods[midx].class_desc;
+                    em->name = dex->methods[midx].name;
+                    em->sig = dex_method_get_sig(dex, midx);
+                    em->ret_desc = dex->methods[midx].ret_desc;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+int dex_ensure_method_code(dex_encoded_method_t *em) {
+    if (!em || !em->dex || em->code_off == 0) return -1;
+    if (em->code_loaded) return em->has_code ? 0 : -1;
+    em->code_loaded = 1;
+    if (parse_code_item(em->dex, em->code_off, &em->code) == 0) {
+        em->has_code = 1;
+        return 0;
+    }
+    em->has_code = 0;
+    return -1;
+}
+
 dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, size_t errbuf_sz) {
     if (!data || size < 112) {
         set_err(errbuf, errbuf_sz, "dex: buffer too small (< 112 bytes)");
@@ -128,9 +353,12 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
         set_err(errbuf, errbuf_sz, "dex: invalid magic header");
         return NULL;
     }
-    /* Accept DEX v035, v037 (Android 7.1.2 API 25), v038, v039 */
-    if (!(data[4] == '0' && data[5] == '3' &&
-          (data[6] == '5' || data[6] == '7' || data[6] == '8' || data[6] == '9'))) {
+    /* Accept DEX v035, v037 (Android 7.1.2 API 25), v038, v039, v040 */
+    int ver_ok = (data[4] == '0' &&
+                  ((data[5] == '3' && (data[6] == '5' || data[6] == '7' ||
+                                       data[6] == '8' || data[6] == '9')) ||
+                   (data[5] == '4' && data[6] == '0')));
+    if (!ver_ok) {
         if (errbuf && errbuf_sz > 0) {
             snprintf(errbuf, errbuf_sz, "dex: unsupported version '%.3s'", (const char *)(data + 4));
         }
@@ -150,13 +378,14 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
         set_err(errbuf, errbuf_sz, "dex: OOM");
         return NULL;
     }
-    dex->raw = (uint8_t *)malloc(file_size);
+    dex->raw = (uint8_t *)malloc((size_t)file_size + 1);
     if (!dex->raw) {
         free(dex);
         set_err(errbuf, errbuf_sz, "dex: OOM copying buffer");
         return NULL;
     }
     memcpy(dex->raw, data, file_size);
+    dex->raw[file_size] = '\0'; /* safety sentinel for zero-copy MUTF-8 strings */
     dex->raw_size = file_size;
     snprintf(dex->version, sizeof(dex->version), "%.3s", (const char *)(data + 4));
 
@@ -175,34 +404,26 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
 
     const uint8_t *end = dex->raw + dex->raw_size;
 
-    /* 1. string_ids */
+    /* 1. string_ids (zero-copy pointers into dex->raw) */
     if (string_ids_size > 0) {
         if ((size_t)string_ids_off + (size_t)string_ids_size * 4 > dex->raw_size) {
             dex_file_free(dex);
             set_err(errbuf, errbuf_sz, "dex: string_ids out of bounds");
             return NULL;
         }
-        dex->strings = (char **)calloc(string_ids_size, sizeof(char *));
+        dex->strings = (const char **)calloc(string_ids_size, sizeof(const char *));
         if (!dex->strings) { dex_file_free(dex); return NULL; }
         dex->string_count = string_ids_size;
 
         for (uint32_t i = 0; i < string_ids_size; i++) {
             uint32_t sdata_off = rd32(dex->raw + string_ids_off + i * 4);
             if (sdata_off >= dex->raw_size) {
-                dex->strings[i] = (char *)calloc(1, 1);
+                dex->strings[i] = "";
                 continue;
             }
             const uint8_t *p = dex->raw + sdata_off;
             (void)read_uleb128(&p, end); /* utf16_size */
-            const uint8_t *start = p;
-            while (p < end && *p != 0) p++;
-            size_t len = (size_t)(p - start);
-            char *s = (char *)malloc(len + 1);
-            if (s) {
-                memcpy(s, start, len);
-                s[len] = '\0';
-            }
-            dex->strings[i] = s;
+            dex->strings[i] = (p < end) ? (const char *)p : "";
         }
     }
 
@@ -223,7 +444,7 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
         }
     }
 
-    /* 3. proto_ids */
+    /* 3. proto_ids (lazy signature formatting) */
     if (proto_ids_size > 0) {
         if ((size_t)proto_ids_off + (size_t)proto_ids_size * 12 > dex->raw_size) {
             dex_file_free(dex);
@@ -242,35 +463,7 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
             dex_proto_t *pr = &dex->protos[i];
             pr->shorty = (shorty_idx < dex->string_count) ? dex->strings[shorty_idx] : "";
             pr->ret_desc = (ret_idx < dex->type_count) ? dex->types[ret_idx] : "V";
-
-            size_t sig_len = 2 + strlen(pr->ret_desc);
-            if (params_off > 0 && (size_t)params_off + 4 <= dex->raw_size) {
-                uint32_t pcnt = rd32(dex->raw + params_off);
-                if ((size_t)params_off + 4 + (size_t)pcnt * 2 <= dex->raw_size) {
-                    pr->param_count = pcnt;
-                    pr->param_descs = (const char **)calloc(pcnt ? pcnt : 1, sizeof(const char *));
-                    for (uint32_t k = 0; k < pcnt; k++) {
-                        uint16_t tidx = rd16(dex->raw + params_off + 4 + k * 2);
-                        const char *td = (tidx < dex->type_count) ? dex->types[tidx] : "Ljava/lang/Object;";
-                        if (pr->param_descs) pr->param_descs[k] = td;
-                        sig_len += strlen(td);
-                    }
-                }
-            }
-            pr->sig = (char *)malloc(sig_len + 1);
-            if (pr->sig) {
-                char *w = pr->sig;
-                *w++ = '(';
-                for (uint32_t k = 0; k < pr->param_count; k++) {
-                    size_t l = strlen(pr->param_descs[k]);
-                    memcpy(w, pr->param_descs[k], l);
-                    w += l;
-                }
-                *w++ = ')';
-                size_t rl = strlen(pr->ret_desc);
-                memcpy(w, pr->ret_desc, rl);
-                w[rl] = '\0';
-            }
+            pr->params_off = params_off;
         }
     }
 
@@ -296,7 +489,7 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
         }
     }
 
-    /* 5. method_ids */
+    /* 5. method_ids (sig resolved lazily via dex_method_get_sig) */
     if (method_ids_size > 0) {
         if ((size_t)method_ids_off + (size_t)method_ids_size * 8 > dex->raw_size) {
             dex_file_free(dex);
@@ -314,14 +507,13 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
             m->name_idx = rd32(mp + 4);
             m->class_desc = (m->class_idx < dex->type_count) ? dex->types[m->class_idx] : "";
             m->name       = (m->name_idx < dex->string_count) ? dex->strings[m->name_idx] : "";
-            m->sig        = (m->proto_idx < dex->proto_count && dex->protos[m->proto_idx].sig)
-                            ? dex->protos[m->proto_idx].sig : "()V";
+            m->sig        = NULL;
             m->ret_desc   = (m->proto_idx < dex->proto_count)
                             ? dex->protos[m->proto_idx].ret_desc : "V";
         }
     }
 
-    /* 6. class_defs + class_data_item */
+    /* 6. class_defs headers ONLY (class_data_item & code_item parsed lazily on demand) */
     if (class_defs_size > 0) {
         if ((size_t)class_defs_off + (size_t)class_defs_size * 32 > dex->raw_size) {
             dex_file_free(dex);
@@ -332,6 +524,12 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
         if (!dex->classes) { dex_file_free(dex); return NULL; }
         dex->class_count = class_defs_size;
 
+        size_t hcap = 16;
+        while (hcap < (size_t)class_defs_size * 2) hcap <<= 1;
+        dex->class_hash = (uint32_t *)calloc(hcap, sizeof(uint32_t));
+        if (dex->class_hash) dex->class_hash_cap = hcap;
+        size_t mask = hcap - 1;
+
         for (uint32_t i = 0; i < class_defs_size; i++) {
             const uint8_t *cp = dex->raw + class_defs_off + i * 32;
             dex_class_def_t *c = &dex->classes[i];
@@ -339,107 +537,18 @@ dex_file_t *dex_parse_buffer(const uint8_t *data, size_t size, char *errbuf, siz
             c->class_idx = rd32(cp + 0);
             c->access_flags = rd32(cp + 4);
             c->superclass_idx = rd32(cp + 8);
-            uint32_t class_data_off = rd32(cp + 24);
+            c->interfaces_off = rd32(cp + 12);
+            c->class_data_off = rd32(cp + 24);
             c->static_values_off = rd32(cp + 28);
 
             c->class_desc = (c->class_idx < dex->type_count) ? dex->types[c->class_idx] : "";
             c->super_desc = (c->superclass_idx != 0xFFFFFFFFU && c->superclass_idx < dex->type_count)
                             ? dex->types[c->superclass_idx] : "Ljava/lang/Object;";
 
-            if (class_data_off == 0 || class_data_off >= dex->raw_size) continue;
-
-            const uint8_t *p = dex->raw + class_data_off;
-            uint32_t sf_cnt = read_uleb128(&p, end);
-            uint32_t if_cnt = read_uleb128(&p, end);
-            uint32_t dm_cnt = read_uleb128(&p, end);
-            uint32_t vm_cnt = read_uleb128(&p, end);
-
-            if (sf_cnt > 0) {
-                c->static_fields = (dex_encoded_field_t *)calloc(sf_cnt, sizeof(dex_encoded_field_t));
-                c->static_field_count = sf_cnt;
-                uint32_t fidx = 0;
-                for (uint32_t k = 0; k < sf_cnt; k++) {
-                    fidx += read_uleb128(&p, end);
-                    uint32_t flags = read_uleb128(&p, end);
-                    if (c->static_fields) {
-                        c->static_fields[k].field_idx = fidx;
-                        c->static_fields[k].access_flags = flags;
-                        if (fidx < dex->field_count) {
-                            c->static_fields[k].name = dex->fields[fidx].name;
-                            c->static_fields[k].type_desc = dex->fields[fidx].type_desc;
-                        }
-                    }
-                }
-            }
-
-            if (if_cnt > 0) {
-                c->instance_fields = (dex_encoded_field_t *)calloc(if_cnt, sizeof(dex_encoded_field_t));
-                c->instance_field_count = if_cnt;
-                uint32_t fidx = 0;
-                for (uint32_t k = 0; k < if_cnt; k++) {
-                    fidx += read_uleb128(&p, end);
-                    uint32_t flags = read_uleb128(&p, end);
-                    if (c->instance_fields) {
-                        c->instance_fields[k].field_idx = fidx;
-                        c->instance_fields[k].access_flags = flags;
-                        if (fidx < dex->field_count) {
-                            c->instance_fields[k].name = dex->fields[fidx].name;
-                            c->instance_fields[k].type_desc = dex->fields[fidx].type_desc;
-                        }
-                    }
-                }
-            }
-
-            if (dm_cnt > 0) {
-                c->direct_methods = (dex_encoded_method_t *)calloc(dm_cnt, sizeof(dex_encoded_method_t));
-                c->direct_method_count = dm_cnt;
-                uint32_t midx = 0;
-                for (uint32_t k = 0; k < dm_cnt; k++) {
-                    midx += read_uleb128(&p, end);
-                    uint32_t flags = read_uleb128(&p, end);
-                    uint32_t coff = read_uleb128(&p, end);
-                    if (c->direct_methods) {
-                        dex_encoded_method_t *em = &c->direct_methods[k];
-                        em->method_idx = midx;
-                        em->access_flags = flags;
-                        em->dex = dex;
-                        if (midx < dex->method_count) {
-                            em->class_desc = dex->methods[midx].class_desc;
-                            em->name = dex->methods[midx].name;
-                            em->sig = dex->methods[midx].sig;
-                            em->ret_desc = dex->methods[midx].ret_desc;
-                        }
-                        if (coff != 0 && parse_code_item(dex, coff, &em->code) == 0) {
-                            em->has_code = 1;
-                        }
-                    }
-                }
-            }
-
-            if (vm_cnt > 0) {
-                c->virtual_methods = (dex_encoded_method_t *)calloc(vm_cnt, sizeof(dex_encoded_method_t));
-                c->virtual_method_count = vm_cnt;
-                uint32_t midx = 0;
-                for (uint32_t k = 0; k < vm_cnt; k++) {
-                    midx += read_uleb128(&p, end);
-                    uint32_t flags = read_uleb128(&p, end);
-                    uint32_t coff = read_uleb128(&p, end);
-                    if (c->virtual_methods) {
-                        dex_encoded_method_t *em = &c->virtual_methods[k];
-                        em->method_idx = midx;
-                        em->access_flags = flags;
-                        em->dex = dex;
-                        if (midx < dex->method_count) {
-                            em->class_desc = dex->methods[midx].class_desc;
-                            em->name = dex->methods[midx].name;
-                            em->sig = dex->methods[midx].sig;
-                            em->ret_desc = dex->methods[midx].ret_desc;
-                        }
-                        if (coff != 0 && parse_code_item(dex, coff, &em->code) == 0) {
-                            em->has_code = 1;
-                        }
-                    }
-                }
+            if (dex->class_hash && c->class_desc[0] != '\0') {
+                size_t slot = fnv1a_cstr(c->class_desc) & mask;
+                while (dex->class_hash[slot] != 0) slot = (slot + 1) & mask;
+                dex->class_hash[slot] = i + 1;
             }
         }
     }
@@ -469,6 +578,7 @@ static int64_t read_le_sint_var(const uint8_t **pp, const uint8_t *end, int nbyt
 void dex_init_static_values(art_vm_t *vm, dex_class_def_t *cls) {
     if (!vm || !cls || cls->static_values_off == 0 || !cls->dex) return;
     if (cls->static_values_off >= cls->dex->raw_size) return;
+    if (dex_ensure_class_loaded(cls) != 0) return;
 
     const uint8_t *p = cls->dex->raw + cls->static_values_off;
     const uint8_t *end = cls->dex->raw + cls->dex->raw_size;
@@ -551,12 +661,7 @@ static void free_code_item(dex_code_item_t *ci) {
 
 void dex_file_free(dex_file_t *dex) {
     if (!dex) return;
-    if (dex->strings) {
-        for (uint32_t i = 0; i < dex->string_count; i++) {
-            free(dex->strings[i]);
-        }
-        free(dex->strings);
-    }
+    free((void *)dex->strings);
     free(dex->types);
     if (dex->protos) {
         for (uint32_t i = 0; i < dex->proto_count; i++) {
@@ -567,17 +672,24 @@ void dex_file_free(dex_file_t *dex) {
     }
     free(dex->fields);
     free(dex->methods);
+    free(dex->class_hash);
     if (dex->classes) {
         for (uint32_t i = 0; i < dex->class_count; i++) {
             dex_class_def_t *c = &dex->classes[i];
+            if (!c->data_loaded) continue;
+            free((void *)c->interfaces);
             free(c->static_fields);
             free(c->instance_fields);
             for (size_t k = 0; k < c->direct_method_count; k++) {
-                free_code_item(&c->direct_methods[k].code);
+                if (c->direct_methods[k].code_loaded) {
+                    free_code_item(&c->direct_methods[k].code);
+                }
             }
             free(c->direct_methods);
             for (size_t k = 0; k < c->virtual_method_count; k++) {
-                free_code_item(&c->virtual_methods[k].code);
+                if (c->virtual_methods[k].code_loaded) {
+                    free_code_item(&c->virtual_methods[k].code);
+                }
             }
             free(c->virtual_methods);
         }

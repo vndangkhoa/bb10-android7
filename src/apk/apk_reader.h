@@ -28,6 +28,9 @@ typedef struct {
     char label[128];
     int is_launcher;
     int is_main;
+    char target_activity[256];
+    int is_alias;
+    int enabled;
 } apk_activity_info_t;
 
 typedef struct {
@@ -45,6 +48,11 @@ typedef struct {
     char permissions[APK_MAX_PERMISSIONS][128];
     uint32_t icon_res_id;
     char icon_path[256];
+    /* Extended real-world APK metadata (AndroidManifest <application> & <activity-alias>) */
+    char application_class[256];
+    char main_activity_alias[256];
+    size_t total_activity_count;
+    size_t total_permission_count;
 } apk_manifest_t;
 
 /* --- ZIP / APK Archive API --- */
@@ -101,6 +109,18 @@ int apk_extract_native_libs(const apk_archive_t *apk,
                             char (*out_paths)[512],
                             size_t max_paths,
                             size_t *out_count);
+
+/* Lists unique native ABIs present under lib/<abi>/ in the APK. */
+int apk_list_native_abis(const apk_archive_t *apk,
+                         char (*out_abis)[32],
+                         size_t max_abis,
+                         size_t *out_count);
+
+/* Counts native .so files under lib/<abi>/ (or across all ABIs if abi is NULL). */
+size_t apk_count_native_libs(const apk_archive_t *apk, const char *abi);
+
+/* Returns 1 if APK contains compressed/secondary DEX asset containers (e.g. Meta Superpack/XZ). */
+int apk_has_secondary_dex_assets(const apk_archive_t *apk);
 
 /* Returns count of classes.dex, classes2.dex, ... in the APK. */
 int apk_count_dex_files(const apk_archive_t *apk);

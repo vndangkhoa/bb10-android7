@@ -731,6 +731,9 @@ int art_libcore_invoke(art_vm_t *vm,
             if (!vt) vt = "View";
             if (!this_obj->native_peer && vm->has_bridge && vm->bridge.view_create) {
                 this_obj->native_peer = vm->bridge.view_create(vm->bridge.user_data, vt, this_obj);
+                if (this_obj->native_peer) {
+                    vm->compat.created_views++;
+                }
             }
             return 1;
         }
@@ -900,6 +903,260 @@ int art_libcore_invoke(art_vm_t *vm,
             art_object_t *sp = art_vm_new_object(vm, "Landroid/content/SharedPreferences;");
             art_obj_set_field(sp, "__prefsName", args[0]);
             if (out_ret) *out_ret = art_val_obj(sp);
+            return 1;
+        }
+        if (strcmp(method_name, "getApplication") == 0 ||
+            strcmp(method_name, "getApplicationContext") == 0) {
+            art_object_t *app = vm->application_obj ? vm->application_obj : this_obj;
+            if (out_ret) *out_ret = art_val_obj(app);
+            return 1;
+        }
+        if (strcmp(method_name, "getBaseContext") == 0) {
+            if (out_ret) *out_ret = art_val_obj(this_obj);
+            return 1;
+        }
+        if (strcmp(method_name, "getFilesDir") == 0) {
+            const char *dir = (vm->has_bridge && vm->bridge.context_get_files_dir)
+                              ? vm->bridge.context_get_files_dir(vm->bridge.user_data)
+                              : "data/files";
+            art_object_t *f = art_vm_new_object(vm, "Ljava/io/File;");
+            art_obj_set_field(f, "path", art_val_obj(art_vm_new_string(vm, dir ? dir : "data/files")));
+            if (out_ret) *out_ret = art_val_obj(f);
+            return 1;
+        }
+    }
+
+    /* 12b. Real-world Android OS & Java concurrency/reflection basics */
+    if (strcmp(class_desc, "Landroid/os/SystemClock;") == 0) {
+        struct timespec ts;
+        int64_t ms = 0;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+            ms = (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+        }
+        if (strcmp(method_name, "uptimeMillis") == 0 ||
+            strcmp(method_name, "elapsedRealtime") == 0) {
+            if (out_ret) *out_ret = art_val_long(ms);
+            return 1;
+        }
+        if (strcmp(method_name, "elapsedRealtimeNanos") == 0) {
+            if (out_ret) *out_ret = art_val_long(ms * 1000000LL);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Landroid/os/Process;") == 0) {
+        if (strcmp(method_name, "myPid") == 0 || strcmp(method_name, "myTid") == 0) {
+            if (out_ret) *out_ret = art_val_int(1000);
+            return 1;
+        }
+        if (strcmp(method_name, "myUid") == 0) {
+            if (out_ret) *out_ret = art_val_int(10000);
+            return 1;
+        }
+        if (strcmp(method_name, "getStartUptimeMillis") == 0 ||
+            strcmp(method_name, "getStartElapsedRealtime") == 0) {
+            if (out_ret) *out_ret = art_val_long(1000LL);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Landroid/os/Looper;") == 0) {
+        if (strcmp(method_name, "getMainLooper") == 0 || strcmp(method_name, "myLooper") == 0) {
+            if (!vm->main_looper_obj) {
+                vm->main_looper_obj = art_vm_new_object(vm, "Landroid/os/Looper;");
+            }
+            if (out_ret) *out_ret = art_val_obj(vm->main_looper_obj);
+            return 1;
+        }
+        if (strcmp(method_name, "getThread") == 0) {
+            if (!vm->main_thread_obj) {
+                vm->main_thread_obj = art_vm_new_object(vm, "Ljava/lang/Thread;");
+                art_obj_set_field(vm->main_thread_obj, "name", art_val_obj(art_vm_new_string(vm, "main")));
+            }
+            if (out_ret) *out_ret = art_val_obj(vm->main_thread_obj);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Ljava/lang/Thread;") == 0) {
+        if (strcmp(method_name, "currentThread") == 0) {
+            if (!vm->main_thread_obj) {
+                vm->main_thread_obj = art_vm_new_object(vm, "Ljava/lang/Thread;");
+                art_obj_set_field(vm->main_thread_obj, "name", art_val_obj(art_vm_new_string(vm, "main")));
+            }
+            if (out_ret) *out_ret = art_val_obj(vm->main_thread_obj);
+            return 1;
+        }
+        if (strcmp(method_name, "getName") == 0 && this_obj) {
+            art_value_t nv = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "name", &nv);
+            if (out_ret) *out_ret = nv.v.l ? nv : art_val_obj(art_vm_new_string(vm, "main"));
+            return 1;
+        }
+        if (strcmp(method_name, "getId") == 0) {
+            if (out_ret) *out_ret = art_val_long(1LL);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Ljava/lang/Enum;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj && arg_count >= 2) {
+            art_obj_set_field(this_obj, "__enumName", args[0]);
+            art_obj_set_field(this_obj, "__enumOrdinal", args[1]);
+            return 1;
+        }
+        if (strcmp(method_name, "name") == 0 && this_obj) {
+            art_value_t v = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__enumName", &v);
+            if (out_ret) *out_ret = v;
+            return 1;
+        }
+        if (strcmp(method_name, "ordinal") == 0 && this_obj) {
+            art_value_t v = art_val_int(0);
+            art_obj_get_field(this_obj, "__enumOrdinal", &v);
+            if (out_ret) *out_ret = v;
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Ljava/lang/ref/WeakReference;") == 0 ||
+        strcmp(class_desc, "Ljava/lang/ref/SoftReference;") == 0 ||
+        strcmp(class_desc, "Ljava/lang/ref/Reference;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (arg_count >= 1) art_obj_set_field(this_obj, "__referent", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "get") == 0 && this_obj) {
+            art_value_t v = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__referent", &v);
+            if (out_ret) *out_ret = v;
+            return 1;
+        }
+        if (strcmp(method_name, "clear") == 0 && this_obj) {
+            art_obj_set_field(this_obj, "__referent", art_val_obj(NULL));
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Ljava/util/concurrent/atomic/AtomicReference;") == 0 ||
+        strcmp(class_desc, "Ljava/util/concurrent/atomic/AtomicBoolean;") == 0 ||
+        strcmp(class_desc, "Ljava/util/concurrent/atomic/AtomicInteger;") == 0 ||
+        strcmp(class_desc, "Ljava/util/concurrent/atomic/AtomicLong;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (arg_count >= 1) art_obj_set_field(this_obj, "value", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "get") == 0 && this_obj) {
+            art_value_t v = (strcmp(class_desc, "Ljava/util/concurrent/atomic/AtomicReference;") == 0)
+                            ? art_val_obj(NULL)
+                            : (strcmp(class_desc, "Ljava/util/concurrent/atomic/AtomicLong;") == 0
+                               ? art_val_long(0) : art_val_int(0));
+            art_obj_get_field(this_obj, "value", &v);
+            if (out_ret) *out_ret = v;
+            return 1;
+        }
+        if ((strcmp(method_name, "set") == 0 || strcmp(method_name, "lazySet") == 0) &&
+            this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "value", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "getAndSet") == 0 && this_obj && arg_count >= 1) {
+            art_value_t prev = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "value", &prev);
+            art_obj_set_field(this_obj, "value", args[0]);
+            if (out_ret) *out_ret = prev;
+            return 1;
+        }
+        if (strcmp(method_name, "compareAndSet") == 0 && this_obj && arg_count >= 2) {
+            art_value_t cur = (args[0].kind == ART_VAL_OBJECT) ? art_val_obj(NULL) : art_val_int(0);
+            art_obj_get_field(this_obj, "value", &cur);
+            int eq = (args[0].kind == ART_VAL_OBJECT) ? (cur.v.l == args[0].v.l)
+                   : (args[0].kind == ART_VAL_LONG)   ? (cur.v.j == args[0].v.j)
+                   : (cur.v.i == args[0].v.i);
+            if (eq) art_obj_set_field(this_obj, "value", args[1]);
+            if (out_ret) *out_ret = art_val_int(eq ? 1 : 0);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Ljava/util/concurrent/ConcurrentLinkedQueue;") == 0 ||
+        strcmp(class_desc, "Ljava/util/concurrent/CopyOnWriteArrayList;") == 0 ||
+        strcmp(class_desc, "Ljava/util/concurrent/CopyOnWriteArraySet;") == 0) {
+        if (strcmp(method_name, "<init>") == 0) return 1;
+        if ((strcmp(method_name, "add") == 0 || strcmp(method_name, "offer") == 0) &&
+            this_obj && arg_count >= 1) {
+            obj_list_add(this_obj, args[0]);
+            if (out_ret) *out_ret = art_val_int(1);
+            return 1;
+        }
+        if (strcmp(method_name, "size") == 0 && this_obj) {
+            if (out_ret) *out_ret = art_val_int((int32_t)this_obj->map_count);
+            return 1;
+        }
+        if (strcmp(method_name, "isEmpty") == 0 && this_obj) {
+            if (out_ret) *out_ret = art_val_int(this_obj->map_count == 0 ? 1 : 0);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Ljava/util/WeakHashMap;") == 0 ||
+        strcmp(class_desc, "Ljava/util/concurrent/ConcurrentHashMap;") == 0) {
+        if (strcmp(method_name, "<init>") == 0) return 1;
+        if (strcmp(method_name, "put") == 0 && this_obj && arg_count >= 2) {
+            const char *k = val_to_cstr(vm, &args[0], tmp, sizeof(tmp));
+            art_value_t prev = art_val_obj(NULL);
+            obj_map_get(this_obj, k, &prev);
+            obj_map_put(this_obj, k, args[1]);
+            if (out_ret) *out_ret = prev;
+            return 1;
+        }
+        if (strcmp(method_name, "get") == 0 && this_obj && arg_count >= 1) {
+            const char *k = val_to_cstr(vm, &args[0], tmp, sizeof(tmp));
+            art_value_t v = art_val_obj(NULL);
+            obj_map_get(this_obj, k, &v);
+            if (out_ret) *out_ret = v;
+            return 1;
+        }
+        if (strcmp(method_name, "size") == 0 && this_obj) {
+            if (out_ret) *out_ret = art_val_int((int32_t)this_obj->map_count);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Ljava/lang/Class;") == 0) {
+        if (strcmp(method_name, "getName") == 0 && this_obj) {
+            art_value_t nv = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "name", &nv);
+            const char *raw = nv.v.l ? art_obj_get_string(nv.v.l) : "java.lang.Object";
+            char dotted[192];
+            size_t len = raw ? strlen(raw) : 0;
+            size_t pos = 0;
+            if (raw && len >= 2 && raw[0] == 'L' && raw[len - 1] == ';') {
+                for (size_t i = 1; i + 1 < len && pos + 1 < sizeof(dotted); i++) {
+                    dotted[pos++] = (raw[i] == '/') ? '.' : raw[i];
+                }
+                dotted[pos] = '\0';
+            } else {
+                snprintf(dotted, sizeof(dotted), "%s", raw ? raw : "java.lang.Object");
+            }
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_string(vm, dotted));
+            return 1;
+        }
+        if (strcmp(method_name, "forName") == 0 && arg_count >= 1) {
+            const char *cname = art_obj_get_string(args[0].v.l);
+            if (cname && art_vm_has_class(vm, cname)) {
+                char norm[192];
+                art_normalize_class_desc(cname, norm, sizeof(norm));
+                art_object_t *co = art_vm_new_object(vm, "Ljava/lang/Class;");
+                if (co) {
+                    co->kind = ART_OBJ_CLASS;
+                    art_obj_set_field(co, "name", art_val_obj(art_vm_new_string(vm, norm)));
+                }
+                if (out_ret) *out_ret = art_val_obj(co);
+            } else {
+                art_compat_record_missing_class(vm, cname ? cname : "(null)");
+                art_vm_throw(vm, "Ljava/lang/ClassNotFoundException;", cname ? cname : "");
+            }
             return 1;
         }
     }

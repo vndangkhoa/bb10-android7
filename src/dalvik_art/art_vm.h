@@ -234,7 +234,72 @@ int art_vm_register_native_fn(art_vm_t *vm,
                               const char *method_sig,
                               void *fn_ptr);
 
-/* --- Diagnostics & Exceptions --- */
+/* --- Diagnostics, Compatibility Report & Exceptions --- */
+
+#define ART_COMPAT_MAX_ITEMS 16
+#define ART_COMPAT_MAX_ABIS  8
+
+typedef struct {
+    /* Parsed APK & DEX metadata */
+    char package_name[256];
+    char app_label[128];
+    char version_name[64];
+    int32_t version_code;
+    int32_t min_sdk_version;
+    int32_t target_sdk_version;
+    char application_class[256];
+    char main_activity[256];
+    char main_activity_alias[256];
+    size_t dex_count;
+    size_t total_classes;
+    size_t loaded_classes;
+    size_t total_activities;
+    size_t total_permissions;
+
+    /* Native library / ABI diagnostics */
+    char host_abi[32];
+    char apk_abis[ART_COMPAT_MAX_ABIS][32];
+    size_t apk_abi_count;
+    size_t host_abi_lib_count;
+    size_t total_native_lib_count;
+    int abi_compatible;           /* 1 if APK has no native libs or matches host_abi */
+    int has_secondary_dex_assets; /* 1 if APK uses compressed secondary DEX containers */
+
+    /* Lifecycle & execution diagnostics */
+    int app_class_found;
+    int main_activity_found;
+    int app_on_create_rc;
+    int activity_on_create_rc;
+    int created_views;
+    uint32_t instructions_executed;
+
+    /* Deduplicated missing / unimplemented items encountered at runtime */
+    size_t missing_method_count;
+    size_t total_missing_methods;
+    char missing_methods[ART_COMPAT_MAX_ITEMS][192];
+
+    size_t missing_class_count;
+    size_t total_missing_classes;
+    char missing_classes[ART_COMPAT_MAX_ITEMS][192];
+
+    size_t missing_native_count;
+    size_t total_missing_natives;
+    char missing_natives[ART_COMPAT_MAX_ITEMS][192];
+
+    char last_exception[256];
+    char last_error[512];
+    char summary[512];
+} art_compat_report_t;
+
+/* Optionally instantiates and runs Application.onCreate() if app_class_name exists in DEX. */
+int art_vm_init_application(art_vm_t *vm, const char *app_class_name);
+
+/* Populates out_report with parsed APK metadata and structured VM runtime diagnostics.
+ * apk and manifest may be NULL to use data cached during art_vm_load_apk(). */
+int art_vm_get_compat_report(const art_vm_t *vm,
+                             const apk_archive_t *apk,
+                             const apk_manifest_t *manifest,
+                             art_compat_report_t *out_report);
 
 const char *art_vm_last_error(const art_vm_t *vm);
 art_object_t *art_vm_get_exception(const art_vm_t *vm);
