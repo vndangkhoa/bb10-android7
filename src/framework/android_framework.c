@@ -937,6 +937,83 @@ static void capture_recent_launch_logs(const android_runtime_t *rt,
 }
 #endif
 
+#if !defined(BB10_FRAMEWORK_STANDALONE) && defined(ART_COMPAT_MAX_ITEMS)
+static void append_diag_fmt(char *dst, size_t dst_sz, size_t *pos, const char *fmt, ...) {
+    if (!dst || !pos || *pos + 1u >= dst_sz) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(dst + *pos, dst_sz - *pos, fmt, ap);
+    va_end(ap);
+    if (w > 0) {
+        if ((size_t)w >= dst_sz - *pos) {
+            *pos = dst_sz - 1u;
+        } else {
+            *pos += (size_t)w;
+        }
+    }
+}
+
+static void populate_compat_from_art_report(android_activity_t *act,
+                                            const art_vm_t *vm,
+                                            const apk_archive_t *apk,
+                                            const apk_manifest_t *man) {
+    if (!act || !vm) return;
+    art_compat_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+    if (art_vm_get_compat_report(vm, apk, man, &rep) != 0) return;
+
+    if (rep.dex_count > 0) act->compat.dex_count = (int)rep.dex_count;
+    if (rep.total_classes > 0) act->compat.total_classes = rep.total_classes;
+    if (rep.loaded_classes > 0) act->compat.loaded_classes = rep.loaded_classes;
+    act->compat.instructions_executed = rep.instructions_executed;
+    if (rep.total_permissions > 0) act->compat.permission_count = (int)rep.total_permissions;
+    if (rep.summary[0]) {
+        snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error), "%s", rep.summary);
+    } else if (rep.last_error[0] && !act->compat.runtime_error[0]) {
+        snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error), "%s", rep.last_error);
+    }
+
+    char det[768];
+    size_t pos = 0;
+    det[0] = '\0';
+    if (rep.has_secondary_dex_assets) {
+        append_diag_fmt(det, sizeof(det), &pos,
+                        "Secondary DEX container (Superpack/XZ) in assets/\n");
+    }
+    if (!rep.abi_compatible && rep.host_abi[0]) {
+        append_diag_fmt(det, sizeof(det), &pos,
+                        "ABI mismatch: host=%s, APK lacks %s .so libs\n",
+                        rep.host_abi, rep.host_abi);
+    }
+    if (rep.missing_method_count > 0) {
+        append_diag_fmt(det, sizeof(det), &pos,
+                        "Missing AOSP methods (%zu): ", rep.total_missing_methods);
+        for (size_t i = 0; i < rep.missing_method_count && i < 6u; i++) {
+            append_diag_fmt(det, sizeof(det), &pos, "%s%s", i ? ", " : "", rep.missing_methods[i]);
+        }
+        append_diag_fmt(det, sizeof(det), &pos, "\n");
+    }
+    if (rep.missing_class_count > 0) {
+        append_diag_fmt(det, sizeof(det), &pos,
+                        "Missing classes (%zu): ", rep.total_missing_classes);
+        for (size_t i = 0; i < rep.missing_class_count && i < 4u; i++) {
+            append_diag_fmt(det, sizeof(det), &pos, "%s%s", i ? ", " : "", rep.missing_classes[i]);
+        }
+        append_diag_fmt(det, sizeof(det), &pos, "\n");
+    }
+    if (rep.missing_native_count > 0) {
+        append_diag_fmt(det, sizeof(det), &pos,
+                        "Missing native libs (%zu): ", rep.total_missing_natives);
+        for (size_t i = 0; i < rep.missing_native_count && i < 4u; i++) {
+            append_diag_fmt(det, sizeof(det), &pos, "%s%s", i ? ", " : "", rep.missing_natives[i]);
+        }
+    }
+    if (det[0]) {
+        snprintf(act->compat.missing_details, sizeof(act->compat.missing_details), "%s", det);
+    }
+}
+#endif
+
 int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
     if (!rt || !apk_path || !*apk_path) return -1;
     if (rt->activity_count >= ANDROID_MAX_ACTIVITIES) {
@@ -1059,6 +1136,13 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
         act->compat.dex_count = (int)art_vm_dex_count(vm);
     }
 
+#ifdef ART_COMPAT_MAX_ITEMS
+    if (man.application_class[0]) {
+        android_runtime_log(rt, "[ART] Initializing Application %s", man.application_class);
+        (void)art_vm_init_application(vm, man.application_class);
+    }
+#endif
+
     if (!main_cls || !*main_cls) {
         act->compat.is_compat_inspector = 1;
         snprintf(act->compat.launch_stage, sizeof(act->compat.launch_stage), "Manifest Main Activity");
@@ -1066,6 +1150,9 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
                  "No LAUNCHER/MAIN Activity declared in AndroidManifest.xml");
         capture_recent_launch_logs(rt, log_before, act->compat.missing_details,
                                    sizeof(act->compat.missing_details));
+#ifdef ART_COMPAT_MAX_ITEMS
+        populate_compat_from_art_report(act, vm, apk, &man);
+#endif
         return 0;
     }
 
@@ -1081,6 +1168,9 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
                  main_cls, (vm_err && *vm_err) ? vm_err : "unimplemented superclass or class not found");
         capture_recent_launch_logs(rt, log_before, act->compat.missing_details,
                                    sizeof(act->compat.missing_details));
+#ifdef ART_COMPAT_MAX_ITEMS
+        populate_compat_from_art_report(act, vm, apk, &man);
+#endif
         android_runtime_log(rt, "[CompatInspector] Showing inspector for %s (%s)",
                             act->package_name, act->compat.launch_stage);
         return 0;
@@ -1126,6 +1216,9 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
         }
         capture_recent_launch_logs(rt, log_before, act->compat.missing_details,
                                    sizeof(act->compat.missing_details));
+#ifdef ART_COMPAT_MAX_ITEMS
+        populate_compat_from_art_report(act, vm, apk, &man);
+#endif
         android_runtime_log(rt, "[CompatInspector] %s (%s, DEX=%d, classes=%zu, ABI=%s)",
                             act->package_name, act->compat.launch_stage,
                             act->compat.dex_count, act->compat.loaded_classes,

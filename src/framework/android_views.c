@@ -1541,8 +1541,14 @@ static void draw_compat_inspector(android_runtime_t *rt, const android_activity_
     draw_section_header(c, y, rt->width, s, "RUNTIME & BINARY ANALYSIS");
     y += section_hdr_h(rt);
 
-    snprintf(buf, sizeof(buf), "%d DEX file(s) \xE2\x80\xA2 %zu classes indexed",
-             act->compat.dex_count, act->compat.loaded_classes);
+    size_t cls_total = act->compat.total_classes > 0 ? act->compat.total_classes : act->compat.loaded_classes;
+    if (act->compat.instructions_executed > 0) {
+        snprintf(buf, sizeof(buf), "%d DEX \xE2\x80\xA2 %zu cls \xE2\x80\xA2 %lu insns",
+                 act->compat.dex_count, cls_total, (unsigned long)act->compat.instructions_executed);
+    } else {
+        snprintf(buf, sizeof(buf), "%d DEX file(s) \xE2\x80\xA2 %zu classes indexed",
+                 act->compat.dex_count, cls_total);
+    }
     y = draw_kv_row(c, y, rt->width, s, "Dalvik / ART", buf, BB10_TEXT);
 
     snprintf(buf, sizeof(buf), "%s (ARM:%d  x86:%d  ARM64:%d .so)",
