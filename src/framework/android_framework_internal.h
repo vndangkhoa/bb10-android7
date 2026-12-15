@@ -58,6 +58,49 @@ typedef struct {
     } v;
 } art_value_t;
 
+#define ART_BRIDGE_HAS_CANVAS_V2 1
+
+#define ART_PAINT_STYLE_FILL            0
+#define ART_PAINT_STYLE_STROKE          1
+#define ART_PAINT_STYLE_FILL_AND_STROKE 2
+
+#define ART_PAINT_ALIGN_LEFT   0
+#define ART_PAINT_ALIGN_CENTER 1
+#define ART_PAINT_ALIGN_RIGHT  2
+
+#define ART_PAINT_FLAG_AA          1
+#define ART_PAINT_FLAG_FAKE_BOLD   2
+#define ART_PAINT_FLAG_UNDERLINE   4
+#define ART_PAINT_FLAG_STRIKE_THRU 8
+
+typedef struct {
+    uint32_t color;
+    float stroke_width;
+    float text_size;
+    int style;
+    int text_align;
+    int flags;
+} art_paint_state_t;
+
+#define ART_PATH_OP_MOVE_TO  0
+#define ART_PATH_OP_LINE_TO  1
+#define ART_PATH_OP_QUAD_TO  2
+#define ART_PATH_OP_CUBIC_TO 3
+#define ART_PATH_OP_CLOSE    4
+
+typedef struct {
+    int op;
+    float x1, y1, x2, y2, x3, y3;
+} art_path_cmd_t;
+
+typedef struct {
+    float top;
+    float ascent;
+    float descent;
+    float bottom;
+    float leading;
+} art_font_metrics_t;
+
 typedef struct art_framework_bridge {
     void *user_data;
     int (*invoke_method)(void *user_data, art_vm_t *vm, const char *class_desc,
@@ -116,11 +159,112 @@ typedef struct art_framework_bridge {
     void (*view_set_on_click_method)(void *user_data, void *view_peer,
                                      art_object_t *activity_obj, const char *method_name);
     void (*activity_get_display_size)(void *user_data, int *out_w, int *out_h, float *out_density);
+
+    /* Surface / View Canvas V2 (#44 contract) */
+    void (*surface_add_callback)(void *user_data, void *view_peer, art_object_t *holder_obj, art_object_t *cb_obj);
+    void (*surface_remove_callback)(void *user_data, void *view_peer, art_object_t *cb_obj);
+    void (*surface_get_size)(void *user_data, void *view_peer, int *out_w, int *out_h);
+    void *(*surface_lock_canvas)(void *user_data, void *view_peer, int has_dirty, int l, int t, int r, int b);
+    void (*surface_unlock_canvas_and_post)(void *user_data, void *view_peer, void *canvas_peer);
+    void (*view_invalidate)(void *user_data, void *view_peer);
+    void (*view_get_size)(void *user_data, void *view_peer, int *out_w, int *out_h);
+    void (*view_set_on_touch_listener)(void *user_data, void *view_peer, art_object_t *listener_obj, art_object_t *view_obj);
+    void (*view_set_on_key_listener)(void *user_data, void *view_peer, art_object_t *listener_obj, art_object_t *view_obj);
+    void (*view_set_image_bitmap)(void *user_data, void *view_peer, void *bitmap_peer);
+
+    /* Bitmap / BitmapFactory */
+    void *(*bitmap_create)(void *user_data, int w, int h, int config);
+    void *(*bitmap_decode_bytes)(void *user_data, const uint8_t *data, size_t len, int sample_size);
+    void *(*bitmap_decode_resource)(void *user_data, int32_t res_id, int sample_size);
+    void *(*bitmap_copy)(void *user_data, void *bmp, int is_mutable);
+    void (*bitmap_recycle)(void *user_data, void *bmp);
+    int (*bitmap_get_width)(void *user_data, void *bmp);
+    int (*bitmap_get_height)(void *user_data, void *bmp);
+    uint32_t (*bitmap_get_pixel)(void *user_data, void *bmp, int x, int y);
+    void (*bitmap_set_pixel)(void *user_data, void *bmp, int x, int y, uint32_t argb);
+    void (*bitmap_get_pixels)(void *user_data, void *bmp, int32_t *dst, int offset, int stride, int x, int y, int w, int h);
+    void (*bitmap_set_pixels)(void *user_data, void *bmp, const int32_t *src, int offset, int stride, int x, int y, int w, int h);
+    void (*bitmap_erase_color)(void *user_data, void *bmp, uint32_t argb);
+
+    /* Canvas */
+    void *(*canvas_create_for_bitmap)(void *user_data, void *bmp);
+    void (*canvas_set_bitmap)(void *user_data, void *cnv, void *bmp);
+    void (*canvas_destroy_peer)(void *user_data, void *cnv);
+    int (*canvas_get_width)(void *user_data, void *cnv);
+    int (*canvas_get_height)(void *user_data, void *cnv);
+    int (*canvas_save)(void *user_data, void *cnv);
+    void (*canvas_restore)(void *user_data, void *cnv);
+    void (*canvas_restore_to_count)(void *user_data, void *cnv, int count);
+    int (*canvas_get_save_count)(void *user_data, void *cnv);
+    void (*canvas_translate)(void *user_data, void *cnv, float dx, float dy);
+    void (*canvas_scale)(void *user_data, void *cnv, float sx, float sy, float px, float py);
+    void (*canvas_rotate)(void *user_data, void *cnv, float deg, float px, float py);
+    int (*canvas_clip_rect)(void *user_data, void *cnv, float l, float t, float r, float b);
+    int (*canvas_get_clip_bounds)(void *user_data, void *cnv, int *l, int *t, int *r, int *b);
+    void (*canvas_draw_color)(void *user_data, void *cnv, uint32_t argb, int mode);
+    void (*canvas_draw_rect)(void *user_data, void *cnv, float l, float t, float r, float b, const art_paint_state_t *p);
+    void (*canvas_draw_round_rect)(void *user_data, void *cnv, float l, float t, float r, float b, float rx, float ry, const art_paint_state_t *p);
+    void (*canvas_draw_line)(void *user_data, void *cnv, float x0, float y0, float x1, float y1, const art_paint_state_t *p);
+    void (*canvas_draw_circle)(void *user_data, void *cnv, float cx, float cy, float rad, const art_paint_state_t *p);
+    void (*canvas_draw_oval)(void *user_data, void *cnv, float l, float t, float r, float b, const art_paint_state_t *p);
+    void (*canvas_draw_arc)(void *user_data, void *cnv, float l, float t, float r, float b, float start_deg, float sweep_deg, int use_center, const art_paint_state_t *p);
+    void (*canvas_draw_path)(void *user_data, void *cnv, const art_path_cmd_t *cmds, size_t n, const art_paint_state_t *p);
+    void (*canvas_draw_text)(void *user_data, void *cnv, const char *utf8, size_t len, float x, float y, const art_paint_state_t *p);
+    void (*canvas_draw_bitmap)(void *user_data, void *cnv, void *bmp, int has_src, int sl, int st, int sr, int sb, float dl, float dt, float dr, float db, const art_paint_state_t *p);
+
+    /* Paint metrics */
+    float (*paint_measure_text)(void *user_data, const art_paint_state_t *p, const char *utf8, size_t len);
+    int (*paint_get_text_widths)(void *user_data, const art_paint_state_t *p, const char *utf8, size_t len, float *widths, int max_w);
+    void (*paint_get_text_bounds)(void *user_data, const art_paint_state_t *p, const char *utf8, size_t len, int *l, int *t, int *r, int *b);
+    void (*paint_get_font_metrics)(void *user_data, const art_paint_state_t *p, art_font_metrics_t *out_fm);
+    int (*paint_break_text)(void *user_data, const art_paint_state_t *p, const char *utf8, size_t len, float max_w, float *out_w);
 } art_framework_bridge_t;
 
 #else
 #include "../apk/apk_reader.h"
 #include "../dalvik_art/art_vm.h"
+#ifndef ART_BRIDGE_HAS_CANVAS_V2
+#define ART_PAINT_STYLE_FILL            0
+#define ART_PAINT_STYLE_STROKE          1
+#define ART_PAINT_STYLE_FILL_AND_STROKE 2
+
+#define ART_PAINT_ALIGN_LEFT   0
+#define ART_PAINT_ALIGN_CENTER 1
+#define ART_PAINT_ALIGN_RIGHT  2
+
+#define ART_PAINT_FLAG_AA          1
+#define ART_PAINT_FLAG_FAKE_BOLD   2
+#define ART_PAINT_FLAG_UNDERLINE   4
+#define ART_PAINT_FLAG_STRIKE_THRU 8
+
+typedef struct {
+    uint32_t color;
+    float stroke_width;
+    float text_size;
+    int style;
+    int text_align;
+    int flags;
+} art_paint_state_t;
+
+#define ART_PATH_OP_MOVE_TO  0
+#define ART_PATH_OP_LINE_TO  1
+#define ART_PATH_OP_QUAD_TO  2
+#define ART_PATH_OP_CUBIC_TO 3
+#define ART_PATH_OP_CLOSE    4
+
+typedef struct {
+    int op;
+    float x1, y1, x2, y2, x3, y3;
+} art_path_cmd_t;
+
+typedef struct {
+    float top;
+    float ascent;
+    float descent;
+    float bottom;
+    float leading;
+} art_font_metrics_t;
+#endif
 #endif
 
 /* --- Constants --- */
@@ -166,6 +310,11 @@ typedef enum {
     AORIENT_HORIZONTAL = 0,
     AORIENT_VERTICAL   = 1
 } android_orientation_t;
+
+#define ANDROID_MAX_SURFACE_CBS    8
+
+typedef struct android_bitmap android_bitmap_t;
+typedef struct android_canvas_ctx android_canvas_ctx_t;
 
 typedef struct android_view android_view_t;
 typedef void (*android_native_click_fn)(android_view_t *view, void *user_data);
@@ -218,13 +367,34 @@ struct android_view {
     art_object_t *java_view_obj;
     art_object_t *click_listener_obj;
     art_object_t *click_view_obj;
+    art_object_t *touch_listener_obj;
+    art_object_t *touch_view_obj;
+    art_object_t *key_listener_obj;
+    art_object_t *key_view_obj;
     char on_click_method[96];
     art_object_t *on_click_activity_obj;
     art_object_t *text_watcher_obj;
     android_native_click_fn native_on_click;
     void *native_click_ud;
 
-    /* SurfaceView optional draw callback */
+    /* ImageView bitmap peer (non-owning or recycled by Bitmap.recycle) */
+    android_bitmap_t *image_bitmap;
+
+    /* SurfaceView / custom View RGBA8888 backing buffer & SurfaceHolder state */
+    canvas_t surface_buf;
+    int surface_initialized;
+    int surface_has_content;
+    int surface_locked;
+    int surface_created_sent;
+    int surface_last_w;
+    int surface_last_h;
+    int needs_draw;
+    art_object_t *surface_holder_obj;
+    art_object_t *surface_callbacks[ANDROID_MAX_SURFACE_CBS];
+    size_t surface_callback_count;
+    android_canvas_ctx_t *surface_canvas_ctx;
+
+    /* SurfaceView optional native draw callback */
     void (*surface_draw_fn)(canvas_t *c, const android_view_t *v, void *ud);
     void *surface_ud;
 };
@@ -298,6 +468,9 @@ typedef struct {
     android_view_t **owned_views;
     size_t owned_count;
     size_t owned_cap;
+
+    /* Track active touch target view (especially SurfaceView drag sequences) */
+    android_view_t *touch_target_view;
 } android_activity_t;
 
 /* In-process Looper / Handler message queue */
@@ -504,6 +677,77 @@ android_view_t *android_inflater_inflate_native_only(android_runtime_t *rt,
                                                      const apk_archive_t *apk,
                                                      const apk_resources_t *res,
                                                      int32_t layout_res_id);
+
+/* --- Android 2D Graphics Engine (src/framework/android_canvas.c) --- */
+android_bitmap_t *abitmap_create(int w, int h, int config);
+android_bitmap_t *abitmap_decode_bytes(const uint8_t *data, size_t len, int sample_size);
+android_bitmap_t *abitmap_copy(const android_bitmap_t *src, int is_mutable);
+void abitmap_recycle(android_bitmap_t *bmp);
+void abitmap_free(android_bitmap_t *bmp);
+int abitmap_get_width(const android_bitmap_t *bmp);
+int abitmap_get_height(const android_bitmap_t *bmp);
+const canvas_t *abitmap_get_canvas(const android_bitmap_t *bmp);
+uint32_t abitmap_get_pixel(const android_bitmap_t *bmp, int x, int y);
+void abitmap_set_pixel(android_bitmap_t *bmp, int x, int y, uint32_t argb);
+void abitmap_get_pixels(const android_bitmap_t *bmp, int32_t *dst, int offset, int stride,
+                        int x, int y, int w, int h);
+void abitmap_set_pixels(android_bitmap_t *bmp, const int32_t *src, int offset, int stride,
+                        int x, int y, int w, int h);
+void abitmap_erase_color(android_bitmap_t *bmp, uint32_t argb);
+
+android_canvas_ctx_t *acanvas_create_for_surface(canvas_t *backing);
+android_canvas_ctx_t *acanvas_create_for_bitmap(android_bitmap_t *bmp);
+void acanvas_set_bitmap(android_canvas_ctx_t *ctx, android_bitmap_t *bmp);
+void acanvas_rebind_surface(android_canvas_ctx_t *ctx, canvas_t *backing);
+void acanvas_destroy(android_canvas_ctx_t *ctx);
+int acanvas_get_width(const android_canvas_ctx_t *ctx);
+int acanvas_get_height(const android_canvas_ctx_t *ctx);
+int acanvas_save(android_canvas_ctx_t *ctx);
+void acanvas_restore(android_canvas_ctx_t *ctx);
+void acanvas_restore_to_count(android_canvas_ctx_t *ctx, int count);
+int acanvas_get_save_count(const android_canvas_ctx_t *ctx);
+void acanvas_translate(android_canvas_ctx_t *ctx, float dx, float dy);
+void acanvas_scale(android_canvas_ctx_t *ctx, float sx, float sy, float px, float py);
+void acanvas_rotate(android_canvas_ctx_t *ctx, float deg, float px, float py);
+int acanvas_clip_rect(android_canvas_ctx_t *ctx, float l, float t, float r, float b);
+int acanvas_get_clip_bounds(const android_canvas_ctx_t *ctx, int *l, int *t, int *r, int *b);
+void acanvas_draw_color(android_canvas_ctx_t *ctx, uint32_t argb, int mode);
+void acanvas_draw_rect(android_canvas_ctx_t *ctx, float l, float t, float r, float b,
+                       const art_paint_state_t *p);
+void acanvas_draw_round_rect(android_canvas_ctx_t *ctx, float l, float t, float r, float b,
+                             float rx, float ry, const art_paint_state_t *p);
+void acanvas_draw_line(android_canvas_ctx_t *ctx, float x0, float y0, float x1, float y1,
+                       const art_paint_state_t *p);
+void acanvas_draw_circle(android_canvas_ctx_t *ctx, float cx, float cy, float rad,
+                         const art_paint_state_t *p);
+void acanvas_draw_oval(android_canvas_ctx_t *ctx, float l, float t, float r, float b,
+                       const art_paint_state_t *p);
+void acanvas_draw_arc(android_canvas_ctx_t *ctx, float l, float t, float r, float b,
+                      float start_deg, float sweep_deg, int use_center,
+                      const art_paint_state_t *p);
+void acanvas_draw_path(android_canvas_ctx_t *ctx, const art_path_cmd_t *cmds, size_t n,
+                       const art_paint_state_t *p);
+void acanvas_draw_text(android_canvas_ctx_t *ctx, const char *utf8, size_t len,
+                       float x, float y, const art_paint_state_t *p);
+void acanvas_draw_bitmap(android_canvas_ctx_t *ctx, const android_bitmap_t *bmp,
+                         int has_src, int sl, int st, int sr, int sb,
+                         float dl, float dt, float dr, float db,
+                         const art_paint_state_t *p);
+
+float apaint_measure_text(const art_paint_state_t *p, const char *utf8, size_t len);
+int apaint_get_text_widths(const art_paint_state_t *p, const char *utf8, size_t len,
+                           float *widths, int max_w);
+void apaint_get_text_bounds(const art_paint_state_t *p, const char *utf8, size_t len,
+                            int *l, int *t, int *r, int *b);
+void apaint_get_font_metrics(const art_paint_state_t *p, art_font_metrics_t *out_fm);
+int apaint_break_text(const art_paint_state_t *p, const char *utf8, size_t len,
+                      float max_w, float *out_w);
+
+/* SurfaceView buffer management helpers (android_canvas.c) */
+int asurface_ensure_buffer(android_view_t *v, int w, int h);
+android_canvas_ctx_t *asurface_lock_canvas(android_view_t *v, int has_dirty,
+                                           int l, int t, int r, int b);
+void asurface_unlock_canvas_and_post(android_view_t *v, android_canvas_ctx_t *ctx);
 
 /* --- Milestone 5 Bridges (src/framework/android_m5_bridges.c) --- */
 void *m5_audio_open(void *user_data, int sample_rate, int channels, int encoding);

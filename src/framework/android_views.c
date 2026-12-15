@@ -71,12 +71,22 @@ android_view_t *aview_create_by_name(const char *type_name) {
     if (strstr(type_name, "ImageView"))      return aview_create(AVIEW_IMAGE_VIEW);
     if (strstr(type_name, "ProgressBar"))    return aview_create(AVIEW_PROGRESS_BAR);
     if (strstr(type_name, "Space"))          return aview_create(AVIEW_SPACE);
-    if (strstr(type_name, "SurfaceView"))    return aview_create(AVIEW_SURFACE_VIEW);
+    if (strstr(type_name, "SurfaceView") || strstr(type_name, "TextureView") ||
+        strstr(type_name, "RendererView"))   return aview_create(AVIEW_SURFACE_VIEW);
     if (strstr(type_name, "WebView"))        return aview_create(AVIEW_WEB_VIEW);
     return aview_create(AVIEW_BASE);
 }
 
 void aview_free(android_view_t *v) {
+    if (!v) return;
+    if (v->surface_canvas_ctx) {
+        acanvas_destroy(v->surface_canvas_ctx);
+        v->surface_canvas_ctx = NULL;
+    }
+    if (v->surface_initialized) {
+        canvas_destroy(&v->surface_buf);
+        v->surface_initialized = 0;
+    }
     free(v);
 }
 
@@ -180,6 +190,15 @@ static int count_wrapped_lines(const char *text, int max_w, int scale) {
     return lines > 0 ? lines : 1;
 }
 
+static int view_contains_surface(const android_view_t *v) {
+    if (!v) return 0;
+    if (v->kind == AVIEW_SURFACE_VIEW) return 1;
+    for (size_t i = 0; i < v->child_count; i++) {
+        if (view_contains_surface(v->children[i])) return 1;
+    }
+    return 0;
+}
+
 static void view_padding_px(const android_view_t *v, int ui_scale,
                             int *pl, int *pt, int *pr, int *pb) {
     int s = ui_scale > 0 ? ui_scale : 1;
@@ -196,6 +215,10 @@ static void view_padding_px(const android_view_t *v, int ui_scale,
         *pt = t * s;
         *pr = r * s;
         *pb = b * s;
+        return;
+    }
+    if (v->kind == AVIEW_FRAME_LAYOUT && view_contains_surface(v)) {
+        *pl = 0; *pt = 0; *pr = 0; *pb = 0;
         return;
     }
     if (v->kind == AVIEW_LINEAR_LAYOUT || v->kind == AVIEW_FRAME_LAYOUT ||
@@ -274,7 +297,16 @@ static void aview_measure(android_view_t *v, int avail_w, int avail_h, int ui_sc
         }
         case AVIEW_IMAGE_VIEW: {
             v->measured_w = avail_w;
-            v->measured_h = 48 * s;
+            if (v->image_bitmap && abitmap_get_width(v->image_bitmap) > 0 &&
+                abitmap_get_height(v->image_bitmap) > 0) {
+                int bw = abitmap_get_width(v->image_bitmap);
+                int bh = abitmap_get_height(v->image_bitmap);
+                int mh = (bw > avail_w && avail_w > 0) ? ((bh * avail_w) / bw) : bh;
+                if (avail_h > 0 && mh > avail_h) mh = avail_h;
+                v->measured_h = mh > 0 ? mh : (48 * s);
+            } else {
+                v->measured_h = 48 * s;
+            }
             break;
         }
         case AVIEW_PROGRESS_BAR: {
@@ -289,7 +321,7 @@ static void aview_measure(android_view_t *v, int avail_w, int avail_h, int ui_sc
         }
         case AVIEW_SURFACE_VIEW: {
             v->measured_w = avail_w;
-            v->measured_h = 200 * s;
+            v->measured_h = avail_h > 0 ? avail_h : (200 * s);
             break;
         }
         case AVIEW_SCROLL_VIEW: {
@@ -417,6 +449,10 @@ static void aview_layout(android_view_t *v, int x, int y, int w, int h, int ui_s
     v->h = h;
     if (v->visibility == AVIEW_GONE) return;
 
+    if (v->kind == AVIEW_SURFACE_VIEW && w > 0 && h > 0) {
+        (void)asurface_ensure_buffer(v, w, h);
+    }
+
     int s = ui_scale > 0 ? ui_scale : 1;
     int pl, pt, pr, pb;
     view_padding_px(v, s, &pl, &pt, &pr, &pb);
@@ -443,8 +479,10 @@ static void aview_layout(android_view_t *v, int x, int y, int w, int h, int ui_s
         for (size_t i = 0; i < v->child_count; i++) {
             android_view_t *ch = v->children[i];
             if (!ch || ch->visibility == AVIEW_GONE) continue;
-            aview_layout(ch, inner_x, inner_y, inner_w,
-                         ch->measured_h < inner_h ? ch->measured_h : inner_h, s);
+            int ch_h = (ch->kind == AVIEW_SURFACE_VIEW)
+                ? inner_h
+                : (ch->measured_h < inner_h ? ch->measured_h : inner_h);
+            aview_layout(ch, inner_x, inner_y, inner_w, ch_h, s);
         }
     } else if (v->kind == AVIEW_GRID_LAYOUT) {
         int gap = 8 * s;
@@ -670,10 +708,15 @@ void aview_render_tree(canvas_t *c, const android_view_t *v, int ui_scale, unsig
             break;
         }
         case AVIEW_IMAGE_VIEW: {
-            if (!v->has_bg_color) {
-                canvas_fill_round_rect(c, v->x, v->y, v->w, v->h, 2 * s, 0xFF141414u);
+            const canvas_t *bmp_c = v->image_bitmap ? abitmap_get_canvas(v->image_bitmap) : NULL;
+            if (bmp_c && bmp_c->width > 0 && bmp_c->height > 0) {
+                canvas_clip_push(c, v->x, v->y, v->w, v->h);
+                canvas_blit(c, bmp_c, 0, 0, bmp_c->width, bmp_c->height,
+                            v->x, v->y, v->w, v->h, 255);
+                canvas_clip_pop(c);
+            } else if (v->has_bg_color) {
+                canvas_stroke_rect(c, v->x, v->y, v->w, v->h, s, BB10_DIVIDER);
             }
-            canvas_stroke_rect(c, v->x, v->y, v->w, v->h, s, BB10_DIVIDER);
             break;
         }
         case AVIEW_PROGRESS_BAR: {
@@ -692,17 +735,15 @@ void aview_render_tree(canvas_t *c, const android_view_t *v, int ui_scale, unsig
             break;
         }
         case AVIEW_SURFACE_VIEW: {
-            if (!v->has_bg_color) {
-                canvas_fill_rect(c, v->x, v->y, v->w, v->h, 0xFF0A0A0Au);
-            }
-            canvas_stroke_rect(c, v->x, v->y, v->w, v->h, s, BB10_DIVIDER);
-            if (v->surface_draw_fn) {
+            if (v->surface_has_content && v->surface_initialized && v->surface_buf.pixels) {
+                canvas_clip_push(c, v->x, v->y, v->w, v->h);
+                canvas_blit(c, &v->surface_buf, 0, 0, v->surface_buf.width, v->surface_buf.height,
+                            v->x, v->y, v->w, v->h, 255);
+                canvas_clip_pop(c);
+            } else if (v->surface_draw_fn) {
                 canvas_clip_push(c, v->x, v->y, v->w, v->h);
                 v->surface_draw_fn(c, v, v->surface_ud);
                 canvas_clip_pop(c);
-            } else {
-                canvas_draw_text(c, v->x + 12 * s, v->y + 12 * s,
-                                 "SurfaceView (GLES2/Canvas)", s, BB10_MUTED);
             }
             break;
         }
@@ -716,6 +757,10 @@ void aview_render_tree(canvas_t *c, const android_view_t *v, int ui_scale, unsig
         case AVIEW_BASE:
         default: {
             canvas_clip_push(c, v->x, v->y, v->w, v->h);
+            if (v->surface_has_content && v->surface_initialized && v->surface_buf.pixels) {
+                canvas_blit(c, &v->surface_buf, 0, 0, v->surface_buf.width, v->surface_buf.height,
+                            v->x, v->y, v->w, v->h, 255);
+            }
             for (size_t i = 0; i < v->child_count; i++) {
                 aview_render_tree(c, v->children[i], s, frame);
             }
@@ -742,15 +787,38 @@ static int rect_contains(int x, int y, int w, int h, int px, int py) {
     return px >= x && px < x + w && py >= y && py < y + h;
 }
 
+static int view_is_interactive_or_drawn(const android_view_t *v) {
+    if (!v) return 0;
+    if (v->click_listener_obj || v->touch_listener_obj || v->native_on_click ||
+        v->on_click_method[0]) {
+        return 1;
+    }
+    if (v->kind == AVIEW_BUTTON || v->kind == AVIEW_EDIT_TEXT ||
+        v->kind == AVIEW_CHECK_BOX || v->kind == AVIEW_RADIO_BUTTON ||
+        v->kind == AVIEW_SWITCH) {
+        return 1;
+    }
+    if (v->kind == AVIEW_SURFACE_VIEW && (v->surface_has_content || v->surface_callback_count > 0)) {
+        return 1;
+    }
+    return 0;
+}
+
 android_view_t *aview_hit_test(android_view_t *v, int px, int py) {
     if (!v || v->visibility != AVIEW_VISIBLE) return NULL;
     if (!rect_contains(v->x, v->y, v->w, v->h, px, py)) return NULL;
 
+    android_view_t *fallback = NULL;
     for (size_t i = v->child_count; i > 0; i--) {
         android_view_t *hit = aview_hit_test(v->children[i - 1], px, py);
-        if (hit) return hit;
+        if (hit) {
+            if (v->kind != AVIEW_FRAME_LAYOUT || view_is_interactive_or_drawn(hit)) {
+                return hit;
+            }
+            if (!fallback) fallback = hit;
+        }
     }
-    return v;
+    return fallback ? fallback : v;
 }
 
 android_view_t *aview_find_scroll_ancestor(android_view_t *v) {

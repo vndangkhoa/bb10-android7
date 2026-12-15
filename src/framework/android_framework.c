@@ -332,9 +332,100 @@ static void activity_track_view(android_activity_t *act, android_view_t *v) {
     afr_track_activity_view(act, v);
 }
 
+#ifndef BB10_FRAMEWORK_STANDALONE
+static void afr_notify_surface_destroyed_all(android_activity_t *act) {
+#ifdef ART_BRIDGE_HAS_CANVAS_V2
+    if (!act || !act->vm) return;
+    for (size_t i = 0; i < act->owned_count; i++) {
+        android_view_t *v = act->owned_views[i];
+        if (!v || !v->surface_created_sent || !v->surface_holder_obj) continue;
+        for (size_t c = 0; c < v->surface_callback_count; c++) {
+            if (v->surface_callbacks[c]) {
+                (void)art_vm_dispatch_surface_destroyed(act->vm, v->surface_holder_obj,
+                                                        v->surface_callbacks[c]);
+                art_vm_clear_exception(act->vm);
+            }
+        }
+        v->surface_created_sent = 0;
+    }
+#else
+    (void)act;
+#endif
+}
+#endif
+
+static void afr_sync_activity_surfaces(android_runtime_t *rt, android_activity_t *act) {
+    (void)rt;
+    if (!act) return;
+    for (size_t i = 0; i < act->owned_count; i++) {
+        android_view_t *v = act->owned_views[i];
+        if (!v) continue;
+        if (v->kind == AVIEW_SURFACE_VIEW && v->w > 0 && v->h > 0) {
+            (void)asurface_ensure_buffer(v, v->w, v->h);
+        }
+#if !defined(BB10_FRAMEWORK_STANDALONE) && defined(ART_BRIDGE_HAS_CANVAS_V2)
+        if (!act->vm || v->surface_callback_count == 0 || !v->surface_holder_obj) continue;
+        if (v->w <= 0 || v->h <= 0) continue;
+        if (!v->surface_created_sent) {
+            v->surface_created_sent = 1;
+            v->surface_last_w = v->w;
+            v->surface_last_h = v->h;
+            for (size_t c = 0; c < v->surface_callback_count; c++) {
+                art_object_t *cb = v->surface_callbacks[c];
+                if (!cb) continue;
+                (void)art_vm_dispatch_surface_created(act->vm, v->surface_holder_obj, cb);
+                art_vm_clear_exception(act->vm);
+                (void)art_vm_dispatch_surface_changed(act->vm, v->surface_holder_obj, cb,
+                                                      1 /* RGBA_8888 */, v->w, v->h);
+                art_vm_clear_exception(act->vm);
+            }
+        } else if (v->surface_last_w != v->w || v->surface_last_h != v->h) {
+            v->surface_last_w = v->w;
+            v->surface_last_h = v->h;
+            for (size_t c = 0; c < v->surface_callback_count; c++) {
+                art_object_t *cb = v->surface_callbacks[c];
+                if (!cb) continue;
+                (void)art_vm_dispatch_surface_changed(act->vm, v->surface_holder_obj, cb,
+                                                      1 /* RGBA_8888 */, v->w, v->h);
+                art_vm_clear_exception(act->vm);
+            }
+        }
+#endif
+    }
+}
+
+static void afr_pump_view_draws(android_runtime_t *rt, android_activity_t *act) {
+    (void)rt;
+    if (!act) return;
+#if !defined(BB10_FRAMEWORK_STANDALONE) && defined(ART_BRIDGE_HAS_CANVAS_V2)
+    if (!act->vm) return;
+    for (size_t i = 0; i < act->owned_count; i++) {
+        android_view_t *v = act->owned_views[i];
+        if (!v || !v->needs_draw || v->visibility != AVIEW_VISIBLE) continue;
+        if (v->w <= 0 || v->h <= 0 || !v->java_view_obj) continue;
+        v->needs_draw = 0;
+        android_canvas_ctx_t *ctx = asurface_lock_canvas(v, 0, 0, 0, 0, 0);
+        if (!ctx) continue;
+        if (v->has_bg_color) {
+            acanvas_draw_color(ctx, v->bg_color, 2 /* SRC */);
+        } else if (v->kind != AVIEW_SURFACE_VIEW) {
+            acanvas_draw_color(ctx, 0x00000000u, 1 /* CLEAR */);
+        }
+        int rc = art_vm_dispatch_view_draw(act->vm, v->java_view_obj, ctx);
+        art_vm_clear_exception(act->vm);
+        if (rc == 0) {
+            asurface_unlock_canvas_and_post(v, ctx);
+        } else {
+            v->surface_locked = 0;
+        }
+    }
+#endif
+}
+
 static void activity_cleanup(android_activity_t *act) {
     if (!act) return;
 #ifndef BB10_FRAMEWORK_STANDALONE
+    afr_notify_surface_destroyed_all(act);
     if (act->vm && act->java_activity) {
         if (!act->paused) {
             (void)art_vm_activity_on_pause(act->vm, act->java_activity);
@@ -442,8 +533,19 @@ static void *br_view_create(void *ud, const char *view_type, art_object_t *java_
 }
 
 static void br_view_add_child(void *ud, void *parent_peer, void *child_peer) {
-    (void)ud;
-    aview_add_child((android_view_t *)parent_peer, (android_view_t *)child_peer);
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *parent = (android_view_t *)parent_peer;
+    android_view_t *child = (android_view_t *)child_peer;
+    aview_add_child(parent, child);
+    if (rt && child && child->kind == AVIEW_SURFACE_VIEW) {
+        android_activity_t *act = afr_top_activity(rt);
+        if (act && act->root_view) {
+            canvas_rect_t vp;
+            aui_activity_viewport(rt, &vp);
+            aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+            afr_sync_activity_surfaces(rt, act);
+        }
+    }
 }
 
 static void br_view_remove_all(void *ud, void *parent_peer) {
@@ -565,6 +667,7 @@ static void br_activity_set_content_view(void *ud, art_object_t *activity_obj, v
         canvas_rect_t vp;
         aui_activity_viewport(rt, &vp);
         aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+        afr_sync_activity_surfaces(rt, act);
     }
 }
 
@@ -786,6 +889,409 @@ static void br_activity_get_display_size(void *ud, int *out_w, int *out_h, float
     if (out_density) *out_density = rt ? (float)(rt->ui_scale > 0 ? rt->ui_scale : 1) : 1.0f;
 }
 
+#ifdef ART_BRIDGE_HAS_CANVAS_V2
+/* --- SurfaceHolder / View / Bitmap / Canvas / Paint Bridge Callbacks (#44) --- */
+
+static void br_surface_add_callback(void *ud, void *view_peer,
+                                    art_object_t *holder_obj, art_object_t *cb_obj) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v || !cb_obj) return;
+    if (holder_obj) v->surface_holder_obj = holder_obj;
+    int exists = 0;
+    for (size_t i = 0; i < v->surface_callback_count; i++) {
+        if (v->surface_callbacks[i] == cb_obj) {
+            exists = 1;
+            break;
+        }
+    }
+    if (!exists && v->surface_callback_count < ANDROID_MAX_SURFACE_CBS) {
+        v->surface_callbacks[v->surface_callback_count++] = cb_obj;
+    }
+    if (v->w <= 0 || v->h <= 0) {
+        android_activity_t *act = afr_top_activity(rt);
+        if (act && act->root_view) {
+            canvas_rect_t vp;
+            aui_activity_viewport(rt, &vp);
+            aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+        }
+    }
+    if (v->w > 0 && v->h > 0 && v->surface_holder_obj) {
+        (void)asurface_ensure_buffer(v, v->w, v->h);
+#ifndef BB10_FRAMEWORK_STANDALONE
+        android_activity_t *act = afr_top_activity(rt);
+        if (act && act->vm) {
+            v->surface_created_sent = 1;
+            v->surface_last_w = v->w;
+            v->surface_last_h = v->h;
+            (void)art_vm_dispatch_surface_created(act->vm, v->surface_holder_obj, cb_obj);
+            art_vm_clear_exception(act->vm);
+            (void)art_vm_dispatch_surface_changed(act->vm, v->surface_holder_obj, cb_obj,
+                                                  1 /* RGBA_8888 */, v->w, v->h);
+            art_vm_clear_exception(act->vm);
+        }
+#endif
+    }
+}
+
+static void br_surface_remove_callback(void *ud, void *view_peer, art_object_t *cb_obj) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v || !cb_obj) return;
+    for (size_t i = 0; i < v->surface_callback_count; i++) {
+        if (v->surface_callbacks[i] == cb_obj) {
+            for (size_t j = i + 1; j < v->surface_callback_count; j++) {
+                v->surface_callbacks[j - 1] = v->surface_callbacks[j];
+            }
+            v->surface_callback_count--;
+            break;
+        }
+    }
+}
+
+static void br_surface_get_size(void *ud, void *view_peer, int *out_w, int *out_h) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    int w = 0, h = 0;
+    if (v && v->w > 0 && v->h > 0) {
+        w = v->w;
+        h = v->h;
+    } else if (v && v->surface_initialized && v->surface_buf.width > 0 && v->surface_buf.height > 0) {
+        w = v->surface_buf.width;
+        h = v->surface_buf.height;
+    } else if (rt) {
+        canvas_rect_t vp;
+        aui_activity_viewport(rt, &vp);
+        w = vp.w;
+        h = vp.h;
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+static void *br_surface_lock_canvas(void *ud, void *view_peer,
+                                    int has_dirty, int l, int t, int r, int b) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v) return NULL;
+    if (v->w <= 0 || v->h <= 0) {
+        canvas_rect_t vp;
+        aui_activity_viewport(rt, &vp);
+        if (vp.w > 0 && vp.h > 0) {
+            v->w = vp.w;
+            v->h = vp.h;
+        }
+    }
+    return asurface_lock_canvas(v, has_dirty, l, t, r, b);
+}
+
+static void br_surface_unlock_canvas_and_post(void *ud, void *view_peer, void *canvas_peer) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    asurface_unlock_canvas_and_post(v, (android_canvas_ctx_t *)canvas_peer);
+    if (rt) {
+        rt->canvas.dirty = 1;
+    }
+}
+
+static void br_view_invalidate(void *ud, void *view_peer) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (v) v->needs_draw = 1;
+    if (rt) rt->canvas.dirty = 1;
+}
+
+static void br_view_get_size(void *ud, void *view_peer, int *out_w, int *out_h) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    int w = 0, h = 0;
+    if (v) {
+        w = v->w > 0 ? v->w : v->measured_w;
+        h = v->h > 0 ? v->h : v->measured_h;
+        if ((w <= 0 || h <= 0) && v->kind == AVIEW_SURFACE_VIEW && rt) {
+            canvas_rect_t vp;
+            aui_activity_viewport(rt, &vp);
+            w = vp.w;
+            h = vp.h;
+        }
+    }
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
+static void br_view_set_on_touch_listener(void *ud, void *view_peer,
+                                          art_object_t *listener_obj, art_object_t *view_obj) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v) return;
+    v->touch_listener_obj = listener_obj;
+    v->touch_view_obj = view_obj ? view_obj : v->java_view_obj;
+}
+
+static void br_view_set_on_key_listener(void *ud, void *view_peer,
+                                        art_object_t *listener_obj, art_object_t *view_obj) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v) return;
+    v->key_listener_obj = listener_obj;
+    v->key_view_obj = view_obj ? view_obj : v->java_view_obj;
+}
+
+static void br_view_set_image_bitmap(void *ud, void *view_peer, void *bitmap_peer) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v) return;
+    v->image_bitmap = (android_bitmap_t *)bitmap_peer;
+    if (rt) rt->canvas.dirty = 1;
+}
+
+static void *br_bitmap_create(void *ud, int w, int h, int config) {
+    (void)ud;
+    return abitmap_create(w, h, config);
+}
+
+static void *br_bitmap_decode_bytes(void *ud, const uint8_t *data, size_t len, int sample_size) {
+    (void)ud;
+    return abitmap_decode_bytes(data, len, sample_size);
+}
+
+static void *br_bitmap_decode_resource(void *ud, int32_t res_id, int sample_size) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+#ifndef BB10_FRAMEWORK_STANDALONE
+    android_activity_t *act = afr_top_activity(rt);
+    if (!act || !act->apk) return NULL;
+    if (!act->resources) {
+        act->resources = apk_open_resources(act->apk);
+    }
+    if (!act->resources) return NULL;
+    const char *path = apk_resources_get_string(act->resources, (uint32_t)res_id);
+    if (!path || !*path) return NULL;
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    if (apk_read_entry(act->apk, path, &buf, &len) != 0 || !buf) {
+        return NULL;
+    }
+    android_bitmap_t *bmp = abitmap_decode_bytes(buf, len, sample_size);
+    free(buf);
+    return bmp;
+#else
+    (void)rt; (void)res_id; (void)sample_size;
+    return NULL;
+#endif
+}
+
+static void *br_bitmap_copy(void *ud, void *bmp, int is_mutable) {
+    (void)ud;
+    return abitmap_copy((const android_bitmap_t *)bmp, is_mutable);
+}
+
+static void br_bitmap_recycle(void *ud, void *bmp) {
+    (void)ud;
+    abitmap_recycle((android_bitmap_t *)bmp);
+}
+
+static int br_bitmap_get_width(void *ud, void *bmp) {
+    (void)ud;
+    return abitmap_get_width((const android_bitmap_t *)bmp);
+}
+
+static int br_bitmap_get_height(void *ud, void *bmp) {
+    (void)ud;
+    return abitmap_get_height((const android_bitmap_t *)bmp);
+}
+
+static uint32_t br_bitmap_get_pixel(void *ud, void *bmp, int x, int y) {
+    (void)ud;
+    return abitmap_get_pixel((const android_bitmap_t *)bmp, x, y);
+}
+
+static void br_bitmap_set_pixel(void *ud, void *bmp, int x, int y, uint32_t argb) {
+    (void)ud;
+    abitmap_set_pixel((android_bitmap_t *)bmp, x, y, argb);
+}
+
+static void br_bitmap_get_pixels(void *ud, void *bmp, int32_t *dst, int offset, int stride,
+                                 int x, int y, int w, int h) {
+    (void)ud;
+    abitmap_get_pixels((const android_bitmap_t *)bmp, dst, offset, stride, x, y, w, h);
+}
+
+static void br_bitmap_set_pixels(void *ud, void *bmp, const int32_t *src, int offset, int stride,
+                                 int x, int y, int w, int h) {
+    (void)ud;
+    abitmap_set_pixels((android_bitmap_t *)bmp, src, offset, stride, x, y, w, h);
+}
+
+static void br_bitmap_erase_color(void *ud, void *bmp, uint32_t argb) {
+    (void)ud;
+    abitmap_erase_color((android_bitmap_t *)bmp, argb);
+}
+
+static void *br_canvas_create_for_bitmap(void *ud, void *bmp) {
+    (void)ud;
+    return acanvas_create_for_bitmap((android_bitmap_t *)bmp);
+}
+
+static void br_canvas_set_bitmap(void *ud, void *cnv, void *bmp) {
+    (void)ud;
+    acanvas_set_bitmap((android_canvas_ctx_t *)cnv, (android_bitmap_t *)bmp);
+}
+
+static void br_canvas_destroy_peer(void *ud, void *cnv) {
+    (void)ud;
+    acanvas_destroy((android_canvas_ctx_t *)cnv);
+}
+
+static int br_canvas_get_width(void *ud, void *cnv) {
+    (void)ud;
+    return acanvas_get_width((const android_canvas_ctx_t *)cnv);
+}
+
+static int br_canvas_get_height(void *ud, void *cnv) {
+    (void)ud;
+    return acanvas_get_height((const android_canvas_ctx_t *)cnv);
+}
+
+static int br_canvas_save(void *ud, void *cnv) {
+    (void)ud;
+    return acanvas_save((android_canvas_ctx_t *)cnv);
+}
+
+static void br_canvas_restore(void *ud, void *cnv) {
+    (void)ud;
+    acanvas_restore((android_canvas_ctx_t *)cnv);
+}
+
+static void br_canvas_restore_to_count(void *ud, void *cnv, int count) {
+    (void)ud;
+    acanvas_restore_to_count((android_canvas_ctx_t *)cnv, count);
+}
+
+static int br_canvas_get_save_count(void *ud, void *cnv) {
+    (void)ud;
+    return acanvas_get_save_count((const android_canvas_ctx_t *)cnv);
+}
+
+static void br_canvas_translate(void *ud, void *cnv, float dx, float dy) {
+    (void)ud;
+    acanvas_translate((android_canvas_ctx_t *)cnv, dx, dy);
+}
+
+static void br_canvas_scale(void *ud, void *cnv, float sx, float sy, float px, float py) {
+    (void)ud;
+    acanvas_scale((android_canvas_ctx_t *)cnv, sx, sy, px, py);
+}
+
+static void br_canvas_rotate(void *ud, void *cnv, float deg, float px, float py) {
+    (void)ud;
+    acanvas_rotate((android_canvas_ctx_t *)cnv, deg, px, py);
+}
+
+static int br_canvas_clip_rect(void *ud, void *cnv, float l, float t, float r, float b) {
+    (void)ud;
+    return acanvas_clip_rect((android_canvas_ctx_t *)cnv, l, t, r, b);
+}
+
+static int br_canvas_get_clip_bounds(void *ud, void *cnv, int *l, int *t, int *r, int *b) {
+    (void)ud;
+    return acanvas_get_clip_bounds((const android_canvas_ctx_t *)cnv, l, t, r, b);
+}
+
+static void br_canvas_draw_color(void *ud, void *cnv, uint32_t argb, int mode) {
+    (void)ud;
+    acanvas_draw_color((android_canvas_ctx_t *)cnv, argb, mode);
+}
+
+static void br_canvas_draw_rect(void *ud, void *cnv, float l, float t, float r, float b,
+                                const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_rect((android_canvas_ctx_t *)cnv, l, t, r, b, p);
+}
+
+static void br_canvas_draw_round_rect(void *ud, void *cnv, float l, float t, float r, float b,
+                                      float rx, float ry, const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_round_rect((android_canvas_ctx_t *)cnv, l, t, r, b, rx, ry, p);
+}
+
+static void br_canvas_draw_line(void *ud, void *cnv, float x0, float y0, float x1, float y1,
+                                const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_line((android_canvas_ctx_t *)cnv, x0, y0, x1, y1, p);
+}
+
+static void br_canvas_draw_circle(void *ud, void *cnv, float cx, float cy, float rad,
+                                  const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_circle((android_canvas_ctx_t *)cnv, cx, cy, rad, p);
+}
+
+static void br_canvas_draw_oval(void *ud, void *cnv, float l, float t, float r, float b,
+                                const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_oval((android_canvas_ctx_t *)cnv, l, t, r, b, p);
+}
+
+static void br_canvas_draw_arc(void *ud, void *cnv, float l, float t, float r, float b,
+                               float start_deg, float sweep_deg, int use_center,
+                               const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_arc((android_canvas_ctx_t *)cnv, l, t, r, b, start_deg, sweep_deg, use_center, p);
+}
+
+static void br_canvas_draw_path(void *ud, void *cnv, const art_path_cmd_t *cmds, size_t n,
+                                const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_path((android_canvas_ctx_t *)cnv, cmds, n, p);
+}
+
+static void br_canvas_draw_text(void *ud, void *cnv, const char *utf8, size_t len,
+                                float x, float y, const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_text((android_canvas_ctx_t *)cnv, utf8, len, x, y, p);
+}
+
+static void br_canvas_draw_bitmap(void *ud, void *cnv, void *bmp, int has_src,
+                                  int sl, int st, int sr, int sb,
+                                  float dl, float dt, float dr, float db,
+                                  const art_paint_state_t *p) {
+    (void)ud;
+    acanvas_draw_bitmap((android_canvas_ctx_t *)cnv, (const android_bitmap_t *)bmp,
+                        has_src, sl, st, sr, sb, dl, dt, dr, db, p);
+}
+
+static float br_paint_measure_text(void *ud, const art_paint_state_t *p,
+                                   const char *utf8, size_t len) {
+    (void)ud;
+    return apaint_measure_text(p, utf8, len);
+}
+
+static int br_paint_get_text_widths(void *ud, const art_paint_state_t *p,
+                                    const char *utf8, size_t len, float *widths, int max_w) {
+    (void)ud;
+    return apaint_get_text_widths(p, utf8, len, widths, max_w);
+}
+
+static void br_paint_get_text_bounds(void *ud, const art_paint_state_t *p,
+                                     const char *utf8, size_t len,
+                                     int *l, int *t, int *r, int *b) {
+    (void)ud;
+    apaint_get_text_bounds(p, utf8, len, l, t, r, b);
+}
+
+static void br_paint_get_font_metrics(void *ud, const art_paint_state_t *p,
+                                      art_font_metrics_t *out_fm) {
+    (void)ud;
+    apaint_get_font_metrics(p, out_fm);
+}
+
+static int br_paint_break_text(void *ud, const art_paint_state_t *p,
+                               const char *utf8, size_t len, float max_w, float *out_w) {
+    (void)ud;
+    return apaint_break_text(p, utf8, len, max_w, out_w);
+}
+#endif /* ART_BRIDGE_HAS_CANVAS_V2 */
+
 void afr_init_art_bridge(android_runtime_t *rt) {
     if (!rt) return;
     memset(&rt->art_bridge, 0, sizeof(rt->art_bridge));
@@ -834,6 +1340,59 @@ void afr_init_art_bridge(android_runtime_t *rt) {
     rt->art_bridge.view_set_text_watcher     = br_view_set_text_watcher;
     rt->art_bridge.view_set_on_click_method  = br_view_set_on_click_method;
     rt->art_bridge.activity_get_display_size = br_activity_get_display_size;
+#ifdef ART_BRIDGE_HAS_CANVAS_V2
+    rt->art_bridge.surface_add_callback           = br_surface_add_callback;
+    rt->art_bridge.surface_remove_callback        = br_surface_remove_callback;
+    rt->art_bridge.surface_get_size               = br_surface_get_size;
+    rt->art_bridge.surface_lock_canvas            = br_surface_lock_canvas;
+    rt->art_bridge.surface_unlock_canvas_and_post = br_surface_unlock_canvas_and_post;
+    rt->art_bridge.view_invalidate                = br_view_invalidate;
+    rt->art_bridge.view_get_size                  = br_view_get_size;
+    rt->art_bridge.view_set_on_touch_listener     = br_view_set_on_touch_listener;
+    rt->art_bridge.view_set_on_key_listener       = br_view_set_on_key_listener;
+    rt->art_bridge.view_set_image_bitmap          = br_view_set_image_bitmap;
+    rt->art_bridge.bitmap_create                  = br_bitmap_create;
+    rt->art_bridge.bitmap_decode_bytes            = br_bitmap_decode_bytes;
+    rt->art_bridge.bitmap_decode_resource         = br_bitmap_decode_resource;
+    rt->art_bridge.bitmap_copy                    = br_bitmap_copy;
+    rt->art_bridge.bitmap_recycle                 = br_bitmap_recycle;
+    rt->art_bridge.bitmap_get_width               = br_bitmap_get_width;
+    rt->art_bridge.bitmap_get_height              = br_bitmap_get_height;
+    rt->art_bridge.bitmap_get_pixel               = br_bitmap_get_pixel;
+    rt->art_bridge.bitmap_set_pixel               = br_bitmap_set_pixel;
+    rt->art_bridge.bitmap_get_pixels              = br_bitmap_get_pixels;
+    rt->art_bridge.bitmap_set_pixels              = br_bitmap_set_pixels;
+    rt->art_bridge.bitmap_erase_color             = br_bitmap_erase_color;
+    rt->art_bridge.canvas_create_for_bitmap       = br_canvas_create_for_bitmap;
+    rt->art_bridge.canvas_set_bitmap              = br_canvas_set_bitmap;
+    rt->art_bridge.canvas_destroy_peer            = br_canvas_destroy_peer;
+    rt->art_bridge.canvas_get_width               = br_canvas_get_width;
+    rt->art_bridge.canvas_get_height              = br_canvas_get_height;
+    rt->art_bridge.canvas_save                    = br_canvas_save;
+    rt->art_bridge.canvas_restore                 = br_canvas_restore;
+    rt->art_bridge.canvas_restore_to_count        = br_canvas_restore_to_count;
+    rt->art_bridge.canvas_get_save_count          = br_canvas_get_save_count;
+    rt->art_bridge.canvas_translate               = br_canvas_translate;
+    rt->art_bridge.canvas_scale                   = br_canvas_scale;
+    rt->art_bridge.canvas_rotate                  = br_canvas_rotate;
+    rt->art_bridge.canvas_clip_rect               = br_canvas_clip_rect;
+    rt->art_bridge.canvas_get_clip_bounds         = br_canvas_get_clip_bounds;
+    rt->art_bridge.canvas_draw_color              = br_canvas_draw_color;
+    rt->art_bridge.canvas_draw_rect               = br_canvas_draw_rect;
+    rt->art_bridge.canvas_draw_round_rect         = br_canvas_draw_round_rect;
+    rt->art_bridge.canvas_draw_line               = br_canvas_draw_line;
+    rt->art_bridge.canvas_draw_circle             = br_canvas_draw_circle;
+    rt->art_bridge.canvas_draw_oval               = br_canvas_draw_oval;
+    rt->art_bridge.canvas_draw_arc                = br_canvas_draw_arc;
+    rt->art_bridge.canvas_draw_path               = br_canvas_draw_path;
+    rt->art_bridge.canvas_draw_text               = br_canvas_draw_text;
+    rt->art_bridge.canvas_draw_bitmap             = br_canvas_draw_bitmap;
+    rt->art_bridge.paint_measure_text             = br_paint_measure_text;
+    rt->art_bridge.paint_get_text_widths          = br_paint_get_text_widths;
+    rt->art_bridge.paint_get_text_bounds          = br_paint_get_text_bounds;
+    rt->art_bridge.paint_get_font_metrics         = br_paint_get_font_metrics;
+    rt->art_bridge.paint_break_text               = br_paint_break_text;
+#endif
 }
 
 /* =========================================================================
@@ -844,6 +1403,7 @@ static int pkg_priority(const char *pkg) {
     if (!pkg) return 100;
     if (strcmp(pkg, "com.bb10.android7.demo") == 0) return 0;
     if (strcmp(pkg, "com.bb10.android7.notes") == 0) return 1;
+    if (str_contains_ci(pkg, "facebook.lite")) return 2;
     if (str_contains_ci(pkg, "facebook")) return 5;
     if (str_contains_ci(pkg, "instagram")) return 6;
     return 10;
@@ -868,6 +1428,7 @@ static int catalog_has_package(const android_runtime_t *rt, const char *pkg_name
     return 0;
 }
 
+#ifndef BB10_FRAMEWORK_STANDALONE
 static void format_abi_summary(int so_arm, int so_x86, int so_arm64,
                                char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
@@ -887,7 +1448,6 @@ static void format_abi_summary(int so_arm, int so_x86, int so_arm64,
     }
 }
 
-#ifndef BB10_FRAMEWORK_STANDALONE
 static void inspect_apk_binary_stats(const apk_archive_t *apk,
                                      int *out_dex,
                                      int *out_arm,
@@ -958,8 +1518,8 @@ static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
         apk_close(apk);
 #else
         (void)err;
-        snprintf(man.package_name, sizeof(man.package_name), "apk.%s", ent->d_name);
-        snprintf(man.app_label, sizeof(man.app_label), "%s", ent->d_name);
+        snprintf(man.package_name, sizeof(man.package_name), "apk.%.240s", ent->d_name);
+        snprintf(man.app_label, sizeof(man.app_label), "%.127s", ent->d_name);
         man.target_sdk_version = 25;
         man.min_sdk_version = 24;
 #endif
@@ -1346,6 +1906,8 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
         canvas_rect_t vp;
         aui_activity_viewport(rt, &vp);
         aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+        afr_sync_activity_surfaces(rt, act);
+        afr_pump_view_draws(rt, act);
         android_runtime_log(rt, "[ActivityMgr] %s running (DEX=%zu classes=%zu)",
                             act->package_name, art_vm_dex_count(vm), art_vm_class_count(vm));
     } else {
@@ -1602,6 +2164,68 @@ static void update_autohide_on_scroll(android_runtime_t *rt, int delta_scroll, i
     }
 }
 
+static void afr_dispatch_motion_event(android_runtime_t *rt, android_activity_t *act,
+                                      android_view_t *v, int action, int screen_x, int screen_y) {
+#if !defined(BB10_FRAMEWORK_STANDALONE) && defined(ART_BRIDGE_HAS_CANVAS_V2)
+    if (!rt || !act || !act->vm || !v) return;
+    art_object_t *jview = v->touch_view_obj ? v->touch_view_obj : v->java_view_obj;
+    if (!jview && !v->touch_listener_obj) return;
+    float lx = (float)(screen_x - v->x);
+    float ly = (float)(screen_y - v->y);
+    int64_t time_ms = (int64_t)rt->frame * 16;
+    (void)art_vm_dispatch_touch(act->vm, jview, v->touch_listener_obj, action, lx, ly, time_ms);
+    art_vm_clear_exception(act->vm);
+#else
+    (void)rt; (void)act; (void)v; (void)action; (void)screen_x; (void)screen_y;
+#endif
+}
+
+static int qnx_sym_to_android_keycode(int sym, int *out_unicode) {
+    int uni = 0;
+    if (sym >= 'a' && sym <= 'z') {
+        uni = sym;
+        if (out_unicode) *out_unicode = uni;
+        return 29 + (sym - 'a'); /* KEYCODE_A..Z */
+    }
+    if (sym >= 'A' && sym <= 'Z') {
+        uni = sym;
+        if (out_unicode) *out_unicode = uni;
+        return 29 + (sym - 'A');
+    }
+    if (sym >= '0' && sym <= '9') {
+        uni = sym;
+        if (out_unicode) *out_unicode = uni;
+        return 7 + (sym - '0'); /* KEYCODE_0..9 */
+    }
+    if (sym == '\r' || sym == '\n' || sym == 0xF00D || sym == 0xFF0D) {
+        if (out_unicode) *out_unicode = '\n';
+        return 66; /* KEYCODE_ENTER */
+    }
+    if (sym == 0x08 || sym == 0x7F || sym == 0xF008 || sym == 0xFF08) {
+        if (out_unicode) *out_unicode = 0;
+        return 67; /* KEYCODE_DEL */
+    }
+    if (sym == ' ') {
+        if (out_unicode) *out_unicode = ' ';
+        return 62; /* KEYCODE_SPACE */
+    }
+    if (sym == '.') { if (out_unicode) *out_unicode = '.'; return 56; }
+    if (sym == ',') { if (out_unicode) *out_unicode = ','; return 55; }
+    if (sym == '@') { if (out_unicode) *out_unicode = '@'; return 77; }
+    if (sym == '-') { if (out_unicode) *out_unicode = '-'; return 69; }
+    if (sym == '/') { if (out_unicode) *out_unicode = '/'; return 76; }
+    if (sym == 0xF051 || sym == 0xFF51) { if (out_unicode) *out_unicode = 0; return 21; /* DPAD_LEFT */ }
+    if (sym == 0xF052 || sym == 0xFF52) { if (out_unicode) *out_unicode = 0; return 19; /* DPAD_UP */ }
+    if (sym == 0xF053 || sym == 0xFF53) { if (out_unicode) *out_unicode = 0; return 22; /* DPAD_RIGHT */ }
+    if (sym == 0xF054 || sym == 0xFF54) { if (out_unicode) *out_unicode = 0; return 20; /* DPAD_DOWN */ }
+    if (sym >= 0x20 && sym <= 0x7E) {
+        if (out_unicode) *out_unicode = sym;
+        return 0;
+    }
+    if (out_unicode) *out_unicode = 0;
+    return 0;
+}
+
 static int normalize_touch_type(int type) {
     if (type == 100) return ANDROID_TOUCH_DOWN;
     if (type == 101) return ANDROID_TOUCH_MOVE;
@@ -1648,12 +2272,17 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
                 aui_activity_viewport(rt, &vp);
                 aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
                 android_view_t *hit = aview_hit_test(act->root_view, x, y);
+                act->touch_target_view = hit;
                 if (hit && (hit->kind == AVIEW_BUTTON || hit->kind == AVIEW_RADIO_BUTTON ||
                             hit->kind == AVIEW_CHECK_BOX || hit->kind == AVIEW_SWITCH ||
                             hit->click_listener_obj || hit->native_on_click ||
                             hit->on_click_method[0])) {
                     hit->pressed = 1;
                     act->pressed_view = hit;
+                }
+                if (hit && (hit->kind == AVIEW_SURFACE_VIEW || hit->touch_listener_obj ||
+                            hit->java_view_obj)) {
+                    afr_dispatch_motion_event(rt, act, hit, 0 /* ACTION_DOWN */, x, y);
                 }
             }
         }
@@ -1666,6 +2295,17 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         rt->touch_last_y = y;
 
         if (rt->drawer_mode != ADRAWER_NONE) return;
+
+        /* SurfaceView / custom OnTouchListener owns raw touch stream (including drags) */
+        if (rt->screen_mode == ASCREEN_ACTIVITY) {
+            android_activity_t *act = afr_top_activity(rt);
+            if (act && act->touch_target_view &&
+                (act->touch_target_view->kind == AVIEW_SURFACE_VIEW ||
+                 act->touch_target_view->touch_listener_obj)) {
+                afr_dispatch_motion_event(rt, act, act->touch_target_view, 2 /* ACTION_MOVE */, x, y);
+                return;
+            }
+        }
 
         if (abs(dx) > drag_thresh || abs(dy) > drag_thresh) {
             rt->touch_dragged = 1;
@@ -1733,9 +2373,17 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         rt->drawer_pressed_item = -1;
 
         android_activity_t *act = afr_top_activity(rt);
+        android_view_t *touch_tgt = act ? act->touch_target_view : NULL;
+        if (act) act->touch_target_view = NULL;
         if (act && act->pressed_view) {
             act->pressed_view->pressed = 0;
             act->pressed_view = NULL;
+        }
+
+        if (rt->screen_mode == ASCREEN_ACTIVITY && act && touch_tgt &&
+            (touch_tgt->kind == AVIEW_SURFACE_VIEW || touch_tgt->touch_listener_obj ||
+             touch_tgt->java_view_obj)) {
+            afr_dispatch_motion_event(rt, act, touch_tgt, 1 /* ACTION_UP */, x, y);
         }
 
         if (was_drag) return;
@@ -1865,6 +2513,28 @@ int android_runtime_on_key(android_runtime_t *rt, int flags, int sym) {
             }
             if (rc > 0) return 1;
         }
+#if !defined(BB10_FRAMEWORK_STANDALONE) && defined(ART_BRIDGE_HAS_CANVAS_V2)
+        if (act && act->vm && !act->compat.is_compat_inspector) {
+            int unicode = 0;
+            int keycode = qnx_sym_to_android_keycode(sym, &unicode);
+            if (keycode > 0 || unicode > 0) {
+                int action = is_down ? 0 /* ACTION_DOWN */ : 1 /* ACTION_UP */;
+                android_view_t *target_v = act->focused_view ? act->focused_view : act->root_view;
+                art_object_t *view_obj = NULL;
+                art_object_t *key_lst = NULL;
+                if (target_v) {
+                    view_obj = target_v->key_view_obj ? target_v->key_view_obj : target_v->java_view_obj;
+                    key_lst = target_v->key_listener_obj;
+                }
+                int handled = art_vm_dispatch_key(act->vm, act->java_activity, view_obj, key_lst,
+                                                  action, keycode, unicode);
+                art_vm_clear_exception(act->vm);
+                if (handled > 0) return 1;
+            }
+        }
+#else
+        (void)qnx_sym_to_android_keycode;
+#endif
     }
     return 0;
 }
@@ -1948,6 +2618,13 @@ int android_runtime_resize(android_runtime_t *rt, int width, int height) {
     rt->width = width;
     rt->height = height;
     rt->ui_scale = (width >= 1200) ? 2 : 1;
+    android_activity_t *act = afr_top_activity(rt);
+    if (act && !act->compat.is_compat_inspector && act->root_view) {
+        canvas_rect_t vp;
+        aui_activity_viewport(rt, &vp);
+        aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+        afr_sync_activity_surfaces(rt, act);
+    }
     return 0;
 }
 
@@ -1955,6 +2632,23 @@ void android_runtime_tick_and_render(android_runtime_t *rt) {
     if (!rt) return;
 
     (void)afr_looper_pump(&rt->looper, (uint64_t)rt->frame);
+
+    if (rt->screen_mode == ASCREEN_ACTIVITY) {
+        android_activity_t *act = afr_top_activity(rt);
+        if (act && !act->compat.is_compat_inspector && act->root_view) {
+            canvas_rect_t vp;
+            aui_activity_viewport(rt, &vp);
+            aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+            afr_sync_activity_surfaces(rt, act);
+#if !defined(BB10_FRAMEWORK_STANDALONE) && defined(ART_BRIDGE_HAS_CANVAS_V2)
+            if (act->vm) {
+                (void)art_vm_tick(act->vm);
+                art_vm_clear_exception(act->vm);
+            }
+#endif
+            afr_pump_view_draws(rt, act);
+        }
+    }
 
     if (rt->toast.active && rt->frame >= rt->toast.expire_frame) {
         rt->toast.active = 0;

@@ -48,7 +48,9 @@ static android_view_kind_t view_kind_for_tag(const char *tag) {
     if (strstr(s, "ProgressBar") || strstr(s, "SeekBar")) return AVIEW_PROGRESS_BAR;
     if (strcmp(s, "Space") == 0) return AVIEW_SPACE;
     if (strstr(s, "WebView")) return AVIEW_WEB_VIEW;
-    if (strstr(s, "SurfaceView") || strstr(s, "TextureView")) return AVIEW_SURFACE_VIEW;
+    if (strstr(s, "SurfaceView") || strstr(s, "TextureView") || strstr(s, "RendererView")) {
+        return AVIEW_SURFACE_VIEW;
+    }
     return AVIEW_BASE;
 }
 
@@ -155,6 +157,25 @@ static android_view_t *inflate_node_rec(android_runtime_t *rt,
             if (v->on_click_method[0]) {
                 art_obj_set_field(jobj, "__onClickMethod",
                                   art_val_obj(art_vm_new_string(vm, v->on_click_method)));
+            }
+            if (v->kind != AVIEW_SURFACE_VIEW &&
+                art_obj_is_instance_of(vm, jobj, "android.view.SurfaceView")) {
+                v->kind = AVIEW_SURFACE_VIEW;
+            }
+            /* Run custom View constructor if declared in app DEX */
+            if (strchr(node->tag, '.') != NULL && art_vm_has_class(vm, jcls)) {
+                art_value_t cargs2[2] = { art_val_obj(activity_obj), art_val_obj(NULL) };
+                art_value_t cret = art_val_void();
+                if (art_vm_call_method(vm, jobj, "<init>",
+                                       "(Landroid/content/Context;Landroid/util/AttributeSet;)V",
+                                       cargs2, 2, &cret) != 0) {
+                    art_vm_clear_exception(vm);
+                    art_value_t carg1 = art_val_obj(activity_obj);
+                    (void)art_vm_call_method(vm, jobj, "<init>",
+                                             "(Landroid/content/Context;)V",
+                                             &carg1, 1, &cret);
+                    art_vm_clear_exception(vm);
+                }
             }
         }
     }

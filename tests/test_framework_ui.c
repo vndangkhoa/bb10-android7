@@ -461,6 +461,200 @@ static void test_table_layout_weights_and_compound_widgets(void) {
     printf("[PASS] test_table_layout_weights_and_compound_widgets\n");
 }
 
+static void test_surface_canvas_bitmap_png_jpeg_and_motion(void) {
+    /* 1. Bitmap creation, pixel ops, bulk getPixels/setPixels, copy, eraseColor */
+    android_bitmap_t *bmp = abitmap_create(32, 32, 5 /* ARGB_8888 */);
+    assert(bmp != NULL);
+    assert(abitmap_get_width(bmp) == 32 && abitmap_get_height(bmp) == 32);
+    abitmap_erase_color(bmp, 0xFF1877F2u);
+    assert(abitmap_get_pixel(bmp, 0, 0) == 0xFF1877F2u);
+    abitmap_set_pixel(bmp, 5, 6, 0x8000FF00u);
+    assert(abitmap_get_pixel(bmp, 5, 6) == 0x8000FF00u);
+
+    int32_t pix_row[4] = { (int32_t)0xFFFF0000u, (int32_t)0xFF00FF00u,
+                           (int32_t)0xFF0000FFu, (int32_t)0xFFFFFFFFu };
+    abitmap_set_pixels(bmp, pix_row, 0, 4, 10, 10, 4, 1);
+    int32_t pix_out[4] = {0};
+    abitmap_get_pixels(bmp, pix_out, 0, 4, 10, 10, 4, 1);
+    assert((uint32_t)pix_out[0] == 0xFFFF0000u && (uint32_t)pix_out[2] == 0xFF0000FFu);
+
+    android_bitmap_t *bmp_copy = abitmap_copy(bmp, 1);
+    assert(bmp_copy != NULL);
+    assert(abitmap_get_pixel(bmp_copy, 10, 10) == 0xFFFF0000u);
+
+    /* 2. Round-trip PNG write -> PNG decode (zlib) into Bitmap */
+    assert(canvas_write_png(abitmap_get_canvas(bmp), "/tmp/bb10_test_roundtrip.png") == 0);
+    FILE *fp = fopen("/tmp/bb10_test_roundtrip.png", "rb");
+    assert(fp != NULL);
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    assert(fsz > 32);
+    uint8_t *png_bytes = (uint8_t *)malloc((size_t)fsz);
+    assert(png_bytes != NULL);
+    assert(fread(png_bytes, 1, (size_t)fsz, fp) == (size_t)fsz);
+    fclose(fp);
+
+    android_bitmap_t *decoded_png = abitmap_decode_bytes(png_bytes, (size_t)fsz, 1);
+    assert(decoded_png != NULL);
+    assert(abitmap_get_width(decoded_png) == 32 && abitmap_get_height(decoded_png) == 32);
+    assert(abitmap_get_pixel(decoded_png, 0, 0) == 0xFF1877F2u);
+    assert(abitmap_get_pixel(decoded_png, 10, 10) == 0xFFFF0000u);
+    assert(abitmap_get_pixel(decoded_png, 5, 6) == 0x8000FF00u);
+
+    /* Downsampled decode (inSampleSize=2 -> 16x16) */
+    android_bitmap_t *half_png = abitmap_decode_bytes(png_bytes, (size_t)fsz, 2);
+    assert(half_png != NULL);
+    assert(abitmap_get_width(half_png) == 16 && abitmap_get_height(half_png) == 16);
+    free(png_bytes);
+
+    /* 3. Paint text metrics consistency */
+    art_paint_state_t tp;
+    memset(&tp, 0, sizeof(tp));
+    tp.color = 0xFFFFFFFFu;
+    tp.text_size = 32.0f;
+    tp.style = ART_PAINT_STYLE_FILL;
+    tp.text_align = ART_PAINT_ALIGN_LEFT;
+    tp.flags = ART_PAINT_FLAG_AA;
+
+    art_font_metrics_t fm;
+    apaint_get_font_metrics(&tp, &fm);
+    assert(fm.ascent < 0.0f && fm.descent > 0.0f && fm.top <= fm.ascent && fm.bottom >= fm.descent);
+    float mw = apaint_measure_text(&tp, "Facebook", 8);
+    assert(mw > 100.0f && mw < 160.0f);
+    float widths[16];
+    int nw = apaint_get_text_widths(&tp, "Facebook", 8, widths, 16);
+    assert(nw == 8 && widths[0] > 10.0f);
+    int bl = 0, bt = 0, br_i = 0, bb = 0;
+    apaint_get_text_bounds(&tp, "Facebook", 8, &bl, &bt, &br_i, &bb);
+    assert(br_i >= (int)mw && bt < 0 && bb > 0);
+    float broken_w = 0.0f;
+    int broken_n = apaint_break_text(&tp, "Facebook Lite", 13, 85.0f, &broken_w);
+    assert(broken_n >= 4 && broken_n <= 6 && broken_w <= 85.0f);
+
+    /* 4. SurfaceView backing buffer, Canvas transforms/clip/shapes/path/text/bitmap + compositing */
+    android_runtime_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.headless = 1;
+    cfg.prefs_dir = "/tmp/bb10_test_prefs";
+    android_runtime_t *rt = android_runtime_create(720, 720, &cfg);
+    assert(rt != NULL);
+
+    android_activity_t *act = afr_push_synthetic_activity(rt, "com.facebook.lite", "Lite");
+    assert(act != NULL);
+    art_framework_bridge_t *br = &rt->art_bridge;
+    void *root = br->view_create(br->user_data, "FrameLayout", NULL);
+    void *sv_peer = br->view_create(br->user_data, "com.facebook.lite.SoftwareRendererView", NULL);
+    android_view_t *sv = (android_view_t *)sv_peer;
+    assert(sv->kind == AVIEW_SURFACE_VIEW);
+    br->view_add_child(br->user_data, root, sv_peer);
+    br->activity_set_content_view(br->user_data, NULL, root);
+
+    /* SurfaceView should fill entire Activity viewport edge-to-edge (no padding border) */
+    canvas_rect_t vp;
+    aui_activity_viewport(rt, &vp);
+    assert(sv->x == vp.x && sv->y == vp.y && sv->w == vp.w && sv->h == vp.h);
+
+    /* Lock canvas, draw complete Android 2D scene, unlock & post */
+    android_canvas_ctx_t *cnv = asurface_lock_canvas(sv, 0, 0, 0, 0, 0);
+    assert(cnv != NULL);
+    assert(acanvas_get_width(cnv) == vp.w && acanvas_get_height(cnv) == vp.h);
+
+    acanvas_draw_color(cnv, 0xFFF0F2F5u, 0);
+    art_paint_state_t p = tp;
+    p.color = 0xFF1877F2u;
+    acanvas_draw_rect(cnv, 0.0f, 0.0f, (float)vp.w, 80.0f, &p);
+
+    /* Save / translate / scale / clip / restore */
+    int sc0 = acanvas_save(cnv);
+    assert(sc0 == 1 && acanvas_get_save_count(cnv) == 2);
+    acanvas_translate(cnv, 20.0f, 100.0f);
+    assert(acanvas_clip_rect(cnv, 0.0f, 0.0f, 300.0f, 200.0f) == 1);
+    p.color = 0xFFFFFFFFu;
+    acanvas_draw_round_rect(cnv, 0.0f, 0.0f, 280.0f, 120.0f, 16.0f, 16.0f, &p);
+    p.color = 0xFF1877F2u;
+    p.style = ART_PAINT_STYLE_STROKE;
+    p.stroke_width = 3.0f;
+    acanvas_draw_oval(cnv, 10.0f, 10.0f, 70.0f, 50.0f, &p);
+    acanvas_draw_arc(cnv, 90.0f, 10.0f, 150.0f, 70.0f, 0.0f, 240.0f, 0, &p);
+    acanvas_restore_to_count(cnv, sc0);
+    assert(acanvas_get_save_count(cnv) == 1);
+
+    /* Path (triangle + quad curve) */
+    art_path_cmd_t cmds[4];
+    memset(cmds, 0, sizeof(cmds));
+    cmds[0].op = ART_PATH_OP_MOVE_TO; cmds[0].x1 = 400.0f; cmds[0].y1 = 120.0f;
+    cmds[1].op = ART_PATH_OP_LINE_TO; cmds[1].x1 = 480.0f; cmds[1].y1 = 200.0f;
+    cmds[2].op = ART_PATH_OP_QUAD_TO; cmds[2].x1 = 400.0f; cmds[2].y1 = 240.0f; cmds[2].x2 = 340.0f; cmds[2].y2 = 200.0f;
+    cmds[3].op = ART_PATH_OP_CLOSE;
+    p.style = ART_PAINT_STYLE_FILL;
+    p.color = 0xFF42B72Au;
+    acanvas_draw_path(cnv, cmds, 4, &p);
+
+    /* Text centered in header + bold */
+    p.color = 0xFFFFFFFFu;
+    p.text_size = 32.0f;
+    p.text_align = ART_PAINT_ALIGN_CENTER;
+    p.flags = ART_PAINT_FLAG_AA | ART_PAINT_FLAG_FAKE_BOLD;
+    acanvas_draw_text(cnv, "facebook", 8, (float)vp.w * 0.5f, 52.0f, &p);
+
+    /* Scaled & rotated bitmap blit */
+    p.color = 0xFFFFFFFFu;
+    acanvas_draw_bitmap(cnv, decoded_png, 0, 0, 0, 0, 0, 40.0f, 260.0f, 136.0f, 356.0f, &p);
+    acanvas_save(cnv);
+    acanvas_rotate(cnv, 90.0f, 240.0f, 308.0f);
+    acanvas_draw_bitmap(cnv, decoded_png, 0, 0, 0, 0, 0, 200.0f, 268.0f, 280.0f, 348.0f, &p);
+    acanvas_restore(cnv);
+
+    asurface_unlock_canvas_and_post(sv, cnv);
+    assert(sv->surface_has_content == 1);
+
+    /* Composite onto main BB10 Cascades framebuffer and verify real pixels */
+    android_runtime_tick_and_render(rt);
+    const canvas_t *fb = android_runtime_get_canvas(rt);
+    /* Top of SurfaceView header must be Facebook Blue (#1877F2) */
+    assert(canvas_get_pixel(fb, vp.x + 10, vp.y + 10) == 0xFF1877F2u);
+    /* Background below header must be #F0F2F5 */
+    assert(canvas_get_pixel(fb, vp.x + 600, vp.y + 300) == 0xFFF0F2F5u);
+    /* Inside filled green path must be #42B72A */
+    assert(canvas_get_pixel(fb, vp.x + 400, vp.y + 185) == 0xFF42B72Au);
+    /* Inside scaled PNG bitmap must be #1877F2 */
+    assert(canvas_get_pixel(fb, vp.x + 44, vp.y + 264) == 0xFF1877F2u);
+    /* BB10 TitleBar and ActionBar chrome still crisp & untouched */
+    assert(canvas_get_pixel(fb, 10, 10) == 0xFF323232u);
+    assert(canvas_get_pixel(fb, 360, 646) == 0xFF0092CCu);
+    assert(canvas_write_png(fb, "/tmp/bb10_test_surfaceview_720.png") == 0);
+
+    /* MotionEvent touch & drag onto SurfaceView preserves touch_target_view cleanly */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, vp.x + 120, vp.y + 200);
+    assert(act->touch_target_view == sv);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_MOVE, vp.x + 120, vp.y + 140);
+    assert(act->touch_target_view == sv);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, vp.x + 120, vp.y + 140);
+    assert(act->touch_target_view == NULL);
+
+#ifdef ART_BRIDGE_HAS_CANVAS_V2
+    /* Verify ART_BRIDGE_HAS_CANVAS_V2 function pointers are populated & callable */
+    assert(br->surface_lock_canvas != NULL);
+    assert(br->surface_unlock_canvas_and_post != NULL);
+    assert(br->canvas_draw_text != NULL);
+    assert(br->bitmap_decode_bytes != NULL);
+    assert(br->paint_measure_text != NULL);
+    int sw = 0, sh = 0;
+    br->surface_get_size(br->user_data, sv_peer, &sw, &sh);
+    assert(sw == vp.w && sh == vp.h);
+#endif
+
+    abitmap_recycle(bmp_copy);
+    assert(abitmap_get_width(bmp_copy) == 0);
+    abitmap_free(bmp_copy);
+    abitmap_free(bmp);
+    abitmap_free(decoded_png);
+    abitmap_free(half_png);
+    android_runtime_destroy(rt);
+    printf("[PASS] test_surface_canvas_bitmap_png_jpeg_and_motion\n");
+}
+
 static int test_file_exists(const char *path) {
     struct stat st;
     return (path && stat(path, &st) == 0 && st.st_size > 0) ? 1 : 0;
@@ -541,8 +735,46 @@ static void test_optional_real_third_party_apks(void) {
         assert(act != NULL);
         assert(act->root_view != NULL);
         assert(act->compat.is_compat_inspector == 0);
+
+        /* Verify real Facebook Lite APK image resources decode via our PNG (indexed+RGBA) & JPEG decoders */
+#ifndef BB10_FRAMEWORK_STANDALONE
+        if (act->apk) {
+            uint8_t *buf = NULL;
+            size_t len = 0;
+            /* Indexed-palette PNG (ct=3) */
+            assert(apk_read_entry(act->apk, "res/drawable-xxhdpi-v4/launcher_icon.png",
+                                  &buf, &len) == 0 && buf != NULL);
+            android_bitmap_t *icon = abitmap_decode_bytes(buf, len, 1);
+            free(buf); buf = NULL; len = 0;
+            assert(icon != NULL && abitmap_get_width(icon) == 144 && abitmap_get_height(icon) == 144);
+            assert(canvas_write_png(abitmap_get_canvas(icon), "/tmp/bb10_test_fblite_icon.png") == 0);
+            abitmap_free(icon);
+
+            /* RGBA 9-patch PNG (ct=6) */
+            assert(apk_read_entry(act->apk, "res/drawable/single_selection_mark.9.png",
+                                  &buf, &len) == 0 && buf != NULL);
+            android_bitmap_t *mark = abitmap_decode_bytes(buf, len, 1);
+            free(buf); buf = NULL; len = 0;
+            assert(mark != NULL && abitmap_get_width(mark) == 117 && abitmap_get_height(mark) == 117);
+            abitmap_free(mark);
+
+            /* Real Facebook Lite Baseline JPEG (res/raw/logo.jpg, 50x50) */
+            assert(apk_read_entry(act->apk, "res/raw/logo.jpg",
+                                  &buf, &len) == 0 && buf != NULL);
+            android_bitmap_t *logo = abitmap_decode_bytes(buf, len, 1);
+            free(buf); buf = NULL; len = 0;
+            assert(logo != NULL && abitmap_get_width(logo) == 50 && abitmap_get_height(logo) == 50);
+            assert(canvas_write_png(abitmap_get_canvas(logo), "/tmp/bb10_test_fblite_logo.png") == 0);
+            /* Verify decoded JPEG is non-blank and has real color variance */
+            uint32_t c0 = abitmap_get_pixel(logo, 2, 2);
+            uint32_t cc = abitmap_get_pixel(logo, 25, 25);
+            assert((c0 & 0xFF000000u) == 0xFF000000u && (cc & 0xFF000000u) == 0xFF000000u);
+            assert(canvas_checksum(abitmap_get_canvas(logo)) != 0);
+            abitmap_free(logo);
+        }
+#endif
         android_runtime_destroy(rt);
-        printf("[PASS] real Facebook Lite APK: facebook-lite.apk (inflated clientmain_activity + SoftwareRendererView)\n");
+        printf("[PASS] real Facebook Lite APK: facebook-lite.apk (inflated + indexed PNG + RGBA PNG + JPEG logo.jpg decoded!)\n");
     }
 }
 
@@ -551,6 +783,7 @@ int main(void) {
     test_prefs_looper_and_m5();
     test_views_launcher_keyboard_and_backstack();
     test_table_layout_weights_and_compound_widgets();
+    test_surface_canvas_bitmap_png_jpeg_and_motion();
     test_optional_real_third_party_apks();
     printf("ALL FRAMEWORK UI TESTS PASSED\n");
     return 0;
