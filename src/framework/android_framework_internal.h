@@ -229,7 +229,9 @@ typedef struct {
     int32_t min_sdk;
     int32_t target_sdk;
     int dex_count;
+    size_t total_classes;
     size_t loaded_classes;
+    uint32_t instructions_executed;
     int permission_count;
     int so_count_arm;
     int so_count_x86;
@@ -237,7 +239,7 @@ typedef struct {
     char abi_summary[96];
     char launch_stage[64];
     char runtime_error[512];
-    char missing_details[512];
+    char missing_details[768];
     int scroll_y;
 } android_compat_info_t;
 
