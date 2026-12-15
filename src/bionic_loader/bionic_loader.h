@@ -89,7 +89,7 @@ const char *bionic_loaded_name(size_t index);
 /* --- Host/Offline ELF Inspection API (portable across x86_64 and ARM/x86) --- */
 
 typedef struct {
-    char name[128];
+    char name[96];
     uint8_t bind;
     uint8_t type;
     int resolved;
@@ -104,10 +104,13 @@ typedef struct {
     int has_dynamic;
     int has_hash;
     int has_gnu_hash;
+    int has_android_rel;
+    uint32_t android_rel_count;
     size_t needed_count;
-    char needed[16][64];
+    char needed[32][64];
     size_t import_count;
-    bionic_import_sym_t imports[256];
+    size_t total_imports;
+    bionic_import_sym_t imports[512];
     size_t unresolved_required;
     char error[256];
 } bionic_elf_info_t;
@@ -221,7 +224,11 @@ typedef struct {
     int32_t tv_nsec;
 } bionic_timespec32_t;
 
-typedef struct {
+typedef struct
+#if defined(__i386__) || defined(__X86__)
+__attribute__((packed, aligned(4)))
+#endif
+{
     uint64_t st_dev;
     uint8_t  __pad0[4];
     uint32_t __st_ino;
@@ -243,6 +250,39 @@ typedef struct {
 int bionic_stat_path(const char *path, bionic_stat32_t *out);
 int bionic_lstat_path(const char *path, bionic_stat32_t *out);
 int bionic_fstat_fd(int fd, bionic_stat32_t *out);
+int bionic_fstatat_path(int dirfd, const char *path, bionic_stat32_t *out, int flags);
+
+/* Dynamic linker introspection & x86 QNX TLS setup */
+int bionic_dl_iterate_phdr(int (*callback)(void *info, size_t size, void *data), void *data);
+int bionic_dladdr(const void *addr, void *dl_info);
+int bionic_get_ld_library_path(char *buf, size_t buf_sz);
+void bionic_init_x86_tls_gs(void);
+
+/* In-memory Android system property service (__system_property_*) */
+int bionic_set_system_property(const char *key, const char *value);
+int bionic_get_system_property(const char *key, char *value, size_t value_sz);
+const void *bionic_system_property_find(const char *key);
+int bionic_system_property_read(const void *pi, char *name, char *value);
+int bionic_system_property_foreach(void (*cb)(const void *, void *), void *cookie);
+uint32_t bionic_system_property_serial(const void *pi);
+uint32_t bionic_system_property_area_serial(void);
+
+/* Android 32-bit dirent / DIR* translation */
+void *bionic_opendir(const char *path);
+void *bionic_readdir(void *dirp);
+int bionic_readdir_r(void *dirp, void *entry, void **result);
+int bionic_closedir(void *dirp);
+
+/* Android 32-bit signal / statvfs / uname translation */
+int bionic_sigemptyset(void *set);
+int bionic_sigfillset(void *set);
+int bionic_sigaddset(void *set, int signum);
+int bionic_sigaction(int signum, const void *act, void *oldact);
+int bionic_sigprocmask(int how, const void *set, void *oldset);
+int bionic_sigwait(const void *set, int *sig);
+int bionic_statvfs_path(const char *path, void *out);
+int bionic_fstatvfs_fd(int fd, void *out);
+int bionic_uname(void *uts);
 
 #ifdef __cplusplus
 }
