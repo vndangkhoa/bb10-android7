@@ -17,9 +17,12 @@
 
     <action system="true">run_native</action>
     <permission>access_shared</permission>
+    <permission>access_internet</permission>
 
     <env var="LD_LIBRARY_PATH" value="app/native/lib:/usr/lib/qt4/lib"/>
     <asset path="build/qnx-x86/bb10-android7-host" entry="true" type="Qnx/Elf">bb10-android7-host</asset>
     <asset path="dist/libguest_android7_x86.so">assets/libguest_android7.so</asset>
+    <asset path="dist/sample-api25-app.apk">assets/sample-api25-app.apk</asset>
+    <asset path="dist/bb10-notes-api25.apk">assets/bb10-notes-api25.apk</asset>
     <asset path="assets/icon.png">assets/icon.png</asset>
 </qnx>

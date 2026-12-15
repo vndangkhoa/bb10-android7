@@ -1,4 +1,5 @@
 #include "../bionic_loader/bionic_loader.h"
+#include "../framework/android_runtime.h"
 
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
@@ -8,14 +9,27 @@
 #include <screen/screen.h>
 #include <sys/utsname.h>
 
-#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 static FILE *g_log_fp = NULL;
+static android_runtime_t *g_rt = NULL;
+static int g_suppress_sink = 0;
+
+#define BOOT_LOG_CAP 32
+static char g_boot_logs[BOOT_LOG_CAP][256];
+static size_t g_boot_log_count = 0;
+
+static void write_log_raw(const char *line) {
+    if (!line) return;
+    fprintf(stderr, "%s\n", line);
+    if (g_log_fp) {
+        fprintf(g_log_fp, "%s\n", line);
+        fflush(g_log_fp);
+    }
+}
 
 static void log_line(const char *fmt, ...) {
     char buf[1024];
@@ -24,10 +38,21 @@ static void log_line(const char *fmt, ...) {
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
 
-    fprintf(stderr, "%s\n", buf);
-    if (g_log_fp) {
-        fprintf(g_log_fp, "%s\n", buf);
-        fflush(g_log_fp);
+    if (g_rt) {
+        android_runtime_log_line(g_rt, buf);
+    } else {
+        write_log_raw(buf);
+        if (g_boot_log_count < BOOT_LOG_CAP) {
+            snprintf(g_boot_logs[g_boot_log_count], sizeof(g_boot_logs[0]), "%.255s", buf);
+            g_boot_log_count++;
+        }
+    }
+}
+
+static void runtime_log_sink(const char *line, void *user_data) {
+    (void)user_data;
+    if (!g_suppress_sink) {
+        write_log_raw(line);
     }
 }
 
@@ -50,24 +75,16 @@ static void open_log_file(void) {
     }
 }
 
-static void draw_rect_scissor(int win_h, int x, int y_top, int w, int h,
-                              float r, float g, float b, float a) {
-    if (w <= 0 || h <= 0) return;
-    int gl_y = win_h - (y_top + h);
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(x, gl_y, w, h);
-    glClearColor(r, g, b, a);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glDisable(GL_SCISSOR_TEST);
-}
-
 typedef int (*guest_get_api_level_fn)(void);
 typedef int (*guest_run_selftest_fn)(char *out_buf, size_t out_sz);
 
-static int run_milestone2a_selftest(void) {
+static int run_milestone2a_selftest(char *detail_out, size_t detail_sz) {
+    if (detail_out && detail_sz > 0) detail_out[0] = '\0';
+
     const char *candidates[] = {
         "app/native/assets/libguest_android7.so",
         "assets/libguest_android7.so",
+        "dist/libguest_android7.so",
         "libguest_android7.so"
     };
     const char *so_path = NULL;
@@ -81,6 +98,9 @@ static int run_milestone2a_selftest(void) {
     }
     if (!so_path) {
         log_line("[M2a] FAIL: libguest_android7.so not found in assets");
+        if (detail_out && detail_sz > 0) {
+            snprintf(detail_out, detail_sz, "libguest_android7.so missing");
+        }
         return -1;
     }
 
@@ -91,18 +111,24 @@ static int run_milestone2a_selftest(void) {
     bionic_handle_t *h = bionic_dlopen(so_path, errbuf, sizeof(errbuf));
     if (!h) {
         log_line("[M2a] FAIL: bionic_dlopen error: %s", errbuf);
+        if (detail_out && detail_sz > 0) {
+            snprintf(detail_out, detail_sz, "dlopen failed: %s", errbuf);
+        }
         return -2;
     }
 
     guest_get_api_level_fn get_api =
-        (guest_get_api_level_fn)bionic_dlsym(h, "guest_get_api_level");
+        (guest_get_api_level_fn)(uintptr_t)bionic_dlsym(h, "guest_get_api_level");
     guest_run_selftest_fn run_test =
-        (guest_run_selftest_fn)bionic_dlsym(h, "guest_run_selftest");
+        (guest_run_selftest_fn)(uintptr_t)bionic_dlsym(h, "guest_run_selftest");
 
     if (!get_api || !run_test) {
         log_line("[M2a] FAIL: missing symbols (get_api=%p run_test=%p)",
-                 (void *)get_api, (void *)run_test);
+                 (void *)(uintptr_t)get_api, (void *)(uintptr_t)run_test);
         bionic_dlclose(h);
+        if (detail_out && detail_sz > 0) {
+            snprintf(detail_out, detail_sz, "missing guest symbols");
+        }
         return -3;
     }
 
@@ -111,14 +137,23 @@ static int run_milestone2a_selftest(void) {
     int rc = run_test(result, sizeof(result));
     log_line("[M2a] guest_get_api_level()=%d guest_run_selftest()=%d", api, rc);
     log_line("[M2a] detail: %s", result);
+    if (detail_out && detail_sz > 0) {
+        snprintf(detail_out, detail_sz, "API %d: %s", api, result);
+    }
 
     bionic_dlclose(h);
     return (rc == 0 && api >= 24) ? 0 : -4;
 }
 
 int main(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    const char *launch_apk_arg = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--apk") == 0 && i + 1 < argc) {
+            launch_apk_arg = argv[++i];
+        } else if (strstr(argv[i], ".apk") != NULL) {
+            launch_apk_arg = argv[i];
+        }
+    }
 
     open_log_file();
     bionic_set_log_sink(guest_android_log_sink);
@@ -132,6 +167,7 @@ int main(int argc, char **argv) {
 
     if (bps_initialize() != BPS_SUCCESS) {
         log_line("[Host] FATAL: bps_initialize failed");
+        if (g_log_fp) fclose(g_log_fp);
         return 1;
     }
 
@@ -140,12 +176,14 @@ int main(int argc, char **argv) {
     if (screen_create_context(&screen_ctx, SCREEN_APPLICATION_CONTEXT) != 0) {
         log_line("[Host] FATAL: screen_create_context failed");
         bps_shutdown();
+        if (g_log_fp) fclose(g_log_fp);
         return 1;
     }
     if (screen_create_window(&screen_win, screen_ctx) != 0) {
         log_line("[Host] FATAL: screen_create_window failed");
         screen_destroy_context(screen_ctx);
         bps_shutdown();
+        if (g_log_fp) fclose(g_log_fp);
         return 1;
     }
 
@@ -159,6 +197,7 @@ int main(int argc, char **argv) {
         screen_destroy_window(screen_win);
         screen_destroy_context(screen_ctx);
         bps_shutdown();
+        if (g_log_fp) fclose(g_log_fp);
         return 1;
     }
 
@@ -208,18 +247,68 @@ int main(int argc, char **argv) {
              (const char *)glGetString(GL_VERSION));
     log_line("[GL] GLSL=%s", (const char *)glGetString(GL_SHADING_LANGUAGE_VERSION));
 
-    int m2a_ok = (run_milestone2a_selftest() == 0);
+    char m2a_detail[512] = {0};
+    int m2a_ok = (run_milestone2a_selftest(m2a_detail, sizeof(m2a_detail)) == 0);
+    size_t shim_cnt = bionic_shim_count();
+    int m2b_ok = (m2a_ok && shim_cnt >= 200);
+    log_line("[M2b] Multi-DSO Bionic loader ready: shims=%zu status=%s",
+             shim_cnt, m2b_ok ? "PASS" : "WARN");
     log_line("[Host] Milestone 1+2a startup check: %s", m2a_ok ? "PASS" : "FAIL");
+
+    android_runtime_config_t rt_cfg;
+    memset(&rt_cfg, 0, sizeof(rt_cfg));
+    rt_cfg.headless = 0;
+    rt_cfg.m2a_ok = m2a_ok;
+    rt_cfg.m2b_ok = m2b_ok;
+    rt_cfg.shim_count = shim_cnt;
+    rt_cfg.m2a_detail = m2a_detail;
+    rt_cfg.prefs_dir = "data/prefs";
+    rt_cfg.native_cache_dir = "data/native_cache";
+    rt_cfg.log_fn = runtime_log_sink;
+    rt_cfg.log_user_data = NULL;
+
+    android_runtime_t *rt = android_runtime_create(win_w, win_h, &rt_cfg);
+    if (!rt) {
+        log_line("[Host] FATAL: android_runtime_create failed");
+        eglMakeCurrent(egl_disp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroyContext(egl_disp, egl_ctx);
+        eglDestroySurface(egl_disp, egl_surf);
+        eglTerminate(egl_disp);
+        screen_destroy_window(screen_win);
+        screen_destroy_context(screen_ctx);
+        bps_shutdown();
+        if (g_log_fp) fclose(g_log_fp);
+        return 1;
+    }
+    g_rt = rt;
+
+    g_suppress_sink = 1;
+    for (size_t i = 0; i < g_boot_log_count; i++) {
+        android_runtime_log_line(rt, g_boot_logs[i]);
+    }
+    g_suppress_sink = 0;
+    if (m2a_ok) {
+        android_runtime_add_loaded_dso(rt, "libguest_android7.so (selftest PASS)");
+    }
+    size_t loaded_n = bionic_loaded_count();
+    for (size_t i = 0; i < loaded_n; i++) {
+        const char *name = bionic_loaded_name(i);
+        if (name) android_runtime_add_loaded_dso(rt, name);
+    }
+
+    log_line("[Host] Android 7.1.2 (API 25) Launcher ready: %zu APK(s) discovered",
+             android_runtime_apk_count(rt));
+
+    if (launch_apk_arg) {
+        log_line("[Host] Auto-launching APK from CLI: %s", launch_apk_arg);
+        (void)android_runtime_launch_apk(rt, launch_apk_arg);
+    }
 
     screen_request_events(screen_ctx);
     navigator_request_events(0);
 
     int running = 1;
     int active = 1;
-    int touch_x = win_w / 2;
-    int touch_y = win_h / 2;
-    int touch_down = 0;
-    int key_flash = 0;
     unsigned int frame = 0;
 
     while (running) {
@@ -246,12 +335,10 @@ int main(int argc, char **argv) {
                     stype == SCREEN_EVENT_MTOUCH_RELEASE) {
                     int pos[2] = {0, 0};
                     screen_get_event_property_iv(sev, SCREEN_PROPERTY_SOURCE_POSITION, pos);
-                    touch_x = pos[0];
-                    touch_y = pos[1];
-                    touch_down = (stype != SCREEN_EVENT_MTOUCH_RELEASE);
                     if (stype != SCREEN_EVENT_MTOUCH_MOVE) {
-                        log_line("[Input/Touch] type=%d x=%d y=%d", stype, touch_x, touch_y);
+                        log_line("[Input/Touch] type=%d x=%d y=%d", stype, pos[0], pos[1]);
                     }
+                    android_runtime_on_touch(rt, stype, pos[0], pos[1]);
                 } else if (stype == SCREEN_EVENT_KEYBOARD) {
                     int flags = 0, sym = 0, cap = 0, scan = 0;
                     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
@@ -260,9 +347,11 @@ int main(int argc, char **argv) {
                     screen_get_event_property_iv(sev, SCREEN_PROPERTY_KEY_SCAN, &scan);
                     log_line("[Input/Key] flags=0x%x sym=0x%x cap=0x%x scan=0x%x",
                              flags, sym, cap, scan);
-                    if (flags & 0x00000001) {
-                        key_flash = 20;
-                        if (sym == 'q' || sym == 'Q') {
+
+                    int editing = android_runtime_is_text_input_active(rt);
+                    int consumed = android_runtime_on_key(rt, flags, sym);
+                    if ((flags & 0x00000001) && !editing && !consumed) {
+                        if (sym == 'q' || sym == 'Q' || sym == 0x11) {
                             log_line("[Host] Q pressed -> exiting cleanly");
                             running = 0;
                         }
@@ -271,54 +360,21 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (android_runtime_wants_exit(rt)) {
+            log_line("[Host] UI exit requested -> exiting cleanly");
+            running = 0;
+        }
+
         if (!running || !active) continue;
 
-        /* OLED Black Background (#000000) */
-        glViewport(0, 0, win_w, win_h);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-
-        /* Top Status Banner: Green (#00B800) on PASS, Red (#D60000) on FAIL */
-        if (m2a_ok) {
-            draw_rect_scissor(win_h, 0, 0, win_w, 96, 0.0f, 0.72f, 0.0f, 1.0f);
-        } else {
-            draw_rect_scissor(win_h, 0, 0, win_w, 96, 0.84f, 0.0f, 0.0f, 1.0f);
-        }
-
-        /* BB10 Title Surface (#323232) + Hairline Divider (#2A2A2A) */
-        draw_rect_scissor(win_h, 0, 108, win_w, 120, 0.196f, 0.196f, 0.196f, 1.0f);
-        draw_rect_scissor(win_h, 40, 140, 240, 56, 0.0f, 0.573f, 0.80f, 1.0f);
-
-        /* Keyboard Pulse Box (center-top) */
-        if (key_flash > 0) {
-            draw_rect_scissor(win_h, win_w / 2 - 120, 320, 240, 80, 0.90f, 0.70f, 0.0f, 1.0f);
-            key_flash--;
-        } else {
-            draw_rect_scissor(win_h, win_w / 2 - 120, 320, 240, 80, 0.15f, 0.15f, 0.15f, 1.0f);
-        }
-
-        /* Interactive Touch Reticle */
-        int box = touch_down ? 110 : 72;
-        if (touch_down) {
-            draw_rect_scissor(win_h, touch_x - box / 2, touch_y - box / 2, box, box,
-                              0.0f, 0.659f, 0.875f, 1.0f);
-        } else {
-            draw_rect_scissor(win_h, touch_x - box / 2, touch_y - box / 2, box, box,
-                              0.0f, 0.573f, 0.80f, 1.0f);
-        }
-
-        /* Animated Heartbeat Bar at Bottom (#191919 chrome + #0092CC slider) */
-        draw_rect_scissor(win_h, 0, win_h - 140, win_w, 140, 0.098f, 0.098f, 0.098f, 1.0f);
-        int bar_w = 240;
-        int travel = win_w - bar_w;
-        int pos_x = (int)((0.5 + 0.5 * sin((double)frame * 0.06)) * (double)travel);
-        draw_rect_scissor(win_h, pos_x, win_h - 110, bar_w, 28, 0.0f, 0.573f, 0.80f, 1.0f);
-
+        android_runtime_tick_and_render(rt);
         eglSwapBuffers(egl_disp, egl_surf);
         frame++;
     }
 
     log_line("[Host] Shutting down cleanly after %u frames", frame);
+    g_rt = NULL;
+    android_runtime_destroy(rt);
     screen_stop_events(screen_ctx);
     eglMakeCurrent(egl_disp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
     eglDestroyContext(egl_disp, egl_ctx);

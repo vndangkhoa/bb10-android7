@@ -728,7 +728,7 @@ static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
         memset(info, 0, sizeof(*info));
         snprintf(info->apk_path, sizeof(info->apk_path), "%s", full_path);
         snprintf(info->package_name, sizeof(info->package_name), "%s", pkg_id);
-        snprintf(info->label, sizeof(info->label), "%s",
+        snprintf(info->label, sizeof(info->label), "%.127s",
                  man.app_label[0] ? man.app_label : pkg_id);
         snprintf(info->main_activity, sizeof(info->main_activity), "%s", man.main_activity);
         snprintf(info->version_name, sizeof(info->version_name), "%s",
@@ -843,7 +843,7 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
     snprintf(act->apk_path, sizeof(act->apk_path), "%s", apk_path);
     snprintf(act->package_name, sizeof(act->package_name), "%s", man.package_name);
     snprintf(act->class_name, sizeof(act->class_name), "%s", man.main_activity);
-    snprintf(act->title, sizeof(act->title), "%s",
+    snprintf(act->title, sizeof(act->title), "%.127s",
              man.app_label[0] ? man.app_label : man.package_name);
 
     rt->screen_mode = ASCREEN_ACTIVITY;

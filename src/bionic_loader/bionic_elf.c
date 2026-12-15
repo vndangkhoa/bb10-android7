@@ -924,9 +924,12 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
         }
     }
 
+    uint16_t elf_machine = eh->e_machine;
+    uint32_t dyn_vaddr = dyn_phdr ? dyn_phdr->p_vaddr : 0;
+    int has_dyn = (dyn_phdr != NULL);
     free(file_buf);
 
-    if (!dyn_phdr) {
+    if (!has_dyn) {
         munmap(mapped, span);
         set_err(errbuf, errbuf_sz, "missing PT_DYNAMIC");
         return NULL;
@@ -946,9 +949,9 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
     h->base = (uint8_t *)mapped;
     h->load_bias = load_bias;
     h->map_size = span;
-    h->machine = eh->e_machine;
+    h->machine = elf_machine;
 
-    const Elf32_Dyn_t *dyn = (const Elf32_Dyn_t *)(load_bias + dyn_phdr->p_vaddr);
+    const Elf32_Dyn_t *dyn = (const Elf32_Dyn_t *)(load_bias + dyn_vaddr);
     const Elf32_Rel_t *rel = NULL;
     size_t relsz = 0;
     const Elf32_Rel_t *jmprel = NULL;

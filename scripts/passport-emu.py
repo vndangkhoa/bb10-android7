@@ -7,7 +7,8 @@ BlackBerry Passport .BAR Emulator & Visual/Functional Test Runner
               - build/emu/bb10-passport-emu-ui   (Linux X11 + Mesa GLES2 host)
 2. `verify` - Unpacks .bar, validates MANIFEST.MF + SHA-512 asset digests,
               runs real ARMv7 execution via `qemu-arm`, runs headless Xvfb
-              GLES2 UI test capturing startup & touch+keyboard screenshots,
+              GLES2 UI test capturing Android 7.1.2 Launcher + running sample
+              APK Activity screenshots after clicking its interactive button,
               and verifies bb10-android7.log.
 3. `start`  - Unpacks .bar and launches interactive X11 window (`--gui`).
 """
@@ -75,6 +76,7 @@ arm-linux-gnueabi-gcc -std=c99 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=softfp
     -Wall -Wextra -O2 \
     /work/src/bionic_loader/bionic_elf.c \
     /work/src/bionic_loader/bionic_shims.c \
+    /work/src/bionic_loader/bionic_linux_compat.c \
     /work/src/bionic_loader/bionic_loader_cli.c \
     -lpthread -lm \
     -o /work/build/emu/bionic_loader_test_arm
@@ -84,7 +86,17 @@ gcc -std=c99 -DBB10_EMU_HOST -I/work/src/emu_host/include \
     /work/src/shell/main.c \
     /work/src/emu_host/qnx_emu_shim.c \
     /work/src/emu_host/bionic_qemu_bridge.c \
-    -lX11 -lEGL -lGLESv2 -lm -lz \
+    /work/src/apk/apk_reader.c \
+    /work/src/apk/axml_parser.c \
+    /work/src/dalvik_art/dex_parser.c \
+    /work/src/dalvik_art/art_vm.c \
+    /work/src/dalvik_art/art_libcore.c \
+    /work/src/dalvik_art/art_jni.c \
+    /work/src/render/gl_canvas.c \
+    /work/src/framework/android_views.c \
+    /work/src/framework/android_framework.c \
+    /work/src/framework/android_m5_bridges.c \
+    -lX11 -lEGL -lGLESv2 -lpthread -lm -lz \
     -o /work/build/emu/bb10-passport-emu-ui
 """
     docker_run(compile_cmd)
@@ -138,14 +150,18 @@ def unpack_and_verify_bar(bar_path: Path):
 
     host_bin = app_root / "native" / "bb10-android7-host"
     guest_so = app_root / "native" / "assets" / "libguest_android7.so"
+    demo_apk = app_root / "native" / "assets" / "sample-api25-app.apk"
+    notes_apk = app_root / "native" / "assets" / "bb10-notes-api25.apk"
     if not host_bin.is_file() or not guest_so.is_file():
         raise RuntimeError("BAR missing native/bb10-android7-host or native/assets/libguest_android7.so")
+    if not demo_apk.is_file() or not notes_apk.is_file():
+        raise RuntimeError("BAR missing bundled sample Android 7.1.2 APKs in native/assets/")
 
     re_out = run(["readelf", "-h", str(host_bin)], capture=True).stdout
     if "Machine:                           ARM" not in re_out:
         raise RuntimeError("native/bb10-android7-host is not an ARM ELF")
 
-    print(f"BAR verified ({verified_assets} assets SHA-512 OK, ARM QNX ELF OK): {bar_path}")
+    print(f"BAR verified ({verified_assets} assets SHA-512 OK, ARM QNX ELF + API 25 APKs OK): {bar_path}")
     return guest_so
 
 
@@ -167,17 +183,27 @@ def cmd_verify(args):
         if required not in arm_res.stdout:
             raise RuntimeError(f"ARMv7 qemu-arm test missing expected output: {required}")
 
-    # 2. Full GLES2 UI + input + screenshot verification under Xvfb
-    print("\n=== [2/2] Headless Passport Xvfb + Mesa GLES2 UI Test ===")
+    # 2. Full GLES2 Android 7.1.2 Launcher + Sample APK Activity verification under Xvfb
+    print("\n=== [2/2] Headless Passport Xvfb + Mesa GLES2 Android 7.1.2 Launcher & APK Test ===")
+    scale = args.size / 720.0
+    card0_x = int(round(186 * scale))
+    card0_y = int(round(256 * scale))
+    btn_x = int(round(360 * scale))
+    btn_y = int(round(260 * scale))
+
     script = ";".join([
-        "frame:5:screenshot:/work/emulator-screenshots/m1_startup.png",
-        "frame:8:touch_down:500:420",
-        "frame:10:key:a",
-        "frame:12:screenshot:/work/emulator-screenshots/m1_touch_key.png",
-        "frame:15:key:q",
+        "frame:5:screenshot:/work/emulator-screenshots/launcher_home.png",
+        f"frame:8:touch_down:{card0_x}:{card0_y}",
+        f"frame:9:touch_up:{card0_x}:{card0_y}",
+        "frame:12:screenshot:/work/emulator-screenshots/sample_app_opened.png",
+        f"frame:14:touch_down:{btn_x}:{btn_y}",
+        f"frame:15:touch_up:{btn_x}:{btn_y}",
+        "frame:18:screenshot:/work/emulator-screenshots/sample_app_activity.png",
+        "frame:20:key:a",
+        "frame:22:key:q",
     ])
     ui_res = docker_run(
-        'timeout 60 xvfb-run -a -s "-screen 0 720x720x24" /work/build/emu/bb10-passport-emu-ui',
+        f'timeout 60 xvfb-run -a -s "-screen 0 {args.size}x{args.size}x24" /work/build/emu/bb10-passport-emu-ui',
         workdir="/work/build/emu/sandbox",
         env={
             "BB10_EMU_SIZE": str(args.size),
@@ -202,20 +228,30 @@ def cmd_verify(args):
         "[GL] EGL=",
         "[M2a] guest_get_api_level()=24 guest_run_selftest()=0",
         "[Host] Milestone 1+2a startup check: PASS",
-        "[Input/Touch] type=100 x=500 y=420",
+        "[Host] Android 7.1.2 (API 25) Launcher ready:",
+        f"[Input/Touch] type=100 x={card0_x} y={card0_y}",
         "[Input/Key] flags=0x1 sym=0x61",
         "[Host] Q pressed -> exiting cleanly",
     ):
         if required not in log_text:
             raise RuntimeError(f"Log missing expected line: {required}")
 
-    for png_name in ("m1_startup.png", "m1_touch_key.png"):
+    for png_name in ("launcher_home.png", "sample_app_opened.png", "sample_app_activity.png"):
         png_path = SCREENSHOTS / png_name
         if not png_path.is_file() or png_path.stat().st_size < 100:
             raise RuntimeError(f"Missing or empty screenshot: {png_path}")
         print(f"Screenshot OK: {png_path} ({png_path.stat().st_size} bytes)")
 
-    print("\nPASS: Passport .BAR verified end-to-end (MANIFEST SHA-512, qemu-arm ARMv7, GLES2 UI, touch & QWERTY).")
+    # Confirm Launcher and running Activity frames visually changed
+    h_home = hashlib.sha256((SCREENSHOTS / "launcher_home.png").read_bytes()).hexdigest()
+    h_open = hashlib.sha256((SCREENSHOTS / "sample_app_opened.png").read_bytes()).hexdigest()
+    h_act  = hashlib.sha256((SCREENSHOTS / "sample_app_activity.png").read_bytes()).hexdigest()
+    if h_home == h_open:
+        raise RuntimeError("sample_app_opened.png is identical to launcher_home.png — APK did not launch!")
+    if h_open == h_act:
+        raise RuntimeError("sample_app_activity.png is identical to sample_app_opened.png — Button click did not update UI!")
+
+    print("\nPASS: Passport .BAR verified end-to-end (MANIFEST SHA-512, qemu-arm ARMv7, GLES2 Launcher + API 25 APK Activity + button click + QWERTY).")
 
 
 def cmd_start(args):
