@@ -183,24 +183,41 @@ def cmd_verify(args):
         if required not in arm_res.stdout:
             raise RuntimeError(f"ARMv7 qemu-arm test missing expected output: {required}")
 
-    # 2. Full GLES2 Android 7.1.2 Launcher + Sample APK Activity verification under Xvfb
-    print("\n=== [2/2] Headless Passport Xvfb + Mesa GLES2 Android 7.1.2 Launcher & APK Test ===")
+    # 2. Full GLES2 BB10 Cascades Launcher + Drawers + Sample APK Activity verification under Xvfb
+    print("\n=== [2/2] Headless Passport Xvfb + Mesa GLES2 BB10 Cascades Launcher & APK Test ===")
     scale = args.size / 720.0
-    card0_x = int(round(186 * scale))
-    card0_y = int(round(256 * scale))
-    btn_x = int(round(360 * scale))
-    btn_y = int(round(260 * scale))
+    left_tab_x = int(round(60 * scale))
+    left_tab_y = int(round(688 * scale))
+    scrim_r_x  = int(round(500 * scale))
+    scrim_y    = int(round(360 * scale))
+    overflow_x = int(round(664 * scale))
+    overflow_y = int(round(688 * scale))
+    scrim_l_x  = int(round(200 * scale))
+    row0_x     = int(round(360 * scale))
+    row0_y     = int(round(140 * scale))
+    btn_x      = int(round(360 * scale))
+    btn_y      = int(round(225 * scale))
 
     script = ";".join([
         "frame:5:screenshot:/work/emulator-screenshots/launcher_home.png",
-        f"frame:8:touch_down:{card0_x}:{card0_y}",
-        f"frame:9:touch_up:{card0_x}:{card0_y}",
-        "frame:12:screenshot:/work/emulator-screenshots/sample_app_opened.png",
-        f"frame:14:touch_down:{btn_x}:{btn_y}",
-        f"frame:15:touch_up:{btn_x}:{btn_y}",
-        "frame:18:screenshot:/work/emulator-screenshots/sample_app_activity.png",
-        "frame:20:key:a",
-        "frame:22:key:q",
+        f"frame:7:touch_down:{left_tab_x}:{left_tab_y}",
+        f"frame:8:touch_up:{left_tab_x}:{left_tab_y}",
+        "frame:10:screenshot:/work/emulator-screenshots/left_sidebar.png",
+        f"frame:12:touch_down:{scrim_r_x}:{scrim_y}",
+        f"frame:13:touch_up:{scrim_r_x}:{scrim_y}",
+        f"frame:15:touch_down:{overflow_x}:{overflow_y}",
+        f"frame:16:touch_up:{overflow_x}:{overflow_y}",
+        "frame:18:screenshot:/work/emulator-screenshots/right_overflow_menu.png",
+        f"frame:20:touch_down:{scrim_l_x}:{scrim_y}",
+        f"frame:21:touch_up:{scrim_l_x}:{scrim_y}",
+        f"frame:23:touch_down:{row0_x}:{row0_y}",
+        f"frame:24:touch_up:{row0_x}:{row0_y}",
+        "frame:27:screenshot:/work/emulator-screenshots/sample_app_opened.png",
+        f"frame:29:touch_down:{btn_x}:{btn_y}",
+        f"frame:30:touch_up:{btn_x}:{btn_y}",
+        "frame:33:screenshot:/work/emulator-screenshots/sample_app_activity.png",
+        "frame:35:key:a",
+        "frame:37:key:q",
     ])
     ui_res = docker_run(
         f'timeout 60 xvfb-run -a -s "-screen 0 {args.size}x{args.size}x24" /work/build/emu/bb10-passport-emu-ui',
@@ -229,29 +246,44 @@ def cmd_verify(args):
         "[M2a] guest_get_api_level()=24 guest_run_selftest()=0",
         "[Host] Milestone 1+2a startup check: PASS",
         "[Host] Android 7.1.2 (API 25) Launcher ready:",
-        f"[Input/Touch] type=100 x={card0_x} y={card0_y}",
+        "[BB10/UI] Left Tab Sidebar opened",
+        "[BB10/UI] Right ActionSet Menu opened",
+        f"[Input/Touch] type=100 x={row0_x} y={row0_y}",
         "[Input/Key] flags=0x1 sym=0x61",
         "[Host] Q pressed -> exiting cleanly",
     ):
         if required not in log_text:
             raise RuntimeError(f"Log missing expected line: {required}")
 
-    for png_name in ("launcher_home.png", "sample_app_opened.png", "sample_app_activity.png"):
+    png_names = (
+        "launcher_home.png",
+        "left_sidebar.png",
+        "right_overflow_menu.png",
+        "sample_app_opened.png",
+        "sample_app_activity.png",
+    )
+    for png_name in png_names:
         png_path = SCREENSHOTS / png_name
         if not png_path.is_file() or png_path.stat().st_size < 100:
             raise RuntimeError(f"Missing or empty screenshot: {png_path}")
         print(f"Screenshot OK: {png_path} ({png_path.stat().st_size} bytes)")
 
-    # Confirm Launcher and running Activity frames visually changed
-    h_home = hashlib.sha256((SCREENSHOTS / "launcher_home.png").read_bytes()).hexdigest()
-    h_open = hashlib.sha256((SCREENSHOTS / "sample_app_opened.png").read_bytes()).hexdigest()
-    h_act  = hashlib.sha256((SCREENSHOTS / "sample_app_activity.png").read_bytes()).hexdigest()
+    # Confirm Launcher, Drawers, and running Activity frames visually changed
+    h_home  = hashlib.sha256((SCREENSHOTS / "launcher_home.png").read_bytes()).hexdigest()
+    h_left  = hashlib.sha256((SCREENSHOTS / "left_sidebar.png").read_bytes()).hexdigest()
+    h_right = hashlib.sha256((SCREENSHOTS / "right_overflow_menu.png").read_bytes()).hexdigest()
+    h_open  = hashlib.sha256((SCREENSHOTS / "sample_app_opened.png").read_bytes()).hexdigest()
+    h_act   = hashlib.sha256((SCREENSHOTS / "sample_app_activity.png").read_bytes()).hexdigest()
+    if h_home == h_left:
+        raise RuntimeError("left_sidebar.png is identical to launcher_home.png — Left Sidebar did not open!")
+    if h_home == h_right:
+        raise RuntimeError("right_overflow_menu.png is identical to launcher_home.png — Right Overflow Menu did not open!")
     if h_home == h_open:
         raise RuntimeError("sample_app_opened.png is identical to launcher_home.png — APK did not launch!")
     if h_open == h_act:
         raise RuntimeError("sample_app_activity.png is identical to sample_app_opened.png — Button click did not update UI!")
 
-    print("\nPASS: Passport .BAR verified end-to-end (MANIFEST SHA-512, qemu-arm ARMv7, GLES2 Launcher + API 25 APK Activity + button click + QWERTY).")
+    print("\nPASS: Passport .BAR verified end-to-end (BB10 Cascades Launcher, Left Sidebar, Right Menu, API 25 APK Activity + JNI button + QWERTY).")
 
 
 def cmd_start(args):

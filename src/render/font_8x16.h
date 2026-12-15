@@ -207,11 +207,68 @@ static const uint8_t g_font8x16_glyphs[FONT8X16_COUNT][16] = {
     {0x00,0x00,0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}
 };
 
+static const uint8_t g_font8x16_bullet[16] = {
+    0x00,0x00,0x00,0x00,0x00,0x00,0x18,0x3C,0x3C,0x18,0x00,0x00,0x00,0x00,0x00,0x00
+};
+
+static const uint8_t g_font8x16_ellipsis[16] = {
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xDB,0xDB,0x00,0x00,0x00
+};
+
+static const uint8_t g_font8x16_emdash[16] = {
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00
+};
+
 static inline const uint8_t *font8x16_glyph(unsigned char ch) {
     if (ch < FONT8X16_FIRST || ch > FONT8X16_LAST) {
         return g_font8x16_glyphs['?' - FONT8X16_FIRST];
     }
     return g_font8x16_glyphs[ch - FONT8X16_FIRST];
+}
+
+/* Decode one UTF-8 codepoint (advancing *pp) and return its 8x16 glyph bitmap */
+static inline const uint8_t *font8x16_next_glyph(const char **pp, uint32_t *out_cp) {
+    const unsigned char *p = (const unsigned char *)(*pp);
+    unsigned char b0 = p[0];
+    if (b0 < 0x80u) {
+        *pp = (const char *)(p + 1);
+        if (out_cp) *out_cp = b0;
+        return font8x16_glyph(b0);
+    }
+    /* 2-byte UTF-8 */
+    if ((b0 & 0xE0u) == 0xC0u && (p[1] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        *pp = (const char *)(p + 2);
+        if (out_cp) *out_cp = cp;
+        if (cp == 0x00B7u) return g_font8x16_bullet;
+        return g_font8x16_glyphs['?' - FONT8X16_FIRST];
+    }
+    /* 3-byte UTF-8 */
+    if ((b0 & 0xF0u) == 0xE0u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                      ((uint32_t)(p[1] & 0x3Fu) << 6) |
+                      (uint32_t)(p[2] & 0x3Fu);
+        *pp = (const char *)(p + 3);
+        if (out_cp) *out_cp = cp;
+        if (cp == 0x2022u) return g_font8x16_bullet;
+        if (cp == 0x2026u) return g_font8x16_ellipsis;
+        if (cp == 0x2013u || cp == 0x2014u) return g_font8x16_emdash;
+        return g_font8x16_glyphs['?' - FONT8X16_FIRST];
+    }
+    /* 4-byte UTF-8 */
+    if ((b0 & 0xF8u) == 0xF0u && (p[1] & 0xC0u) == 0x80u &&
+        (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                      ((uint32_t)(p[1] & 0x3Fu) << 12) |
+                      ((uint32_t)(p[2] & 0x3Fu) << 6) |
+                      (uint32_t)(p[3] & 0x3Fu);
+        *pp = (const char *)(p + 4);
+        if (out_cp) *out_cp = cp;
+        return g_font8x16_glyphs['?' - FONT8X16_FIRST];
+    }
+    *pp = (const char *)(p + 1);
+    if (out_cp) *out_cp = '?';
+    return g_font8x16_glyphs['?' - FONT8X16_FIRST];
 }
 
 #endif /* BB10_FONT_8X16_H */

@@ -345,6 +345,67 @@ void canvas_fill_circle(canvas_t *c, int cx, int cy, int radius, uint32_t color)
     c->dirty = 1;
 }
 
+void canvas_stroke_circle(canvas_t *c, int cx, int cy, int radius, int thickness, uint32_t color) {
+    if (!c || !c->pixels || radius <= 0 || thickness <= 0) return;
+    if (thickness >= radius) {
+        canvas_fill_circle(c, cx, cy, radius, color);
+        return;
+    }
+    uint8_t r, g, b, a;
+    unpack_color(color, &r, &g, &b, &a);
+    if (a == 0) return;
+    int inner_r = radius - thickness;
+    int rr_out = radius * radius;
+    int rr_in = inner_r * inner_r;
+    for (int dy = -radius; dy <= radius; dy++) {
+        int dx_out = integer_sqrt(rr_out - dy * dy);
+        int rem_in = rr_in - dy * dy;
+        if (rem_in <= 0) {
+            fill_span(c, cy + dy, cx - dx_out, cx + dx_out + 1, r, g, b, a);
+        } else {
+            int dx_in = integer_sqrt(rem_in);
+            fill_span(c, cy + dy, cx - dx_out, cx - dx_in, r, g, b, a);
+            fill_span(c, cy + dy, cx + dx_in + 1, cx + dx_out + 1, r, g, b, a);
+        }
+    }
+    c->dirty = 1;
+}
+
+void canvas_fill_trapezoid(canvas_t *c, int y_top, int h,
+                           int x_tl, int x_tr, int x_bl, int x_br, uint32_t color) {
+    if (!c || !c->pixels || h <= 0) return;
+    uint8_t r, g, b, a;
+    unpack_color(color, &r, &g, &b, &a);
+    if (a == 0) return;
+    int denom = h > 1 ? (h - 1) : 1;
+    for (int dy = 0; dy < h; dy++) {
+        int xl = x_tl + ((x_bl - x_tl) * dy) / denom;
+        int xr = x_tr + ((x_br - x_tr) * dy) / denom;
+        if (xl > xr) {
+            int tmp = xl;
+            xl = xr;
+            xr = tmp;
+        }
+        fill_span(c, y_top + dy, xl, xr, r, g, b, a);
+    }
+    c->dirty = 1;
+}
+
+void canvas_draw_slanted_edge(canvas_t *c, int y_top, int h,
+                              int x_top, int x_bot, int thickness, uint32_t color) {
+    if (!c || !c->pixels || h <= 0 || thickness <= 0) return;
+    uint8_t r, g, b, a;
+    unpack_color(color, &r, &g, &b, &a);
+    if (a == 0) return;
+    int denom = h > 1 ? (h - 1) : 1;
+    int half = thickness / 2;
+    for (int dy = 0; dy < h; dy++) {
+        int xc = x_top + ((x_bot - x_top) * dy) / denom;
+        fill_span(c, y_top + dy, xc - half, xc - half + thickness, r, g, b, a);
+    }
+    c->dirty = 1;
+}
+
 void canvas_fill_vgradient(canvas_t *c, int x, int y, int w, int h, uint32_t top_color, uint32_t bot_color) {
     if (!c || !c->pixels || w <= 0 || h <= 0) return;
     uint8_t r0, g0, b0, a0, r1, g1, b1, a1;
@@ -371,12 +432,15 @@ void canvas_measure_text(const char *text, int scale, int *out_w, int *out_h) {
     int max_cols = 0;
     int cur_cols = 0;
     int lines = 1;
-    for (const char *p = text; *p; p++) {
-        if (*p == '\n') {
+    const char *p = text;
+    while (*p) {
+        uint32_t cp = 0;
+        (void)font8x16_next_glyph(&p, &cp);
+        if (cp == '\n') {
             if (cur_cols > max_cols) max_cols = cur_cols;
             cur_cols = 0;
             lines++;
-        } else if (*p != '\r') {
+        } else if (cp != '\r') {
             cur_cols++;
         }
     }
@@ -400,10 +464,12 @@ void canvas_draw_text(canvas_t *c, int x, int y, const char *text, int scale, ui
     int pen_x = x;
     int pen_y = y;
 
-    for (const char *p = text; *p; p++) {
-        unsigned char ch = (unsigned char)*p;
-        if (ch == '\r') continue;
-        if (ch == '\n') {
+    const char *p = text;
+    while (*p) {
+        uint32_t cp = 0;
+        const uint8_t *glyph = font8x16_next_glyph(&p, &cp);
+        if (cp == '\r') continue;
+        if (cp == '\n') {
             pen_x = x;
             pen_y += adv_y;
             continue;
@@ -411,7 +477,6 @@ void canvas_draw_text(canvas_t *c, int x, int y, const char *text, int scale, ui
         /* Coarse glyph reject against clip rect */
         if (pen_x + adv_x > clip.x && pen_x < clip.x + clip.w &&
             pen_y + adv_y > clip.y && pen_y < clip.y + clip.h) {
-            const uint8_t *glyph = font8x16_glyph(ch);
             for (int row = 0; row < FONT8X16_HEIGHT; row++) {
                 uint8_t bits = glyph[row];
                 if (!bits) continue;
@@ -431,6 +496,15 @@ void canvas_draw_text(canvas_t *c, int x, int y, const char *text, int scale, ui
     c->dirty = 1;
 }
 
+void canvas_draw_text_bold(canvas_t *c, int x, int y, const char *text, int scale, uint32_t color) {
+    if (!c || !text || !*text) return;
+    if (scale < 1) scale = 1;
+    int dx = (scale + 1) / 2;
+    if (dx < 1) dx = 1;
+    canvas_draw_text(c, x, y, text, scale, color);
+    canvas_draw_text(c, x + dx, y, text, scale, color);
+}
+
 int canvas_draw_text_wrapped(canvas_t *c, int x, int y, int max_w, int max_h,
                              const char *text, int scale, int line_gap, uint32_t color) {
     if (!c || !text || !*text || max_w <= 0) return 0;
@@ -446,25 +520,31 @@ int canvas_draw_text_wrapped(canvas_t *c, int x, int y, int max_w, int max_h,
 
     while (*p) {
         if (max_h > 0 && (pen_y - y) + FONT8X16_HEIGHT * scale > max_h) break;
-        int len = 0;
-        int last_space = -1;
-        while (p[len] && p[len] != '\n' && len < max_chars && len < (int)sizeof(line) - 1) {
-            if (p[len] == ' ') last_space = len;
-            len++;
+        const char *scan = p;
+        const char *last_space_ptr = NULL;
+        int cols = 0;
+        while (*scan && *scan != '\n' && cols < max_chars &&
+               (size_t)(scan - p) < sizeof(line) - 5u) {
+            const char *cur = scan;
+            uint32_t cp = 0;
+            (void)font8x16_next_glyph(&scan, &cp);
+            if (cp == ' ') last_space_ptr = cur;
+            cols++;
         }
-        int emit = len;
-        int advance = len;
-        if (p[len] == '\n') {
-            advance = len + 1;
-        } else if (p[len] != '\0' && last_space > 0) {
-            emit = last_space;
-            advance = last_space + 1;
+        size_t emit = (size_t)(scan - p);
+        const char *next_p = scan;
+        if (*scan == '\n') {
+            next_p = scan + 1;
+        } else if (*scan != '\0' && last_space_ptr != NULL && last_space_ptr > p) {
+            emit = (size_t)(last_space_ptr - p);
+            next_p = last_space_ptr + 1;
         }
-        memcpy(line, p, (size_t)emit);
+        if (emit >= sizeof(line)) emit = sizeof(line) - 1u;
+        memcpy(line, p, emit);
         line[emit] = '\0';
         canvas_draw_text(c, x, pen_y, line, scale, color);
         pen_y += line_h;
-        p += advance;
+        p = next_p;
     }
     return pen_y - y;
 }

@@ -53,17 +53,21 @@ static void test_canvas_and_font(void) {
     assert(canvas_get_pixel(&c, 5, 5) == CANVAS_RGB(10, 20, 30));
     canvas_clip_pop(&c);
 
-    /* Shapes & text */
-    canvas_fill_round_rect(&c, 100, 20, 120, 48, 12, CANVAS_RGB(0, 150, 136));
+    /* Shapes & text (including BB10 Cascades trapezoid, slanted edge, circle stroke, bold, UTF-8 bullet) */
+    canvas_fill_round_rect(&c, 100, 20, 120, 48, 12, CANVAS_RGB(0, 146, 204));
     canvas_stroke_rect(&c, 100, 80, 120, 40, 2, CANVAS_RGB(255, 255, 255));
-    canvas_draw_line(&c, 10, 200, 300, 220, 2, CANVAS_RGB(0, 229, 255));
-    canvas_fill_circle(&c, 260, 160, 24, CANVAS_RGB(255, 193, 7));
+    canvas_draw_line(&c, 10, 200, 300, 220, 2, CANVAS_RGB(0, 168, 223));
+    canvas_fill_circle(&c, 260, 160, 24, CANVAS_RGB(0, 146, 204));
+    canvas_stroke_circle(&c, 260, 160, 28, 2, CANVAS_RGB(42, 42, 42));
+    canvas_fill_trapezoid(&c, 180, 48, 0, 100, 0, 86, CANVAS_RGB(25, 25, 25));
+    canvas_draw_slanted_edge(&c, 180, 48, 100, 86, 2, CANVAS_RGB(0, 146, 204));
+    assert(canvas_get_pixel(&c, 20, 200) == CANVAS_RGB(25, 25, 25));
 
     int tw = 0, th = 0;
-    canvas_measure_text("Android 7.1.2", 2, &tw, &th);
-    assert(tw == 13 * 8 * 2);
+    canvas_measure_text("API 25 \xE2\x80\xA2 M2 OK", 2, &tw, &th);
+    assert(tw == 14 * 8 * 2);
     assert(th == 16 * 2);
-    canvas_draw_text(&c, 16, 140, "Android 7.1.2 (API 25)", 2, CANVAS_RGB(255, 255, 255));
+    canvas_draw_text_bold(&c, 16, 140, "BB10 \xE2\x80\xA2 API 25", 2, CANVAS_RGB(240, 240, 240));
 
     uint32_t h1 = canvas_checksum(&c);
     assert(h1 != h0);
@@ -149,41 +153,142 @@ static void test_views_launcher_keyboard_and_backstack(void) {
     android_runtime_add_loaded_dso(rt, "libguest_android7.so");
     android_runtime_add_loaded_dso(rt, "libdemo_jni.so");
 
-    /* Populate two synthetic packages so launcher grid rendering & card hit-testing can be verified */
+    /* Populate synthetic packages (2 installed + 2 downloaded) to test edge-to-edge rows & scrolling */
     if (rt->package_count == 0) {
-        rt->package_count = 2;
+        rt->package_count = 4;
         snprintf(rt->packages[0].package_name, sizeof(rt->packages[0].package_name), "com.bb10.android7.demo");
         snprintf(rt->packages[0].label, sizeof(rt->packages[0].label), "Android 7.1.2 Demo");
         rt->packages[0].target_sdk = 25;
-        rt->packages[0].accent_color = 0xFF00897Bu;
+        rt->packages[0].dex_count = 1;
+        snprintf(rt->packages[0].abi_summary, sizeof(rt->packages[0].abi_summary), "ARMv7+x86");
+        rt->packages[0].accent_color = 0xFF0092CCu;
 
         snprintf(rt->packages[1].package_name, sizeof(rt->packages[1].package_name), "com.bb10.android7.notes");
         snprintf(rt->packages[1].label, sizeof(rt->packages[1].label), "BB10 Notes");
         rt->packages[1].target_sdk = 25;
-        rt->packages[1].accent_color = 0xFF1E88E5u;
+        rt->packages[1].dex_count = 1;
+        snprintf(rt->packages[1].abi_summary, sizeof(rt->packages[1].abi_summary), "Pure DEX");
+        rt->packages[1].accent_color = 0xFF007AA8u;
+
+        snprintf(rt->packages[2].package_name, sizeof(rt->packages[2].package_name), "com.facebook.katana");
+        snprintf(rt->packages[2].label, sizeof(rt->packages[2].label), "Facebook");
+        rt->packages[2].target_sdk = 25;
+        rt->packages[2].dex_count = 12;
+        rt->packages[2].from_downloads = 1;
+        snprintf(rt->packages[2].abi_summary, sizeof(rt->packages[2].abi_summary), "ARMv7");
+        rt->packages[2].accent_color = 0xFF1877F2u;
+
+        snprintf(rt->packages[3].package_name, sizeof(rt->packages[3].package_name), "com.instagram.android");
+        snprintf(rt->packages[3].label, sizeof(rt->packages[3].label), "Instagram");
+        rt->packages[3].target_sdk = 25;
+        rt->packages[3].dex_count = 8;
+        rt->packages[3].from_downloads = 1;
+        snprintf(rt->packages[3].abi_summary, sizeof(rt->packages[3].abi_summary), "ARMv7");
+        rt->packages[3].accent_color = 0xFFE1306Cu;
     }
 
-    /* Render Launcher at 720x720 and check deterministic Card 0 center */
+    /* Render BB10 Cascades Launcher at 720x720 and check pure #000000 OLED canvas & Row 0 center */
     android_runtime_tick_and_render(rt);
     uint32_t launcher_hash = canvas_checksum(android_runtime_get_canvas(rt));
     assert(launcher_hash != 0);
+    assert(canvas_get_pixel(android_runtime_get_canvas(rt), 10, 600) == 0xFF000000u); /* Pure OLED black */
+    assert(canvas_get_pixel(android_runtime_get_canvas(rt), 10, 10)  == 0xFF323232u); /* BB10 TitleBar */
+    assert(canvas_get_pixel(android_runtime_get_canvas(rt), 360, 646) == 0xFF0092CCu); /* Protruding (( N7 )) circle */
     assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_launcher_720.png") == 0);
 
     int cx = 0, cy = 0;
     assert(android_runtime_get_app_card_center(rt, 0, &cx, &cy) == 0);
-    assert(cx == 186 && cy == 256);
+    assert(cx == 360 && cy == 140);
     assert(aui_launcher_hit_card(rt, cx, cy) == 0);
 
-    /* Switch to Diagnostics panel via bottom-right Nav Bar INFO button */
-    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 600, 692);
-    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 600, 692);
+    /* Open Left Tab Sidebar via slanted [ ≡ / ] button at (60, 688) */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 60, 688);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 60, 688);
+    assert(rt->drawer_mode == ADRAWER_LEFT);
+    android_runtime_tick_and_render(rt);
+    assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_left_sidebar_720.png") == 0);
+
+    /* Tap Downloads / APKs tab inside Left Sidebar at (128, 152) */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 128, 152);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 128, 152);
+    assert(rt->drawer_mode == ADRAWER_NONE);
+    assert(rt->screen_mode == ASCREEN_DOWNLOADS);
+    android_runtime_tick_and_render(rt);
+    assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_downloads_720.png") == 0);
+
+    /* Open Right ActionSet Overflow Menu via [ ⋮ ] button at (664, 688) */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 664, 688);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 664, 688);
+    assert(rt->drawer_mode == ADRAWER_RIGHT);
+    android_runtime_tick_and_render(rt);
+    assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_right_menu_720.png") == 0);
+
+    /* Tap Diagnostics & Logs inside Right Menu at (583, 211) */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 583, 211);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 583, 211);
+    assert(rt->drawer_mode == ADRAWER_NONE);
     assert(rt->screen_mode == ASCREEN_DIAGNOSTICS);
     android_runtime_tick_and_render(rt);
     assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_diag_720.png") == 0);
 
-    /* Back returns to Launcher */
-    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 120, 692);
-    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 120, 692);
+    /* Center elevated Signature (( N7 )) button returns to Launcher Home */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 360, 674);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 360, 674);
+    assert(rt->screen_mode == ASCREEN_LAUNCHER);
+
+    /* Verify Auto-Hide ActionBar -> FloatingBackBtn when scrolling down a long list */
+    for (size_t extra = rt->package_count; extra < 8; extra++) {
+        snprintf(rt->packages[extra].package_name, sizeof(rt->packages[extra].package_name),
+                 "com.example.app%zu", extra);
+        snprintf(rt->packages[extra].label, sizeof(rt->packages[extra].label), "Extra App %zu", extra);
+        rt->packages[extra].target_sdk = 25;
+        rt->packages[extra].dex_count = 2;
+        rt->packages[extra].from_downloads = 1;
+        snprintf(rt->packages[extra].abi_summary, sizeof(rt->packages[extra].abi_summary), "ARMv7");
+        rt->packages[extra].accent_color = 0xFF0092CCu;
+    }
+    size_t saved_pkg_count = rt->package_count;
+    rt->package_count = 8;
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 360, 500);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_MOVE, 360, 420);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_MOVE, 360, 340);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   360, 340);
+    assert(rt->launcher_scroll_y > 0);
+    assert(rt->actionbar_hidden == 1);
+    android_runtime_tick_and_render(rt);
+    /* Right bottom corner should be pure OLED black (no full-width gray bar) */
+    assert(canvas_get_pixel(android_runtime_get_canvas(rt), 660, 700) == 0xFF000000u);
+    assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_autohide_720.png") == 0);
+    /* Tapping compact bottom-left FloatingBackBtn restores full ActionBar */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 64, 691);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 64, 691);
+    assert(rt->actionbar_hidden == 0);
+    assert(rt->launcher_scroll_y == 0);
+    rt->package_count = saved_pkg_count;
+
+    /* Verify BB10-styled APK Compatibility Inspector View */
+    android_activity_t *compat_act = afr_push_synthetic_activity(rt, "com.facebook.katana", "Facebook");
+    assert(compat_act != NULL);
+    compat_act->compat.is_compat_inspector = 1;
+    snprintf(compat_act->class_name, sizeof(compat_act->class_name), "com.facebook.katana.LoginActivity");
+    snprintf(compat_act->compat.version_name, sizeof(compat_act->compat.version_name), "198.0.0.53");
+    compat_act->compat.version_code = 132004123;
+    compat_act->compat.min_sdk = 21;
+    compat_act->compat.target_sdk = 25;
+    compat_act->compat.dex_count = 12;
+    compat_act->compat.loaded_classes = 8420;
+    compat_act->compat.permission_count = 38;
+    compat_act->compat.so_count_arm = 19;
+    snprintf(compat_act->compat.abi_summary, sizeof(compat_act->compat.abi_summary), "ARMv7");
+    snprintf(compat_act->compat.launch_stage, sizeof(compat_act->compat.launch_stage), "Activity.onCreate (API Gap)");
+    snprintf(compat_act->compat.runtime_error, sizeof(compat_act->compat.runtime_error),
+             "Missing AOSP class android.support.v7.app.AppCompatActivity");
+    android_runtime_tick_and_render(rt);
+    assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_compat_720.png") == 0);
+    /* Slanted [ < Back / ] button pops Compatibility Inspector back to Launcher */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 60, 688);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 60, 688);
+    assert(android_runtime_activity_depth(rt) == 0);
     assert(rt->screen_mode == ASCREEN_LAUNCHER);
 
     /* Push an Activity and build a real View hierarchy using the art_framework_bridge_t callbacks */
@@ -262,9 +367,9 @@ static void test_views_launcher_keyboard_and_backstack(void) {
     /* Now 'Q' is NOT consumed so main.c can exit cleanly */
     assert(android_runtime_on_key(rt, ANDROID_KEY_FLAG_DOWN, 'Q') == 0);
 
-    /* Back button in Nav Bar pops Activity back to Launcher */
-    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 120, 692);
-    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 120, 692);
+    /* Back button in BB10 slanted ActionBar pops Activity back to Launcher */
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, 60, 688);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP, 60, 688);
     assert(android_runtime_activity_depth(rt) == 0);
     assert(rt->screen_mode == ASCREEN_LAUNCHER);
 
@@ -272,7 +377,7 @@ static void test_views_launcher_keyboard_and_backstack(void) {
     assert(android_runtime_resize(rt, 1440, 1440) == 0);
     assert(rt->ui_scale == 2);
     assert(android_runtime_get_app_card_center(rt, 0, &cx, &cy) == 0);
-    assert(cx == 372 && cy == 512);
+    assert(cx == 720 && cy == 280);
     android_runtime_tick_and_render(rt);
     assert(canvas_write_png(android_runtime_get_canvas(rt), "/tmp/bb10_test_launcher_1440.png") == 0);
 

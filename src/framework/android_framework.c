@@ -67,18 +67,34 @@ static int ends_with_ci(const char *str, const char *suffix) {
     return 1;
 }
 
+static int str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
 static uint32_t accent_color_for_package(const char *pkg) {
     static const uint32_t k_palette[6] = {
-        0xFF00897Bu, /* Material Teal 600 */
-        0xFF1E88E5u, /* Material Blue 600 */
-        0xFF3949ABu, /* Material Indigo 600 */
-        0xFFF4511Eu, /* Material Deep Orange 600 */
-        0xFF8E24AAu, /* Material Purple 600 */
-        0xFF43A047u  /* Material Green 600 */
+        0xFF0092CCu, /* BB10 Sky Blue */
+        0xFF007AA8u, /* Deep Sky Blue */
+        0xFF00897Bu, /* Teal */
+        0xFF3949ABu, /* Indigo */
+        0xFF8E24AAu, /* Purple */
+        0xFF2E7D32u  /* Forest Green */
     };
     if (!pkg || !*pkg) return k_palette[0];
-    if (strcmp(pkg, "com.bb10.android7.demo") == 0) return k_palette[0];
-    if (strcmp(pkg, "com.bb10.android7.notes") == 0) return k_palette[1];
+    if (str_contains_ci(pkg, "facebook"))  return 0xFF1877F2u; /* Facebook Blue */
+    if (str_contains_ci(pkg, "instagram")) return 0xFFE1306Cu; /* Instagram Magenta */
+    if (strcmp(pkg, "com.bb10.android7.demo") == 0)  return 0xFF0092CCu; /* BB10 Sky Blue */
+    if (strcmp(pkg, "com.bb10.android7.notes") == 0) return 0xFF007AA8u; /* Deep Sky Blue */
     uint32_t h = 2166136261u;
     for (const char *p = pkg; *p; p++) {
         h ^= (unsigned char)*p;
@@ -360,6 +376,9 @@ android_activity_t *afr_push_synthetic_activity(android_runtime_t *rt,
     snprintf(act->title, sizeof(act->title), "%s",
              title ? title : "Android Activity");
     rt->screen_mode = ASCREEN_ACTIVITY;
+    rt->drawer_mode = ADRAWER_NONE;
+    rt->actionbar_hidden = 0;
+    rt->scroll_accum_dy = 0;
     return act;
 }
 
@@ -369,6 +388,10 @@ void afr_pop_activity(android_runtime_t *rt) {
     android_runtime_log(rt, "[ActivityMgr] Closing %s", top->package_name);
     activity_cleanup(top);
     rt->activity_count--;
+
+    rt->drawer_mode = ADRAWER_NONE;
+    rt->actionbar_hidden = 0;
+    rt->scroll_accum_dy = 0;
 
     if (rt->activity_count > 0) {
         android_activity_t *next = afr_top_activity(rt);
@@ -673,12 +696,17 @@ static int pkg_priority(const char *pkg) {
     if (!pkg) return 100;
     if (strcmp(pkg, "com.bb10.android7.demo") == 0) return 0;
     if (strcmp(pkg, "com.bb10.android7.notes") == 0) return 1;
+    if (str_contains_ci(pkg, "facebook")) return 5;
+    if (str_contains_ci(pkg, "instagram")) return 6;
     return 10;
 }
 
 static int compare_packages(const void *a, const void *b) {
     const android_package_info_t *pa = (const android_package_info_t *)a;
     const android_package_info_t *pb = (const android_package_info_t *)b;
+    if (pa->from_downloads != pb->from_downloads) {
+        return pa->from_downloads - pb->from_downloads;
+    }
     int prio_a = pkg_priority(pa->package_name);
     int prio_b = pkg_priority(pb->package_name);
     if (prio_a != prio_b) return prio_a - prio_b;
@@ -692,11 +720,65 @@ static int catalog_has_package(const android_runtime_t *rt, const char *pkg_name
     return 0;
 }
 
+static void format_abi_summary(int so_arm, int so_x86, int so_arm64,
+                               char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    size_t pos = 0;
+    if (so_arm > 0) {
+        pos += (size_t)snprintf(out + pos, out_sz - pos, "ARMv7");
+    }
+    if (so_x86 > 0) {
+        pos += (size_t)snprintf(out + pos, out_sz - pos, "%sx86", pos > 0 ? "+" : "");
+    }
+    if (so_arm64 > 0) {
+        pos += (size_t)snprintf(out + pos, out_sz - pos, "%sARM64", pos > 0 ? "+" : "");
+    }
+    if (pos == 0) {
+        snprintf(out, out_sz, "Pure DEX");
+    }
+}
+
+#ifndef BB10_FRAMEWORK_STANDALONE
+static void inspect_apk_binary_stats(const apk_archive_t *apk,
+                                     int *out_dex,
+                                     int *out_arm,
+                                     int *out_x86,
+                                     int *out_arm64,
+                                     char *abi_out,
+                                     size_t abi_sz) {
+    int dex = apk_count_dex_files(apk);
+    int arm = 0, x86 = 0, arm64 = 0;
+    size_t n = apk_entry_count(apk);
+    for (size_t i = 0; i < n; i++) {
+        const apk_entry_t *e = apk_entry_at(apk, i);
+        if (!e) continue;
+        if (strncmp(e->name, "lib/", 4) != 0) continue;
+        if (!ends_with_ci(e->name, ".so")) continue;
+        if (strncmp(e->name, "lib/armeabi-v7a/", 16) == 0 ||
+            strncmp(e->name, "lib/armeabi/", 12) == 0) {
+            arm++;
+        } else if (strncmp(e->name, "lib/x86/", 8) == 0 ||
+                   strncmp(e->name, "lib/x86_64/", 11) == 0) {
+            x86++;
+        } else if (strncmp(e->name, "lib/arm64-v8a/", 14) == 0) {
+            arm64++;
+        }
+    }
+    if (out_dex) *out_dex = dex > 0 ? dex : 1;
+    if (out_arm) *out_arm = arm;
+    if (out_x86) *out_x86 = x86;
+    if (out_arm64) *out_arm64 = arm64;
+    format_abi_summary(arm, x86, arm64, abi_out, abi_sz);
+}
+#endif
+
 static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
     if (!rt || !dir_path || !*dir_path) return;
     DIR *dir = opendir(dir_path);
     if (!dir) return;
 
+    int is_dl_dir = str_contains_ci(dir_path, "downloads");
     struct dirent *ent = NULL;
     while ((ent = readdir(dir)) != NULL && rt->package_count < ANDROID_MAX_PACKAGES) {
         if (ent->d_name[0] == '.') continue;
@@ -708,12 +790,24 @@ static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
         apk_manifest_t man;
         memset(&man, 0, sizeof(man));
         char err[256] = {0};
+        int dex_cnt = 1;
+        int so_arm = 0, so_x86 = 0, so_arm64 = 0;
+        char abi_summary[64] = "Pure DEX";
 
 #ifndef BB10_FRAMEWORK_STANDALONE
-        if (apk_inspect_file(full_path, &man, err, sizeof(err)) != 0) {
+        apk_archive_t *apk = apk_open(full_path, err, sizeof(err));
+        if (!apk) {
             android_runtime_log(rt, "[PkgMgr] Skipped %s (%s)", ent->d_name, err);
             continue;
         }
+        if (apk_parse_manifest(apk, &man, err, sizeof(err)) != 0) {
+            android_runtime_log(rt, "[PkgMgr] Skipped %s (%s)", ent->d_name, err);
+            apk_close(apk);
+            continue;
+        }
+        inspect_apk_binary_stats(apk, &dex_cnt, &so_arm, &so_x86, &so_arm64,
+                                 abi_summary, sizeof(abi_summary));
+        apk_close(apk);
 #else
         (void)err;
         snprintf(man.package_name, sizeof(man.package_name), "apk.%s", ent->d_name);
@@ -723,6 +817,12 @@ static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
 #endif
         const char *pkg_id = man.package_name[0] ? man.package_name : ent->d_name;
         if (catalog_has_package(rt, pkg_id)) continue;
+
+        struct stat st;
+        uint32_t size_kb = 0;
+        if (stat(full_path, &st) == 0 && st.st_size > 0) {
+            size_kb = (uint32_t)((st.st_size + 1023) / 1024);
+        }
 
         android_package_info_t *info = &rt->packages[rt->package_count++];
         memset(info, 0, sizeof(*info));
@@ -736,16 +836,26 @@ static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
         info->version_code = man.version_code;
         info->min_sdk = man.min_sdk_version > 0 ? man.min_sdk_version : 24;
         info->target_sdk = man.target_sdk_version > 0 ? man.target_sdk_version : 25;
+        info->dex_count = dex_cnt;
+        info->permission_count = (int)man.permission_count;
+        info->so_count_arm = so_arm;
+        info->so_count_x86 = so_x86;
+        info->so_count_arm64 = so_arm64;
+        snprintf(info->abi_summary, sizeof(info->abi_summary), "%s", abi_summary);
+        info->file_size_kb = size_kb;
+        info->from_downloads = is_dl_dir;
         info->accent_color = accent_color_for_package(info->package_name);
 
-        android_runtime_log(rt, "[PkgMgr] Found %s (%s, API %d)",
-                            info->label, info->package_name, info->target_sdk);
+        android_runtime_log(rt, "[PkgMgr] Found %s (%s, API %d, %d DEX, %s)",
+                            info->label, info->package_name, info->target_sdk,
+                            info->dex_count, info->abi_summary);
     }
     closedir(dir);
 }
 
 size_t android_runtime_scan_apks(android_runtime_t *rt) {
     if (!rt) return 0;
+    rt->loading_frames = 24u;
     rt->package_count = 0;
 
     for (size_t i = 0; i < rt->extra_apk_dir_count; i++) {
@@ -770,8 +880,62 @@ size_t android_runtime_scan_apks(android_runtime_t *rt) {
 }
 
 /* =========================================================================
- * Launching Real Android 7.1.2 APKs via APK Reader + ART VM
+ * Clear SharedPreferences & Cache (Right ActionSet Destructive Action)
  * ========================================================================= */
+
+static void afr_clear_prefs_and_cache(android_runtime_t *rt) {
+    if (!rt) return;
+    rt->prefs.count = 0;
+    rt->prefs.loaded_file[0] = '\0';
+    const char *dir_path = rt->prefs.prefs_dir[0] ? rt->prefs.prefs_dir : "data/prefs";
+    DIR *dir = opendir(dir_path);
+    int removed = 0;
+    if (dir) {
+        struct dirent *ent = NULL;
+        while ((ent = readdir(dir)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            if (ends_with_ci(ent->d_name, ".ini")) {
+                char p[512];
+                snprintf(p, sizeof(p), "%s/%s", dir_path, ent->d_name);
+                if (remove(p) == 0) removed++;
+            }
+        }
+        closedir(dir);
+    }
+    android_runtime_log(rt, "[ActionSet] Cleared prefs & cache (%d pref file(s) removed)", removed);
+    afr_show_toast(rt, "Cleared Prefs & Cache", 0);
+}
+
+/* =========================================================================
+ * Launching Real Android 7.1.2 APKs via APK Reader + ART VM
+ * Falls back cleanly to BB10 APK Compatibility Inspector if a huge
+ * production APK hits unimplemented AOSP APIs or attaches no Views.
+ * ========================================================================= */
+
+#ifndef BB10_FRAMEWORK_STANDALONE
+static void capture_recent_launch_logs(const android_runtime_t *rt,
+                                       size_t log_count_before,
+                                       char *out,
+                                       size_t out_sz) {
+    if (!rt || !out || out_sz == 0) return;
+    out[0] = '\0';
+    size_t added = (rt->log_count > log_count_before) ? (rt->log_count - log_count_before) : 0;
+    if (added == 0) return;
+    if (added > 6u) added = 6u;
+    size_t pos = 0;
+    for (size_t i = 0; i < added && pos + 2u < out_sz; i++) {
+        size_t idx = (rt->log_head + ANDROID_MAX_LOG_LINES - added + i) % ANDROID_MAX_LOG_LINES;
+        const char *line = rt->log_lines[idx];
+        int w = snprintf(out + pos, out_sz - pos, "%s%s", i > 0 ? "\n" : "", line);
+        if (w <= 0) break;
+        if ((size_t)w >= out_sz - pos) {
+            pos = out_sz - 1u;
+            break;
+        }
+        pos += (size_t)w;
+    }
+}
+#endif
 
 int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
     if (!rt || !apk_path || !*apk_path) return -1;
@@ -779,6 +943,11 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
         afr_show_toast(rt, "Activity stack full", 0);
         return -2;
     }
+
+    rt->loading_frames = 24u;
+    rt->drawer_mode = ADRAWER_NONE;
+    rt->actionbar_hidden = 0;
+    rt->scroll_accum_dy = 0;
 
 #ifdef BB10_FRAMEWORK_STANDALONE
     android_runtime_log(rt, "[Framework] Standalone launch stub for %s", apk_path);
@@ -802,29 +971,10 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
         return -4;
     }
 
-    art_vm_t *vm = art_vm_create();
-    if (!vm) {
-        apk_close(apk);
-        afr_show_toast(rt, "Failed to create ART VM", 0);
-        return -5;
-    }
-    art_vm_set_bridge(vm, &rt->art_bridge);
-
-    char pkg_safe[160];
-    sanitize_filename(man.package_name[0] ? man.package_name : "app", pkg_safe, sizeof(pkg_safe));
-    char cache_dir[512];
-    snprintf(cache_dir, sizeof(cache_dir), "%s/%s",
-             rt->native_cache_dir[0] ? rt->native_cache_dir : "data/native_cache",
-             pkg_safe);
-    ensure_dir_recursive(cache_dir);
-
-    if (art_vm_load_apk(vm, apk, cache_dir, err, sizeof(err)) != 0) {
-        android_runtime_log(rt, "[ART] Load failed for %s: %s", man.package_name, err);
-        art_vm_destroy(vm);
-        apk_close(apk);
-        afr_show_toast(rt, "DEX load failed", 0);
-        return -6;
-    }
+    int dex_cnt = 1, so_arm = 0, so_x86 = 0, so_arm64 = 0;
+    char abi_summary[96] = "Pure DEX";
+    inspect_apk_binary_stats(apk, &dex_cnt, &so_arm, &so_x86, &so_arm64,
+                             abi_summary, sizeof(abi_summary));
 
     /* Pause current top activity before pushing new one */
     android_activity_t *prev = afr_top_activity(rt);
@@ -839,46 +989,149 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
     memset(act, 0, sizeof(*act));
     act->active = 1;
     act->apk = apk;
-    act->vm = vm;
     snprintf(act->apk_path, sizeof(act->apk_path), "%s", apk_path);
-    snprintf(act->package_name, sizeof(act->package_name), "%s", man.package_name);
-    snprintf(act->class_name, sizeof(act->class_name), "%s", man.main_activity);
-    snprintf(act->title, sizeof(act->title), "%.127s",
-             man.app_label[0] ? man.app_label : man.package_name);
-
-    rt->screen_mode = ASCREEN_ACTIVITY;
-
+    snprintf(act->package_name, sizeof(act->package_name), "%s",
+             man.package_name[0] ? man.package_name : "unknown.package");
     const char *main_cls = man.main_activity;
     if (!main_cls[0] && man.activity_count > 0) {
         main_cls = man.activities[0].name;
     }
+    snprintf(act->class_name, sizeof(act->class_name), "%s", main_cls ? main_cls : "");
+    snprintf(act->title, sizeof(act->title), "%.127s",
+             man.app_label[0] ? man.app_label : act->package_name);
 
-    android_runtime_log(rt, "[ActivityMgr] Launching %s (%s)", act->title, main_cls);
+    /* Populate parsed APK metadata for Compatibility Inspector */
+    snprintf(act->compat.version_name, sizeof(act->compat.version_name), "%s",
+             man.version_name[0] ? man.version_name : "1.0");
+    act->compat.version_code = man.version_code;
+    act->compat.min_sdk = man.min_sdk_version > 0 ? man.min_sdk_version : 21;
+    act->compat.target_sdk = man.target_sdk_version > 0 ? man.target_sdk_version : 25;
+    act->compat.dex_count = dex_cnt;
+    act->compat.permission_count = (int)man.permission_count;
+    act->compat.so_count_arm = so_arm;
+    act->compat.so_count_x86 = so_x86;
+    act->compat.so_count_arm64 = so_arm64;
+    snprintf(act->compat.abi_summary, sizeof(act->compat.abi_summary), "%s", abi_summary);
+
+    rt->screen_mode = ASCREEN_ACTIVITY;
+    size_t log_before = rt->log_count;
+
+    art_vm_t *vm = art_vm_create();
+    if (!vm) {
+        act->compat.is_compat_inspector = 1;
+        snprintf(act->compat.launch_stage, sizeof(act->compat.launch_stage), "ART VM Init");
+        snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error),
+                 "Failed to allocate ART VM instance");
+        android_runtime_log(rt, "[CompatInspector] %s: %s", act->package_name, act->compat.runtime_error);
+        return 0;
+    }
+    act->vm = vm;
+    art_vm_set_bridge(vm, &rt->art_bridge);
+
+    char pkg_safe[160];
+    sanitize_filename(act->package_name, pkg_safe, sizeof(pkg_safe));
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/%s",
+             rt->native_cache_dir[0] ? rt->native_cache_dir : "data/native_cache",
+             pkg_safe);
+    ensure_dir_recursive(cache_dir);
+
+    android_runtime_log(rt, "[ActivityMgr] Launching %s (%s, %d DEX, %s)",
+                        act->title, main_cls && *main_cls ? main_cls : "(no main)",
+                        dex_cnt, abi_summary);
+
+    if (art_vm_load_apk(vm, apk, cache_dir, err, sizeof(err)) != 0) {
+        android_runtime_log(rt, "[ART] Load error for %s: %s", act->package_name, err);
+        act->compat.is_compat_inspector = 1;
+        act->compat.loaded_classes = art_vm_class_count(vm);
+        snprintf(act->compat.launch_stage, sizeof(act->compat.launch_stage), "DEX / Native Load");
+        snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error), "%s",
+                 err[0] ? err : (art_vm_last_error(vm) ? art_vm_last_error(vm) : "DEX/APK load error"));
+        capture_recent_launch_logs(rt, log_before, act->compat.missing_details,
+                                   sizeof(act->compat.missing_details));
+        android_runtime_log(rt, "[CompatInspector] Showing inspector for %s (%s)",
+                            act->package_name, act->compat.launch_stage);
+        return 0;
+    }
+
+    act->compat.loaded_classes = art_vm_class_count(vm);
+    if (art_vm_dex_count(vm) > 0) {
+        act->compat.dex_count = (int)art_vm_dex_count(vm);
+    }
+
+    if (!main_cls || !*main_cls) {
+        act->compat.is_compat_inspector = 1;
+        snprintf(act->compat.launch_stage, sizeof(act->compat.launch_stage), "Manifest Main Activity");
+        snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error),
+                 "No LAUNCHER/MAIN Activity declared in AndroidManifest.xml");
+        capture_recent_launch_logs(rt, log_before, act->compat.missing_details,
+                                   sizeof(act->compat.missing_details));
+        return 0;
+    }
 
     act->java_activity = art_vm_create_activity(vm, main_cls);
     if (!act->java_activity) {
+        const char *vm_err = art_vm_last_error(vm);
         android_runtime_log(rt, "[ART] Failed to create Activity %s: %s",
-                            main_cls, art_vm_last_error(vm));
-        afr_pop_activity(rt);
-        afr_show_toast(rt, "Activity class not found", 0);
-        return -7;
+                            main_cls, vm_err ? vm_err : "class not found");
+        act->compat.is_compat_inspector = 1;
+        snprintf(act->compat.launch_stage, sizeof(act->compat.launch_stage), "Activity Instantiation");
+        snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error),
+                 "Could not instantiate %s: %s",
+                 main_cls, (vm_err && *vm_err) ? vm_err : "unimplemented superclass or class not found");
+        capture_recent_launch_logs(rt, log_before, act->compat.missing_details,
+                                   sizeof(act->compat.missing_details));
+        android_runtime_log(rt, "[CompatInspector] Showing inspector for %s (%s)",
+                            act->package_name, act->compat.launch_stage);
+        return 0;
     }
 
-    if (art_vm_activity_on_create(vm, act->java_activity, NULL) != 0) {
-        android_runtime_log(rt, "[ART] onCreate error: %s", art_vm_last_error(vm));
+    int oc_rc = art_vm_activity_on_create(vm, act->java_activity, NULL);
+    if (oc_rc != 0) {
+        const char *vm_err = art_vm_last_error(vm);
+        android_runtime_log(rt, "[ART] onCreate error: %s", vm_err ? vm_err : "(unknown)");
+        if (vm_err && *vm_err) {
+            snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error), "%s", vm_err);
+        }
     }
-    if (art_vm_activity_on_resume(vm, act->java_activity) != 0) {
-        android_runtime_log(rt, "[ART] onResume error: %s", art_vm_last_error(vm));
+    int or_rc = art_vm_activity_on_resume(vm, act->java_activity);
+    if (or_rc != 0) {
+        const char *vm_err = art_vm_last_error(vm);
+        android_runtime_log(rt, "[ART] onResume error: %s", vm_err ? vm_err : "(unknown)");
+        if (!act->compat.runtime_error[0] && vm_err && *vm_err) {
+            snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error), "%s", vm_err);
+        }
     }
 
     if (act->root_view) {
         canvas_rect_t vp;
         aui_activity_viewport(rt, &vp);
         aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+        android_runtime_log(rt, "[ActivityMgr] %s running (DEX=%zu classes=%zu)",
+                            act->package_name, art_vm_dex_count(vm), art_vm_class_count(vm));
+    } else {
+        /* APK loaded & ran onCreate, but attached no views (e.g. unimplemented AppCompat/Window APIs) */
+        act->compat.is_compat_inspector = 1;
+        snprintf(act->compat.launch_stage, sizeof(act->compat.launch_stage),
+                 oc_rc != 0 ? "Activity.onCreate (API Gap)" : "Activity.onCreate (No View)");
+        if (!act->compat.runtime_error[0]) {
+            const char *vm_err = art_vm_last_error(vm);
+            if (vm_err && *vm_err) {
+                snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error), "%s", vm_err);
+            } else {
+                snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error),
+                         "Activity.onCreate finished without attaching a native View hierarchy "
+                         "(requires additional AOSP AppCompat/Window/LayoutInflater framework APIs).");
+            }
+        }
+        capture_recent_launch_logs(rt, log_before, act->compat.missing_details,
+                                   sizeof(act->compat.missing_details));
+        android_runtime_log(rt, "[CompatInspector] %s (%s, DEX=%d, classes=%zu, ABI=%s)",
+                            act->package_name, act->compat.launch_stage,
+                            act->compat.dex_count, act->compat.loaded_classes,
+                            act->compat.abi_summary);
     }
 
-    android_runtime_log(rt, "[ActivityMgr] %s running (DEX=%zu classes=%zu)",
-                        act->package_name, art_vm_dex_count(vm), art_vm_class_count(vm));
     return 0;
 #endif
 }
@@ -918,37 +1171,159 @@ static void unfocus_activity_edit(android_activity_t *act) {
     }
 }
 
-static void handle_nav_action(android_runtime_t *rt, int btn) {
-    if (btn == 0) {
-        /* Back */
-        if (rt->screen_mode == ASCREEN_DIAGNOSTICS) {
-            rt->screen_mode = rt->prev_screen_mode;
-            if (rt->screen_mode == ASCREEN_ACTIVITY && rt->activity_count == 0) {
-                rt->screen_mode = ASCREEN_LAUNCHER;
+static void switch_root_tab(android_runtime_t *rt, android_screen_mode_t tab) {
+    if (!rt) return;
+    android_activity_t *act = afr_top_activity(rt);
+    unfocus_activity_edit(act);
+    if (rt->screen_mode != tab) {
+        rt->prev_screen_mode = rt->screen_mode;
+    }
+    rt->screen_mode = tab;
+    rt->drawer_mode = ADRAWER_NONE;
+    rt->actionbar_hidden = 0;
+    rt->scroll_accum_dy = 0;
+}
+
+static void trigger_rescan_apks(android_runtime_t *rt) {
+    if (!rt) return;
+    size_t n = android_runtime_scan_apks(rt);
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Scanned %zu Android APK(s)", n);
+    afr_show_toast(rt, msg, 0);
+}
+
+static void handle_back_priority(android_runtime_t *rt) {
+    if (!rt) return;
+    /* Priority per BB10 spec: Restore ActionBar -> Close Drawer -> Pop Activity -> Return to Apps Home -> Scroll top */
+    rt->actionbar_hidden = 0;
+    rt->scroll_accum_dy = 0;
+
+    if (rt->drawer_mode != ADRAWER_NONE) {
+        rt->drawer_mode = ADRAWER_NONE;
+        return;
+    }
+    if (rt->screen_mode == ASCREEN_ACTIVITY && rt->activity_count > 0) {
+        afr_pop_activity(rt);
+        return;
+    }
+    if (rt->screen_mode == ASCREEN_DIAGNOSTICS || rt->screen_mode == ASCREEN_DOWNLOADS) {
+        switch_root_tab(rt, ASCREEN_LAUNCHER);
+        return;
+    }
+    if (rt->launcher_scroll_y > 0) {
+        rt->launcher_scroll_y = 0;
+        return;
+    }
+    afr_show_toast(rt, "BB10 Android 7 Home (Q to exit)", 0);
+}
+
+static void handle_actionbar_slot(android_runtime_t *rt, int slot) {
+    if (!rt) return;
+    switch (slot) {
+        case ABAR_LEFT_SLANT:
+            rt->actionbar_hidden = 0;
+            rt->scroll_accum_dy = 0;
+            if (rt->screen_mode == ASCREEN_ACTIVITY && rt->activity_count > 0) {
+                afr_pop_activity(rt);
+            } else {
+                rt->drawer_mode = (rt->drawer_mode == ADRAWER_LEFT) ? ADRAWER_NONE : ADRAWER_LEFT;
+                android_runtime_log(rt, "[BB10/UI] Left Tab Sidebar %s",
+                                    rt->drawer_mode == ADRAWER_LEFT ? "opened" : "closed");
             }
-        } else if (rt->screen_mode == ASCREEN_ACTIVITY && rt->activity_count > 0) {
-            afr_pop_activity(rt);
-        } else {
-            afr_show_toast(rt, "Launcher Home (Q to exit)", 0);
-        }
-    } else if (btn == 1) {
-        /* Home */
-        android_activity_t *act = afr_top_activity(rt);
-        unfocus_activity_edit(act);
-        rt->screen_mode = ASCREEN_LAUNCHER;
-    } else if (btn == 2) {
-        /* Diagnostics / Logs toggle */
-        if (rt->screen_mode == ASCREEN_DIAGNOSTICS) {
-            rt->screen_mode = rt->prev_screen_mode;
-            if (rt->screen_mode == ASCREEN_ACTIVITY && rt->activity_count == 0) {
+            break;
+        case ABAR_RESCAN:
+            rt->drawer_mode = ADRAWER_NONE;
+            trigger_rescan_apks(rt);
+            break;
+        case ABAR_SIGNATURE:
+            /* Center elevated (( N7 )) circle: return to Apps Home */
+            rt->drawer_mode = ADRAWER_NONE;
+            rt->actionbar_hidden = 0;
+            rt->scroll_accum_dy = 0;
+            if (rt->screen_mode == ASCREEN_ACTIVITY && rt->activity_count > 0) {
+                /* Keep stack or return home cleanly */
+                android_activity_t *act = afr_top_activity(rt);
+                unfocus_activity_edit(act);
                 rt->screen_mode = ASCREEN_LAUNCHER;
+            } else if (rt->screen_mode != ASCREEN_LAUNCHER) {
+                switch_root_tab(rt, ASCREEN_LAUNCHER);
+            } else {
+                rt->launcher_scroll_y = 0;
+                afr_show_toast(rt, "BB10 Android 7.1.2 (API 25)", 0);
             }
-        } else {
-            android_activity_t *act = afr_top_activity(rt);
-            unfocus_activity_edit(act);
-            rt->prev_screen_mode = rt->screen_mode;
-            rt->screen_mode = ASCREEN_DIAGNOSTICS;
-        }
+            break;
+        case ABAR_LOGS:
+            if (rt->screen_mode == ASCREEN_DIAGNOSTICS) {
+                switch_root_tab(rt, ASCREEN_LAUNCHER);
+            } else {
+                switch_root_tab(rt, ASCREEN_DIAGNOSTICS);
+            }
+            break;
+        case ABAR_OVERFLOW:
+            rt->actionbar_hidden = 0;
+            rt->scroll_accum_dy = 0;
+            rt->drawer_mode = (rt->drawer_mode == ADRAWER_RIGHT) ? ADRAWER_NONE : ADRAWER_RIGHT;
+            android_runtime_log(rt, "[BB10/UI] Right ActionSet Menu %s",
+                                rt->drawer_mode == ADRAWER_RIGHT ? "opened" : "closed");
+            break;
+        case ABAR_FLOATING_BACK:
+            handle_back_priority(rt);
+            break;
+        default:
+            break;
+    }
+}
+
+static void handle_left_drawer_item(android_runtime_t *rt, int item) {
+    if (!rt) return;
+    if (item == 0) {
+        switch_root_tab(rt, ASCREEN_LAUNCHER);
+    } else if (item == 1) {
+        switch_root_tab(rt, ASCREEN_DOWNLOADS);
+    } else if (item == 2) {
+        switch_root_tab(rt, ASCREEN_DIAGNOSTICS);
+    } else {
+        rt->drawer_mode = ADRAWER_NONE;
+    }
+}
+
+static void handle_right_drawer_item(android_runtime_t *rt, int item) {
+    if (!rt) return;
+    rt->drawer_mode = ADRAWER_NONE;
+    if (item == 0) {
+        trigger_rescan_apks(rt);
+    } else if (item == 1) {
+        switch_root_tab(rt, ASCREEN_DOWNLOADS);
+        trigger_rescan_apks(rt);
+    } else if (item == 2) {
+        switch_root_tab(rt, ASCREEN_DIAGNOSTICS);
+    } else if (item == 3 && rt->activity_count > 0) {
+        afr_pop_activity(rt);
+    } else if (item == 99) {
+        /* Bottom-pinned destructive action in #D60000 */
+        afr_clear_prefs_and_cache(rt);
+    }
+}
+
+static void update_autohide_on_scroll(android_runtime_t *rt, int delta_scroll, int new_scroll_y) {
+    if (!rt || rt->drawer_mode != ADRAWER_NONE) return;
+    int thresh = 18 * rt->ui_scale;
+    if (new_scroll_y <= 0) {
+        rt->actionbar_hidden = 0;
+        rt->scroll_accum_dy = 0;
+        return;
+    }
+    if ((delta_scroll > 0 && rt->scroll_accum_dy < 0) ||
+        (delta_scroll < 0 && rt->scroll_accum_dy > 0)) {
+        rt->scroll_accum_dy = 0;
+    }
+    rt->scroll_accum_dy += delta_scroll;
+    if (rt->scroll_accum_dy >= thresh && new_scroll_y > thresh) {
+        rt->actionbar_hidden = 1;
+        rt->scroll_accum_dy = 0;
+    } else if (rt->scroll_accum_dy <= -thresh) {
+        rt->actionbar_hidden = 0;
+        rt->scroll_accum_dy = 0;
     }
 }
 
@@ -971,16 +1346,29 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         rt->touch_last_x = x;
         rt->touch_last_y = y;
         rt->touch_dragged = 0;
+        rt->drawer_pressed_item = -1;
 
-        int nav = aui_nav_bar_hit(rt, x, y);
-        rt->nav_pressed_idx = nav;
-        if (nav >= 0) return;
+        /* Active drawers capture all touches above underlying content */
+        if (rt->drawer_mode == ADRAWER_LEFT) {
+            rt->drawer_pressed_item = aui_left_drawer_hit(rt, x, y);
+            return;
+        }
+        if (rt->drawer_mode == ADRAWER_RIGHT) {
+            rt->drawer_pressed_item = aui_right_drawer_hit(rt, x, y);
+            return;
+        }
+
+        int slot = aui_actionbar_hit(rt, x, y);
+        rt->nav_pressed_idx = slot;
+        if (slot >= 0) return;
 
         if (rt->screen_mode == ASCREEN_LAUNCHER) {
             rt->launcher_pressed_card = aui_launcher_hit_card(rt, x, y);
+        } else if (rt->screen_mode == ASCREEN_DOWNLOADS) {
+            rt->launcher_pressed_card = aui_downloads_hit_row(rt, x, y);
         } else if (rt->screen_mode == ASCREEN_ACTIVITY) {
             android_activity_t *act = afr_top_activity(rt);
-            if (act && act->root_view) {
+            if (act && !act->compat.is_compat_inspector && act->root_view) {
                 canvas_rect_t vp;
                 aui_activity_viewport(rt, &vp);
                 aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
@@ -999,9 +1387,12 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         rt->touch_last_x = x;
         rt->touch_last_y = y;
 
+        if (rt->drawer_mode != ADRAWER_NONE) return;
+
         if (abs(dx) > drag_thresh || abs(dy) > drag_thresh) {
             rt->touch_dragged = 1;
             rt->launcher_pressed_card = -1;
+            rt->nav_pressed_idx = ABAR_NONE;
             android_activity_t *act = afr_top_activity(rt);
             if (act && act->pressed_view) {
                 act->pressed_view->pressed = 0;
@@ -1010,24 +1401,43 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         }
 
         if (rt->touch_dragged) {
+            int delta_scroll = -step_y; /* positive when scrolling down content */
             if (rt->screen_mode == ASCREEN_LAUNCHER) {
-                rt->launcher_scroll_y -= step_y;
+                int max_scroll = aui_launcher_max_scroll(rt);
+                rt->launcher_scroll_y += delta_scroll;
                 if (rt->launcher_scroll_y < 0) rt->launcher_scroll_y = 0;
-                int rows = (int)((rt->package_count + 1u) / 2u);
-                int max_scroll = rows * (144 * rt->ui_scale) - 320 * rt->ui_scale;
-                if (max_scroll < 0) max_scroll = 0;
                 if (rt->launcher_scroll_y > max_scroll) rt->launcher_scroll_y = max_scroll;
+                update_autohide_on_scroll(rt, delta_scroll, rt->launcher_scroll_y);
+            } else if (rt->screen_mode == ASCREEN_DOWNLOADS) {
+                int max_scroll = aui_downloads_max_scroll(rt);
+                rt->downloads_scroll_y += delta_scroll;
+                if (rt->downloads_scroll_y < 0) rt->downloads_scroll_y = 0;
+                if (rt->downloads_scroll_y > max_scroll) rt->downloads_scroll_y = max_scroll;
+                update_autohide_on_scroll(rt, delta_scroll, rt->downloads_scroll_y);
+            } else if (rt->screen_mode == ASCREEN_DIAGNOSTICS) {
+                int max_scroll = aui_diag_max_scroll(rt);
+                rt->diag_scroll_y += delta_scroll;
+                if (rt->diag_scroll_y < 0) rt->diag_scroll_y = 0;
+                if (rt->diag_scroll_y > max_scroll) rt->diag_scroll_y = max_scroll;
+                update_autohide_on_scroll(rt, delta_scroll, rt->diag_scroll_y);
             } else if (rt->screen_mode == ASCREEN_ACTIVITY) {
                 android_activity_t *act = afr_top_activity(rt);
-                if (act && act->root_view) {
+                if (act && act->compat.is_compat_inspector) {
+                    int max_scroll = aui_compat_max_scroll(rt);
+                    act->compat.scroll_y += delta_scroll;
+                    if (act->compat.scroll_y < 0) act->compat.scroll_y = 0;
+                    if (act->compat.scroll_y > max_scroll) act->compat.scroll_y = max_scroll;
+                    update_autohide_on_scroll(rt, delta_scroll, act->compat.scroll_y);
+                } else if (act && act->root_view) {
                     android_view_t *hit = aview_hit_test(act->root_view, x, y);
                     android_view_t *sc = aview_find_scroll_ancestor(hit ? hit : act->root_view);
                     if (sc) {
-                        sc->scroll_y -= step_y;
+                        sc->scroll_y += delta_scroll;
                         int max_sc = sc->content_h - sc->h;
                         if (max_sc < 0) max_sc = 0;
                         if (sc->scroll_y < 0) sc->scroll_y = 0;
                         if (sc->scroll_y > max_sc) sc->scroll_y = max_sc;
+                        update_autohide_on_scroll(rt, delta_scroll, sc->scroll_y);
                     }
                 }
             }
@@ -1036,11 +1446,13 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         int was_drag = rt->touch_dragged;
         int pressed_nav = rt->nav_pressed_idx;
         int pressed_card = rt->launcher_pressed_card;
+        int pressed_drawer = rt->drawer_pressed_item;
 
         rt->touch_down = 0;
         rt->touch_dragged = 0;
-        rt->nav_pressed_idx = -1;
+        rt->nav_pressed_idx = ABAR_NONE;
         rt->launcher_pressed_card = -1;
+        rt->drawer_pressed_item = -1;
 
         android_activity_t *act = afr_top_activity(rt);
         if (act && act->pressed_view) {
@@ -1050,32 +1462,48 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
 
         if (was_drag) return;
 
-        /* Bottom Nav Bar tap */
-        int nav = aui_nav_bar_hit(rt, x, y);
-        if (nav >= 0 && (pressed_nav == nav || pressed_nav < 0)) {
-            handle_nav_action(rt, nav);
+        /* Handle Drawer taps or scrim dismissal */
+        if (rt->drawer_mode == ADRAWER_LEFT) {
+            int hit = aui_left_drawer_hit(rt, x, y);
+            if (hit >= 0 && (pressed_drawer < 0 || pressed_drawer == hit)) {
+                handle_left_drawer_item(rt, hit);
+            } else if (hit == -2) {
+                /* Scrim tap dismisses drawer */
+                rt->drawer_mode = ADRAWER_NONE;
+            }
+            return;
+        }
+        if (rt->drawer_mode == ADRAWER_RIGHT) {
+            int hit = aui_right_drawer_hit(rt, x, y);
+            if (hit >= 0 && (pressed_drawer < 0 || pressed_drawer == hit)) {
+                handle_right_drawer_item(rt, hit);
+            } else if (hit == -2) {
+                rt->drawer_mode = ADRAWER_NONE;
+            }
+            return;
+        }
+
+        /* Bottom BB10 ActionBar (or FloatingBackBtn when auto-hidden) */
+        int slot = aui_actionbar_hit(rt, x, y);
+        if (slot >= 0 && (pressed_nav == slot || pressed_nav < 0)) {
+            handle_actionbar_slot(rt, slot);
             return;
         }
 
         if (rt->screen_mode == ASCREEN_LAUNCHER) {
-            if (aui_launcher_hit_rescan(rt, x, y)) {
-                size_t n = android_runtime_scan_apks(rt);
-                char msg[64];
-                snprintf(msg, sizeof(msg), "Scanned %zu Android APK(s)", n);
-                afr_show_toast(rt, msg, 0);
-                return;
-            }
             int card = aui_launcher_hit_card(rt, x, y);
             if (card >= 0 && (size_t)card < rt->package_count &&
                 (pressed_card < 0 || pressed_card == card)) {
                 (void)android_runtime_launch_apk(rt, rt->packages[card].apk_path);
             }
-        } else if (rt->screen_mode == ASCREEN_ACTIVITY && act) {
-            if (aui_appbar_close_hit(rt, x, y)) {
-                afr_pop_activity(rt);
-                return;
+        } else if (rt->screen_mode == ASCREEN_DOWNLOADS) {
+            int row = aui_downloads_hit_row(rt, x, y);
+            if (row >= 0 && (size_t)row < rt->package_count &&
+                (pressed_card < 0 || pressed_card == row)) {
+                (void)android_runtime_launch_apk(rt, rt->packages[row].apk_path);
             }
-            if (act->root_view) {
+        } else if (rt->screen_mode == ASCREEN_ACTIVITY && act) {
+            if (!act->compat.is_compat_inspector && act->root_view) {
                 canvas_rect_t vp;
                 aui_activity_viewport(rt, &vp);
                 aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
@@ -1101,21 +1529,25 @@ int android_runtime_on_key(android_runtime_t *rt, int flags, int sym) {
     if (!rt) return 0;
     int is_down = (flags & ANDROID_KEY_FLAG_DOWN) != 0;
 
-    /* Escape unfocuses EditText or acts as Android Back */
+    /* Escape closes open drawer, unfocuses EditText, or acts as BB10 Back */
     if (is_down && (sym == 0x1B || sym == 0xF01B || sym == 0xFF1B)) {
+        if (rt->drawer_mode != ADRAWER_NONE) {
+            rt->drawer_mode = ADRAWER_NONE;
+            return 1;
+        }
         android_activity_t *act = afr_top_activity(rt);
         if (rt->screen_mode == ASCREEN_ACTIVITY && act && act->focused_view) {
             unfocus_activity_edit(act);
             return 1;
         }
         if (rt->screen_mode != ASCREEN_LAUNCHER) {
-            handle_nav_action(rt, 0);
+            handle_back_priority(rt);
             return 1;
         }
         return 0;
     }
 
-    if (rt->screen_mode == ASCREEN_ACTIVITY) {
+    if (rt->screen_mode == ASCREEN_ACTIVITY && rt->drawer_mode == ADRAWER_NONE) {
         android_activity_t *act = afr_top_activity(rt);
         if (act && act->focused_view && act->focused_view->kind == AVIEW_EDIT_TEXT) {
             int rc = aview_handle_key(act->focused_view, flags, sym);
@@ -1145,9 +1577,11 @@ android_runtime_t *android_runtime_create(int width, int height,
     rt->height = height;
     rt->ui_scale = (width >= 1200) ? 2 : 1;
     rt->launcher_pressed_card = -1;
-    rt->nav_pressed_idx = -1;
+    rt->nav_pressed_idx = ABAR_NONE;
+    rt->drawer_pressed_item = -1;
     rt->screen_mode = ASCREEN_LAUNCHER;
     rt->prev_screen_mode = ASCREEN_LAUNCHER;
+    rt->drawer_mode = ADRAWER_NONE;
 
     snprintf(rt->prefs.prefs_dir, sizeof(rt->prefs.prefs_dir), "data/prefs");
     snprintf(rt->native_cache_dir, sizeof(rt->native_cache_dir), "data/native_cache");
@@ -1191,10 +1625,11 @@ android_runtime_t *android_runtime_create(int width, int height,
     }
 
     afr_init_art_bridge(rt);
-    android_runtime_log(rt, "[Framework] Android 7.1.2 (API 25) runtime ready (%dx%d scale=%dx)",
+    android_runtime_log(rt, "[Framework] BB10 Cascades Android 7.1.2 (API 25) ready (%dx%d scale=%dx)",
                         width, height, rt->ui_scale);
 
     size_t count = android_runtime_scan_apks(rt);
+    rt->loading_frames = 0; /* Ready immediately on initial boot */
     android_runtime_log(rt, "[PkgMgr] Catalog ready: %zu APK(s) discovered", count);
     return rt;
 }
@@ -1215,6 +1650,9 @@ void android_runtime_tick_and_render(android_runtime_t *rt) {
 
     if (rt->toast.active && rt->frame >= rt->toast.expire_frame) {
         rt->toast.active = 0;
+    }
+    if (rt->loading_frames > 0) {
+        rt->loading_frames--;
     }
 
     aui_render_frame(rt);
