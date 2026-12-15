@@ -1,0 +1,414 @@
+#ifndef BB10_ANDROID_FRAMEWORK_INTERNAL_H
+#define BB10_ANDROID_FRAMEWORK_INTERNAL_H
+
+#include "android_runtime.h"
+
+#ifdef BB10_FRAMEWORK_STANDALONE
+/* Standalone build compat declarations matching exact M3 apk_reader.h & art_vm.h */
+#define APK_MAX_PERMISSIONS 64
+#define APK_MAX_ACTIVITIES  32
+
+typedef struct apk_archive apk_archive_t;
+typedef struct apk_resources apk_resources_t;
+
+typedef struct {
+    char name[256];
+    char label[128];
+    int is_launcher;
+    int is_main;
+} apk_activity_info_t;
+
+typedef struct {
+    char package_name[256];
+    char version_name[64];
+    int32_t version_code;
+    int32_t min_sdk_version;
+    int32_t target_sdk_version;
+    char app_label[128];
+    uint32_t app_label_res_id;
+    char main_activity[256];
+    size_t activity_count;
+    apk_activity_info_t activities[APK_MAX_ACTIVITIES];
+    size_t permission_count;
+    char permissions[APK_MAX_PERMISSIONS][128];
+    uint32_t icon_res_id;
+    char icon_path[256];
+} apk_manifest_t;
+
+typedef struct art_vm art_vm_t;
+typedef struct art_object art_object_t;
+
+typedef enum {
+    ART_VAL_VOID = 0,
+    ART_VAL_INT,
+    ART_VAL_LONG,
+    ART_VAL_FLOAT,
+    ART_VAL_DOUBLE,
+    ART_VAL_OBJECT
+} art_val_kind_t;
+
+typedef struct {
+    art_val_kind_t kind;
+    union {
+        int32_t i;
+        int64_t j;
+        float f;
+        double d;
+        art_object_t *l;
+    } v;
+} art_value_t;
+
+typedef struct art_framework_bridge {
+    void *user_data;
+    int (*invoke_method)(void *user_data, art_vm_t *vm, const char *class_desc,
+                         const char *method_name, const char *method_sig,
+                         art_object_t *this_obj, const art_value_t *args,
+                         int arg_count, art_value_t *out_ret);
+    void (*log_print)(void *user_data, int prio, const char *tag, const char *msg);
+    void *(*view_create)(void *user_data, const char *view_type, art_object_t *java_view);
+    void (*view_add_child)(void *user_data, void *parent_peer, void *child_peer);
+    void (*view_remove_all)(void *user_data, void *parent_peer);
+    void (*view_set_orientation)(void *user_data, void *layout_peer, int orientation);
+    void (*view_set_padding)(void *user_data, void *view_peer, int left, int top, int right, int bottom);
+    void (*view_set_background_color)(void *user_data, void *view_peer, uint32_t argb);
+    void (*view_set_visibility)(void *user_data, void *view_peer, int visibility);
+    void (*view_set_id)(void *user_data, void *view_peer, int32_t id);
+    void *(*view_find_by_id)(void *user_data, void *root_peer, int32_t id);
+    void (*view_set_on_click_listener)(void *user_data, void *view_peer,
+                                       art_object_t *listener_obj, art_object_t *view_obj);
+    void (*text_set_text)(void *user_data, void *view_peer, const char *text);
+    const char *(*text_get_text)(void *user_data, void *view_peer);
+    void (*text_set_hint)(void *user_data, void *view_peer, const char *hint);
+    void (*text_set_text_size)(void *user_data, void *view_peer, float sp);
+    void (*text_set_text_color)(void *user_data, void *view_peer, uint32_t argb);
+    void (*activity_set_content_view)(void *user_data, art_object_t *activity_obj, void *root_view_peer);
+    void (*activity_set_title)(void *user_data, art_object_t *activity_obj, const char *title);
+    void (*activity_finish)(void *user_data, art_object_t *activity_obj);
+    void (*activity_start_activity)(void *user_data, const char *target_class, const char *action);
+    const char *(*context_get_package_name)(void *user_data);
+    const char *(*context_get_files_dir)(void *user_data);
+    void (*toast_show)(void *user_data, const char *text, int duration);
+    const char *(*prefs_get_string)(void *user_data, const char *prefs_name,
+                                    const char *key, const char *def_val);
+    void (*prefs_put_string)(void *user_data, const char *prefs_name,
+                             const char *key, const char *val);
+    int32_t (*prefs_get_int)(void *user_data, const char *prefs_name,
+                             const char *key, int32_t def_val);
+    void (*prefs_put_int)(void *user_data, const char *prefs_name,
+                          const char *key, int32_t val);
+    void *(*audio_open)(void *user_data, int sample_rate, int channels, int encoding);
+    int (*audio_write)(void *user_data, void *audio_peer, const void *pcm_data, int size_bytes);
+    void (*audio_close)(void *user_data, void *audio_peer);
+    int (*http_get)(void *user_data, const char *url,
+                    char *resp_buf, size_t resp_buf_sz, int *out_status);
+    int (*gms_is_available)(void *user_data);
+} art_framework_bridge_t;
+
+#else
+#include "../apk/apk_reader.h"
+#include "../dalvik_art/art_vm.h"
+#endif
+
+/* --- Constants --- */
+#define ANDROID_MAX_PACKAGES       32
+#define ANDROID_MAX_ACTIVITIES     8
+#define ANDROID_MAX_VIEW_CHILDREN  48
+#define ANDROID_MAX_LOG_LINES      64
+#define ANDROID_MAX_LOADED_DSOS    32
+#define ANDROID_MAX_LOOPER_MSGS    64
+#define ANDROID_MAX_PREF_ENTRIES   128
+#define ANDROID_VIEW_TEXT_CAP      1024
+
+/* View types */
+typedef enum {
+    AVIEW_BASE = 0,
+    AVIEW_LINEAR_LAYOUT,
+    AVIEW_FRAME_LAYOUT,
+    AVIEW_SCROLL_VIEW,
+    AVIEW_TEXT_VIEW,
+    AVIEW_BUTTON,
+    AVIEW_EDIT_TEXT,
+    AVIEW_SURFACE_VIEW,
+    AVIEW_WEB_VIEW
+} android_view_kind_t;
+
+typedef enum {
+    AVIEW_VISIBLE   = 0,
+    AVIEW_INVISIBLE = 4,
+    AVIEW_GONE      = 8
+} android_visibility_t;
+
+typedef enum {
+    AORIENT_HORIZONTAL = 0,
+    AORIENT_VERTICAL   = 1
+} android_orientation_t;
+
+typedef struct android_view android_view_t;
+typedef void (*android_native_click_fn)(android_view_t *view, void *user_data);
+
+struct android_view {
+    android_view_kind_t kind;
+    int32_t id;
+    int visibility;
+    int orientation; /* LinearLayout */
+
+    /* Layout box in screen pixels */
+    int x;
+    int y;
+    int w;
+    int h;
+    int measured_w;
+    int measured_h;
+
+    /* Padding in logical dp (scaled by ui_scale during layout) */
+    int pad_l;
+    int pad_t;
+    int pad_r;
+    int pad_b;
+    int has_custom_padding;
+
+    /* Styling */
+    uint32_t bg_color;
+    int has_bg_color;
+    uint32_t text_color;
+    int has_text_color;
+    float text_size_sp;
+
+    /* Text / EditText */
+    char text[ANDROID_VIEW_TEXT_CAP];
+    char hint[256];
+    int focused;
+    int pressed;
+    int scroll_y;
+    int content_h;
+
+    /* Tree links */
+    android_view_t *parent;
+    android_view_t *children[ANDROID_MAX_VIEW_CHILDREN];
+    size_t child_count;
+
+    /* Back-references to ART objects & callbacks */
+    art_object_t *java_view_obj;
+    art_object_t *click_listener_obj;
+    art_object_t *click_view_obj;
+    android_native_click_fn native_on_click;
+    void *native_click_ud;
+
+    /* SurfaceView optional draw callback */
+    void (*surface_draw_fn)(canvas_t *c, const android_view_t *v, void *ud);
+    void *surface_ud;
+};
+
+/* Package catalog entry */
+typedef struct {
+    char apk_path[512];
+    char package_name[256];
+    char label[128];
+    char main_activity[256];
+    char version_name[64];
+    int32_t version_code;
+    int32_t min_sdk;
+    int32_t target_sdk;
+    uint32_t accent_color;
+    int is_synthetic;
+} android_package_info_t;
+
+/* Activity instance on the back-stack */
+typedef struct {
+    char package_name[256];
+    char class_name[256];
+    char title[128];
+    char apk_path[512];
+    int active;
+    int paused;
+    int finishing;
+
+    apk_archive_t *apk;
+    art_vm_t *vm;
+    art_object_t *java_activity;
+
+    android_view_t *root_view;
+    android_view_t *focused_view;
+    android_view_t *pressed_view;
+
+    /* Track all allocated views owned by this activity for clean teardown */
+    android_view_t **owned_views;
+    size_t owned_count;
+    size_t owned_cap;
+} android_activity_t;
+
+/* In-process Looper / Handler message queue */
+typedef void (*android_looper_cb)(void *user_data, int what, int arg1, void *obj);
+
+typedef struct {
+    int what;
+    int arg1;
+    void *obj;
+    android_looper_cb cb;
+    void *user_data;
+    uint64_t deliver_frame;
+} android_looper_msg_t;
+
+typedef struct {
+    android_looper_msg_t items[ANDROID_MAX_LOOPER_MSGS];
+    size_t count;
+} android_looper_t;
+
+/* SharedPreferences key-value store */
+typedef struct {
+    char key[128];
+    char value[512];
+} android_pref_entry_t;
+
+typedef struct {
+    char prefs_dir[256];
+    char loaded_file[512];
+    android_pref_entry_t entries[ANDROID_MAX_PREF_ENTRIES];
+    size_t count;
+    char tmp_ret[512];
+} android_prefs_store_t;
+
+/* Toast state */
+typedef struct {
+    int active;
+    char text[256];
+    unsigned int expire_frame;
+} android_toast_t;
+
+/* Screen mode */
+typedef enum {
+    ASCREEN_LAUNCHER = 0,
+    ASCREEN_ACTIVITY,
+    ASCREEN_DIAGNOSTICS
+} android_screen_mode_t;
+
+/* Main runtime structure */
+struct android_runtime {
+    int width;
+    int height;
+    int ui_scale; /* 1 for 720p, 2 for 1440p */
+    int headless;
+    unsigned int frame;
+    int wants_exit;
+
+    canvas_t canvas;
+    gl_presenter_t presenter;
+
+    android_screen_mode_t screen_mode;
+    android_screen_mode_t prev_screen_mode;
+
+    /* PackageManager */
+    android_package_info_t packages[ANDROID_MAX_PACKAGES];
+    size_t package_count;
+    char extra_apk_dirs[4][256];
+    size_t extra_apk_dir_count;
+    int launcher_pressed_card;
+    int launcher_scroll_y;
+    int nav_pressed_idx; /* -1 none, 0 back, 1 home, 2 info */
+
+    /* Touch tracking for tap & scroll */
+    int touch_down;
+    int touch_start_x;
+    int touch_start_y;
+    int touch_last_x;
+    int touch_last_y;
+    int touch_dragged;
+
+    /* ActivityManager back-stack */
+    android_activity_t activities[ANDROID_MAX_ACTIVITIES];
+    size_t activity_count;
+
+    /* Looper & SharedPreferences & Toast */
+    android_looper_t looper;
+    android_prefs_store_t prefs;
+    android_toast_t toast;
+    char native_cache_dir[256];
+    char files_dir[256];
+
+    /* Diagnostics & Log Ring Buffer */
+    int diag_m2a_ok;
+    int diag_m2b_ok;
+    size_t diag_shim_count;
+    char diag_m2a_detail[256];
+    char loaded_dsos[ANDROID_MAX_LOADED_DSOS][96];
+    size_t loaded_dso_count;
+    char log_lines[ANDROID_MAX_LOG_LINES][160];
+    size_t log_head;
+    size_t log_count;
+    int diag_scroll_y;
+
+    /* External log sink */
+    android_runtime_log_fn log_fn;
+    void *log_user_data;
+
+    /* M5 bridge stats */
+    int m5_audio_hw_available;
+    size_t m5_audio_bytes_written;
+    size_t m5_http_requests;
+    int m5_gms_calls;
+
+    /* ART framework bridge table */
+    art_framework_bridge_t art_bridge;
+};
+
+/* --- View Subsystem API (src/framework/android_views.c) --- */
+android_view_t *aview_create(android_view_kind_t kind);
+android_view_t *aview_create_by_name(const char *type_name);
+void aview_free(android_view_t *v);
+void aview_add_child(android_view_t *parent, android_view_t *child);
+void aview_remove_all_children(android_view_t *parent);
+android_view_t *aview_find_by_id(android_view_t *root, int32_t id);
+void aview_set_text(android_view_t *v, const char *text);
+const char *aview_get_text(const android_view_t *v);
+void aview_set_hint(android_view_t *v, const char *hint);
+
+void aview_layout_tree(android_view_t *root, int x, int y, int w, int h, int ui_scale);
+void aview_render_tree(canvas_t *c, const android_view_t *root, int ui_scale, unsigned int frame);
+android_view_t *aview_hit_test(android_view_t *root, int px, int py);
+android_view_t *aview_find_scroll_ancestor(android_view_t *v);
+int aview_handle_key(android_view_t *focused, int flags, int sym);
+
+/* Launcher, Activity chrome, Toast & Diagnostics rendering (android_views.c) */
+void aui_render_frame(android_runtime_t *rt);
+int aui_launcher_card_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out);
+int aui_launcher_hit_card(const android_runtime_t *rt, int x, int y);
+int aui_launcher_hit_rescan(const android_runtime_t *rt, int x, int y);
+int aui_nav_bar_hit(const android_runtime_t *rt, int x, int y);
+int aui_appbar_close_hit(const android_runtime_t *rt, int x, int y);
+void aui_activity_viewport(const android_runtime_t *rt, canvas_rect_t *out);
+
+/* --- Framework Internal Helpers (src/framework/android_framework.c) --- */
+void afr_show_toast(android_runtime_t *rt, const char *text, int duration);
+int afr_looper_post(android_looper_t *looper, int what, int arg1, void *obj,
+                    android_looper_cb cb, void *ud, uint64_t deliver_frame);
+size_t afr_looper_pump(android_looper_t *looper, uint64_t current_frame);
+const char *afr_prefs_get_string(android_prefs_store_t *store, const char *pkg,
+                                 const char *key, const char *def_val);
+void afr_prefs_put_string(android_prefs_store_t *store, const char *pkg,
+                          const char *key, const char *val);
+int32_t afr_prefs_get_int(android_prefs_store_t *store, const char *pkg,
+                          const char *key, int32_t def_val);
+void afr_prefs_put_int(android_prefs_store_t *store, const char *pkg,
+                       const char *key, int32_t val);
+void afr_init_art_bridge(android_runtime_t *rt);
+android_activity_t *afr_top_activity(android_runtime_t *rt);
+android_activity_t *afr_push_synthetic_activity(android_runtime_t *rt,
+                                                const char *pkg,
+                                                const char *title);
+void afr_pop_activity(android_runtime_t *rt);
+void afr_dispatch_view_click(android_runtime_t *rt, android_view_t *v);
+
+/* --- Milestone 5 Bridges (src/framework/android_m5_bridges.c) --- */
+void *m5_audio_open(void *user_data, int sample_rate, int channels, int encoding);
+int m5_audio_write(void *user_data, void *audio_peer, const void *pcm_data, int size_bytes);
+void m5_audio_close(void *user_data, void *audio_peer);
+
+int m5_http_get(void *user_data, const char *url,
+                char *resp_buf, size_t resp_buf_sz, int *out_status);
+int m5_webview_extract_text(const char *html, char *out_text, size_t out_sz);
+
+int m5_gms_is_available(void *user_data);
+const char *m5_gms_get_stub_account(void);
+const char *m5_gms_get_stub_gcm_token(void);
+
+#endif /* BB10_ANDROID_FRAMEWORK_INTERNAL_H */
