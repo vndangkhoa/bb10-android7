@@ -913,6 +913,36 @@ static void test_real_facebook_lite_render(const char *apk_path) {
     apk_close(ctx.apk);
 }
 
+static void test_icon_extraction(const char *apk_path, const char *expect_substr, int expect_found) {
+    char err[256] = {0};
+    apk_archive_t *apk = apk_open(apk_path, err, sizeof(err));
+    assert(apk != NULL);
+    apk_manifest_t mf;
+    assert(apk_parse_manifest(apk, &mf, err, sizeof(err)) == 0);
+
+    uint8_t *png = NULL;
+    size_t png_sz = 0;
+    char entry_name[256] = {0};
+    int rc = apk_extract_icon_png_mem(apk, &mf, &png, &png_sz, entry_name, sizeof(entry_name));
+    if (expect_found) {
+        assert(rc == 0 && png != NULL && png_sz >= 24);
+        assert(png[0] == 0x89 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G');
+        if (expect_substr && expect_substr[0]) {
+            assert(strstr(entry_name, expect_substr) != NULL);
+        }
+        char tmp_out[320];
+        snprintf(tmp_out, sizeof(tmp_out), "/tmp/bb10_test_icon_%s.png", mf.package_name);
+        assert(apk_extract_icon_png(apk, &mf, tmp_out) == 0);
+        assert(file_exists(tmp_out));
+        printf("    [PASS] icon extract %s -> %s (%zu bytes)\n", mf.package_name, entry_name, png_sz);
+        free(png);
+    } else {
+        assert(rc != 0 && png == NULL);
+        printf("    [PASS] icon extract %s -> no PNG (triggers 144x144 monogram fallback)\n", mf.package_name);
+    }
+    apk_close(apk);
+}
+
 static void test_optional_real_apks(void) {
     const char *dir = getenv("BB10_REAL_APK_DIR");
     if (!dir || !*dir) dir = "simulator/apks";
@@ -931,11 +961,13 @@ static void test_optional_real_apks(void) {
     if (file_exists(bmi_path)) {
         test_real_layout_apk(bmi_path, "com.github.characterdog.bmicalculator",
                              "BMI Calculator", "activity_main");
+        test_icon_extraction(bmi_path, ".png", 1);
     }
     if (file_exists(fblite_path)) {
         test_real_layout_apk(fblite_path, "com.facebook.lite",
                              "Lite", "clientmain_activity");
         test_real_facebook_lite_render(fblite_path);
+        test_icon_extraction(fblite_path, "xxhdpi", 1);
     }
     if (file_exists(fb_path)) {
         test_real_production_apk(fb_path, "com.facebook.katana", "Facebook");
@@ -951,6 +983,7 @@ int main(int argc, char **argv) {
 
     test_demo_apk(demo_apk);
     test_notes_multidex_apk(notes_apk);
+    test_icon_extraction(demo_apk, NULL, 0);
     test_libcore_and_vm_primitives();
     test_io_zlib_graphics_primitives();
     test_optional_real_apks();

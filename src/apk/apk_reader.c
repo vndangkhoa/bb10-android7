@@ -678,3 +678,219 @@ int apk_inspect_file(const char *apk_path,
     apk_close(apk);
     return rc;
 }
+
+static int apk_str_contains_ci(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int apk_str_ends_with_ci(const char *s, const char *suffix) {
+    if (!s || !suffix) return 0;
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) return 0;
+    const char *p = s + (slen - suflen);
+    for (size_t i = 0; i < suflen; i++) {
+        char a = p[i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int is_valid_png_buffer(const uint8_t *buf, size_t sz) {
+    static const uint8_t k_png_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (!buf || sz < 24) return 0;
+    return memcmp(buf, k_png_sig, sizeof(k_png_sig)) == 0;
+}
+
+static int score_fallback_icon_entry(const char *name) {
+    if (!name || !apk_str_ends_with_ci(name, ".png")) return -1;
+    int is_mipmap = (strncmp(name, "res/mipmap", 10) == 0);
+    int is_drawable = (strncmp(name, "res/drawable", 12) == 0);
+    if (!is_mipmap && !is_drawable) return -1;
+
+    const char *slash = strrchr(name, '/');
+    const char *base = slash ? (slash + 1) : name;
+
+    int has_launcher = apk_str_contains_ci(base, "launcher");
+    int has_icon = apk_str_contains_ci(base, "icon");
+    if (!has_launcher && !has_icon) return -1;
+
+    /* Skip non-app UI icons and adaptive icon split layers when possible */
+    if (apk_str_contains_ci(base, "notify") ||
+        apk_str_contains_ci(base, "notification") ||
+        apk_str_contains_ci(base, "rotate") ||
+        apk_str_contains_ci(base, "arrow") ||
+        apk_str_contains_ci(base, "badge")) {
+        return -1;
+    }
+
+    int score = 0;
+    if (is_mipmap && has_launcher) score += 10000;
+    else if (is_drawable && has_launcher) score += 8000;
+    else if (is_mipmap && has_icon) score += 6000;
+    else score += 4000;
+
+    if (apk_str_contains_ci(base, "background") ||
+        apk_str_contains_ci(base, "foreground") ||
+        apk_str_contains_ci(base, "monochrome")) {
+        score -= 3500;
+    }
+    if (apk_str_ends_with_ci(base, ".9.png")) {
+        score -= 2000;
+    }
+    if (!apk_str_contains_ci(base, "round")) {
+        score += 300;
+    }
+
+    if (apk_str_contains_ci(name, "xxxhdpi")) score += 640;
+    else if (apk_str_contains_ci(name, "xxhdpi")) score += 480;
+    else if (apk_str_contains_ci(name, "xhdpi")) score += 320;
+    else if (apk_str_contains_ci(name, "hdpi")) score += 240;
+    else if (apk_str_contains_ci(name, "tvdpi")) score += 213;
+    else if (apk_str_contains_ci(name, "mdpi")) score += 160;
+    else if (apk_str_contains_ci(name, "ldpi")) score += 120;
+    else score += 100;
+
+    return score;
+}
+
+int apk_extract_icon_png_mem(const apk_archive_t *apk,
+                             const apk_manifest_t *manifest,
+                             uint8_t **out_png,
+                             size_t *out_size,
+                             char *out_entry_name,
+                             size_t out_entry_name_sz) {
+    if (!apk || !out_png || !out_size) return -1;
+    *out_png = NULL;
+    *out_size = 0;
+    if (out_entry_name && out_entry_name_sz > 0) out_entry_name[0] = '\0';
+
+    /* 1. Try resolving manifest->icon_res_id via resources.arsc for highest-DPI .png */
+    if (manifest && manifest->icon_res_id != 0) {
+        uint8_t *arsc = NULL;
+        size_t arsc_sz = 0;
+        if (apk_read_entry(apk, "resources.arsc", &arsc, &arsc_sz) == 0 && arsc) {
+            char best_entry[256];
+            if (apk_resources_find_best_png(arsc, arsc_sz, manifest->icon_res_id,
+                                            best_entry, sizeof(best_entry)) == 0) {
+                uint8_t *buf = NULL;
+                size_t sz = 0;
+                if (apk_read_entry(apk, best_entry, &buf, &sz) == 0) {
+                    if (is_valid_png_buffer(buf, sz)) {
+                        free(arsc);
+                        *out_png = buf;
+                        *out_size = sz;
+                        if (out_entry_name && out_entry_name_sz > 0) {
+                            snprintf(out_entry_name, out_entry_name_sz, "%s", best_entry);
+                        }
+                        return 0;
+                    }
+                    free(buf);
+                }
+            }
+            free(arsc);
+        }
+    }
+
+    /* 2. Try direct manifest->icon_path if it points to a .png entry */
+    if (manifest && manifest->icon_path[0] && apk_str_ends_with_ci(manifest->icon_path, ".png")) {
+        uint8_t *buf = NULL;
+        size_t sz = 0;
+        if (apk_read_entry(apk, manifest->icon_path, &buf, &sz) == 0) {
+            if (is_valid_png_buffer(buf, sz)) {
+                *out_png = buf;
+                *out_size = sz;
+                if (out_entry_name && out_entry_name_sz > 0) {
+                    snprintf(out_entry_name, out_entry_name_sz, "%s", manifest->icon_path);
+                }
+                return 0;
+            }
+            free(buf);
+        }
+    }
+
+    /* 3. Fallback: scan APK entries for res/mipmap* and res/drawable* launcher/icon PNGs */
+    int best_score = -1;
+    const char *best_name = NULL;
+    for (size_t i = 0; i < apk->entry_count; i++) {
+        const char *ename = apk->entries[i].name;
+        int sc = score_fallback_icon_entry(ename);
+        if (sc > best_score) {
+            best_score = sc;
+            best_name = ename;
+        }
+    }
+
+    if (best_name) {
+        uint8_t *buf = NULL;
+        size_t sz = 0;
+        if (apk_read_entry(apk, best_name, &buf, &sz) == 0) {
+            if (is_valid_png_buffer(buf, sz)) {
+                *out_png = buf;
+                *out_size = sz;
+                if (out_entry_name && out_entry_name_sz > 0) {
+                    snprintf(out_entry_name, out_entry_name_sz, "%s", best_name);
+                }
+                return 0;
+            }
+            free(buf);
+        }
+    }
+
+    return -1;
+}
+
+int apk_extract_icon_png(const apk_archive_t *apk,
+                         const apk_manifest_t *manifest,
+                         const char *out_png_path) {
+    if (!apk || !out_png_path || !*out_png_path) return -1;
+
+    uint8_t *png = NULL;
+    size_t png_sz = 0;
+    if (apk_extract_icon_png_mem(apk, manifest, &png, &png_sz, NULL, 0) != 0 || !png) {
+        return -1;
+    }
+
+    /* Ensure parent directory exists */
+    const char *slash = strrchr(out_png_path, '/');
+    if (slash && slash > out_png_path) {
+        char parent[512];
+        size_t plen = (size_t)(slash - out_png_path);
+        if (plen < sizeof(parent)) {
+            memcpy(parent, out_png_path, plen);
+            parent[plen] = '\0';
+            (void)ensure_dir_recursive(parent);
+        }
+    }
+
+    FILE *fp = fopen(out_png_path, "wb");
+    if (!fp) {
+        free(png);
+        return -1;
+    }
+    int ok = (fwrite(png, 1, png_sz, fp) == png_sz);
+    fclose(fp);
+    free(png);
+    if (!ok) {
+        return -1;
+    }
+    (void)chmod(out_png_path, 0644);
+    return 0;
+}

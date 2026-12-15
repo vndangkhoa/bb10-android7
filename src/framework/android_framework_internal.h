@@ -565,6 +565,7 @@ struct android_runtime {
     char extra_apk_dirs[4][256];
     size_t extra_apk_dir_count;
     int launcher_pressed_card;
+    int launcher_pressed_pin_card;
     int launcher_scroll_y;
     int downloads_scroll_y;
     int nav_pressed_idx; /* android_actionbar_slot_t */
@@ -587,6 +588,9 @@ struct android_runtime {
     android_toast_t toast;
     char native_cache_dir[256];
     char files_dir[256];
+    char installed_dir[256];
+    char icons_dir[256];
+    char installed_registry_path[288];
 
     /* Diagnostics & Log Ring Buffer */
     int diag_m2a_ok;
@@ -600,9 +604,11 @@ struct android_runtime {
     size_t log_count;
     int diag_scroll_y;
 
-    /* External log sink */
+    /* External log sink & BB10 Home Screen shortcut hook */
     android_runtime_log_fn log_fn;
     void *log_user_data;
+    android_pin_homescreen_fn pin_to_homescreen;
+    void *pin_user_data;
 
     /* M5 bridge stats */
     int m5_audio_hw_available;
@@ -635,8 +641,12 @@ int aview_handle_key(android_view_t *focused, int flags, int sym);
 void aui_render_frame(android_runtime_t *rt);
 int aui_launcher_card_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out);
 int aui_launcher_hit_card(const android_runtime_t *rt, int x, int y);
+int aui_launcher_pin_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out);
+int aui_launcher_hit_pin(const android_runtime_t *rt, int x, int y);
 int aui_downloads_row_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out);
 int aui_downloads_hit_row(const android_runtime_t *rt, int x, int y);
+int aui_downloads_pin_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out);
+int aui_downloads_hit_pin(const android_runtime_t *rt, int x, int y);
 int aui_actionbar_hit(const android_runtime_t *rt, int x, int y);
 int aui_left_drawer_hit(const android_runtime_t *rt, int x, int y);
 int aui_right_drawer_hit(const android_runtime_t *rt, int x, int y);

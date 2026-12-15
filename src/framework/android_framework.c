@@ -1481,6 +1481,79 @@ static void inspect_apk_binary_stats(const apk_archive_t *apk,
 }
 #endif
 
+static void scan_single_apk_file(android_runtime_t *rt, const char *full_path,
+                                 const char *display_name, int is_dl_dir) {
+    if (!rt || !full_path || !*full_path || rt->package_count >= ANDROID_MAX_PACKAGES) return;
+    const char *base = display_name;
+    if (!base || !*base) {
+        const char *sl = strrchr(full_path, '/');
+        base = sl ? (sl + 1) : full_path;
+    }
+
+    apk_manifest_t man;
+    memset(&man, 0, sizeof(man));
+    char err[256] = {0};
+    int dex_cnt = 1;
+    int so_arm = 0, so_x86 = 0, so_arm64 = 0;
+    char abi_summary[64] = "Pure DEX";
+
+#ifndef BB10_FRAMEWORK_STANDALONE
+    apk_archive_t *apk = apk_open(full_path, err, sizeof(err));
+    if (!apk) {
+        android_runtime_log(rt, "[PkgMgr] Skipped %s (%s)", base, err);
+        return;
+    }
+    if (apk_parse_manifest(apk, &man, err, sizeof(err)) != 0) {
+        android_runtime_log(rt, "[PkgMgr] Skipped %s (%s)", base, err);
+        apk_close(apk);
+        return;
+    }
+    inspect_apk_binary_stats(apk, &dex_cnt, &so_arm, &so_x86, &so_arm64,
+                             abi_summary, sizeof(abi_summary));
+    apk_close(apk);
+#else
+    (void)err;
+    snprintf(man.package_name, sizeof(man.package_name), "apk.%.240s", base);
+    snprintf(man.app_label, sizeof(man.app_label), "%.127s", base);
+    man.target_sdk_version = 25;
+    man.min_sdk_version = 24;
+#endif
+    const char *pkg_id = man.package_name[0] ? man.package_name : base;
+    if (catalog_has_package(rt, pkg_id)) return;
+
+    struct stat st;
+    uint32_t size_kb = 0;
+    if (stat(full_path, &st) == 0 && st.st_size > 0) {
+        size_kb = (uint32_t)((st.st_size + 1023) / 1024);
+    }
+
+    android_package_info_t *info = &rt->packages[rt->package_count++];
+    memset(info, 0, sizeof(*info));
+    snprintf(info->apk_path, sizeof(info->apk_path), "%s", full_path);
+    snprintf(info->package_name, sizeof(info->package_name), "%s", pkg_id);
+    snprintf(info->label, sizeof(info->label), "%.127s",
+             man.app_label[0] ? man.app_label : pkg_id);
+    snprintf(info->main_activity, sizeof(info->main_activity), "%s", man.main_activity);
+    snprintf(info->version_name, sizeof(info->version_name), "%s",
+             man.version_name[0] ? man.version_name : "1.0");
+    info->version_code = man.version_code;
+    info->min_sdk = man.min_sdk_version > 0 ? man.min_sdk_version : 24;
+    info->target_sdk = man.target_sdk_version > 0 ? man.target_sdk_version : 25;
+    info->dex_count = dex_cnt;
+    info->permission_count = (int)man.permission_count;
+    info->so_count_arm = so_arm;
+    info->so_count_x86 = so_x86;
+    info->so_count_arm64 = so_arm64;
+    snprintf(info->abi_summary, sizeof(info->abi_summary), "%s", abi_summary);
+    info->file_size_kb = size_kb;
+    info->from_downloads = is_dl_dir;
+    info->accent_color = accent_color_for_package(info->package_name);
+
+    android_runtime_log(rt, "[PkgMgr] Found %s (%s, API %d, %d DEX, %s)",
+                        info->label, info->package_name, info->target_sdk,
+                        info->dex_count, info->abi_summary);
+}
+
 static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
     if (!rt || !dir_path || !*dir_path) return;
     DIR *dir = opendir(dir_path);
@@ -1494,77 +1567,43 @@ static void scan_apk_directory(android_runtime_t *rt, const char *dir_path) {
 
         char full_path[512];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, ent->d_name);
-
-        apk_manifest_t man;
-        memset(&man, 0, sizeof(man));
-        char err[256] = {0};
-        int dex_cnt = 1;
-        int so_arm = 0, so_x86 = 0, so_arm64 = 0;
-        char abi_summary[64] = "Pure DEX";
-
-#ifndef BB10_FRAMEWORK_STANDALONE
-        apk_archive_t *apk = apk_open(full_path, err, sizeof(err));
-        if (!apk) {
-            android_runtime_log(rt, "[PkgMgr] Skipped %s (%s)", ent->d_name, err);
-            continue;
-        }
-        if (apk_parse_manifest(apk, &man, err, sizeof(err)) != 0) {
-            android_runtime_log(rt, "[PkgMgr] Skipped %s (%s)", ent->d_name, err);
-            apk_close(apk);
-            continue;
-        }
-        inspect_apk_binary_stats(apk, &dex_cnt, &so_arm, &so_x86, &so_arm64,
-                                 abi_summary, sizeof(abi_summary));
-        apk_close(apk);
-#else
-        (void)err;
-        snprintf(man.package_name, sizeof(man.package_name), "apk.%.240s", ent->d_name);
-        snprintf(man.app_label, sizeof(man.app_label), "%.127s", ent->d_name);
-        man.target_sdk_version = 25;
-        man.min_sdk_version = 24;
-#endif
-        const char *pkg_id = man.package_name[0] ? man.package_name : ent->d_name;
-        if (catalog_has_package(rt, pkg_id)) continue;
-
-        struct stat st;
-        uint32_t size_kb = 0;
-        if (stat(full_path, &st) == 0 && st.st_size > 0) {
-            size_kb = (uint32_t)((st.st_size + 1023) / 1024);
-        }
-
-        android_package_info_t *info = &rt->packages[rt->package_count++];
-        memset(info, 0, sizeof(*info));
-        snprintf(info->apk_path, sizeof(info->apk_path), "%s", full_path);
-        snprintf(info->package_name, sizeof(info->package_name), "%s", pkg_id);
-        snprintf(info->label, sizeof(info->label), "%.127s",
-                 man.app_label[0] ? man.app_label : pkg_id);
-        snprintf(info->main_activity, sizeof(info->main_activity), "%s", man.main_activity);
-        snprintf(info->version_name, sizeof(info->version_name), "%s",
-                 man.version_name[0] ? man.version_name : "1.0");
-        info->version_code = man.version_code;
-        info->min_sdk = man.min_sdk_version > 0 ? man.min_sdk_version : 24;
-        info->target_sdk = man.target_sdk_version > 0 ? man.target_sdk_version : 25;
-        info->dex_count = dex_cnt;
-        info->permission_count = (int)man.permission_count;
-        info->so_count_arm = so_arm;
-        info->so_count_x86 = so_x86;
-        info->so_count_arm64 = so_arm64;
-        snprintf(info->abi_summary, sizeof(info->abi_summary), "%s", abi_summary);
-        info->file_size_kb = size_kb;
-        info->from_downloads = is_dl_dir;
-        info->accent_color = accent_color_for_package(info->package_name);
-
-        android_runtime_log(rt, "[PkgMgr] Found %s (%s, API %d, %d DEX, %s)",
-                            info->label, info->package_name, info->target_sdk,
-                            info->dex_count, info->abi_summary);
+        scan_single_apk_file(rt, full_path, ent->d_name, is_dl_dir);
     }
     closedir(dir);
+}
+
+static void scan_installed_registry(android_runtime_t *rt) {
+    if (!rt || !rt->installed_registry_path[0]) return;
+    FILE *fp = fopen(rt->installed_registry_path, "r");
+    if (!fp) return;
+    char line[768];
+    while (fgets(line, sizeof(line), fp) != NULL && rt->package_count < ANDROID_MAX_PACKAGES) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len == 0 || line[0] == '#') continue;
+        char *eq = strchr(line, '=');
+        if (!eq || eq == line || eq[1] == '\0') continue;
+        const char *apk_path = eq + 1;
+        struct stat st;
+        if (stat(apk_path, &st) == 0 && st.st_size > 0) {
+            scan_single_apk_file(rt, apk_path, NULL, 0);
+        }
+    }
+    fclose(fp);
 }
 
 size_t android_runtime_scan_apks(android_runtime_t *rt) {
     if (!rt) return 0;
     rt->loading_frames = 24u;
     rt->package_count = 0;
+
+    /* 1. Persistently installed APKs & registry always come first (from_downloads = 0) */
+    if (rt->installed_dir[0]) {
+        scan_apk_directory(rt, rt->installed_dir);
+    }
+    scan_installed_registry(rt);
 
     for (size_t i = 0; i < rt->extra_apk_dir_count; i++) {
         scan_apk_directory(rt, rt->extra_apk_dirs[i]);
@@ -1585,6 +1624,574 @@ size_t android_runtime_scan_apks(android_runtime_t *rt) {
         qsort(rt->packages, rt->package_count, sizeof(rt->packages[0]), compare_packages);
     }
     return rt->package_count;
+}
+
+/* =========================================================================
+ * Persistent APK Install, PNG Icon Extraction & BB10 Home Screen Shortcuts
+ * ========================================================================= */
+
+static int copy_file_binary(const char *src_path, const char *dst_path) {
+    if (!src_path || !dst_path || !*src_path || !*dst_path) return -1;
+    if (strcmp(src_path, dst_path) == 0) return 0;
+
+    FILE *in = fopen(src_path, "rb");
+    if (!in) return -1;
+    FILE *out = fopen(dst_path, "wb");
+    if (!out) {
+        fclose(in);
+        return -1;
+    }
+
+    uint8_t buf[32768];
+    int ok = 1;
+    for (;;) {
+        size_t n = fread(buf, 1, sizeof(buf), in);
+        if (n > 0 && fwrite(buf, 1, n, out) != n) {
+            ok = 0;
+            break;
+        }
+        if (n < sizeof(buf)) {
+            if (ferror(in)) ok = 0;
+            break;
+        }
+    }
+    fclose(in);
+    fclose(out);
+    if (!ok) {
+        (void)remove(dst_path);
+        return -1;
+    }
+    (void)chmod(dst_path, 0644);
+    return 0;
+}
+
+static void register_installed_app_ini(android_runtime_t *rt,
+                                       const char *pkg_name,
+                                       const char *apk_path) {
+    if (!rt || !pkg_name || !*pkg_name || !apk_path || !*apk_path) return;
+    if (!rt->installed_registry_path[0]) return;
+
+    const char *slash = strrchr(rt->installed_registry_path, '/');
+    if (slash && slash > rt->installed_registry_path) {
+        char parent[512];
+        size_t plen = (size_t)(slash - rt->installed_registry_path);
+        if (plen < sizeof(parent)) {
+            memcpy(parent, rt->installed_registry_path, plen);
+            parent[plen] = '\0';
+            ensure_dir_recursive(parent);
+        }
+    }
+
+    typedef struct {
+        char pkg[256];
+        char path[512];
+    } reg_row_t;
+    reg_row_t rows[ANDROID_MAX_PACKAGES];
+    size_t count = 0;
+    int updated = 0;
+
+    FILE *fp = fopen(rt->installed_registry_path, "r");
+    if (fp) {
+        char line[768];
+        while (fgets(line, sizeof(line), fp) != NULL && count < ANDROID_MAX_PACKAGES) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
+                line[--len] = '\0';
+            }
+            char *eq = strchr(line, '=');
+            if (!eq || eq == line || eq[1] == '\0') continue;
+            *eq = '\0';
+            if (strcmp(line, pkg_name) == 0) {
+                snprintf(rows[count].pkg, sizeof(rows[count].pkg), "%s", pkg_name);
+                snprintf(rows[count].path, sizeof(rows[count].path), "%s", apk_path);
+                updated = 1;
+            } else {
+                snprintf(rows[count].pkg, sizeof(rows[count].pkg), "%s", line);
+                snprintf(rows[count].path, sizeof(rows[count].path), "%s", eq + 1);
+            }
+            count++;
+        }
+        fclose(fp);
+    }
+
+    if (!updated && count < ANDROID_MAX_PACKAGES) {
+        snprintf(rows[count].pkg, sizeof(rows[count].pkg), "%s", pkg_name);
+        snprintf(rows[count].path, sizeof(rows[count].path), "%s", apk_path);
+        count++;
+    }
+
+    fp = fopen(rt->installed_registry_path, "w");
+    if (!fp) return;
+    for (size_t i = 0; i < count; i++) {
+        fprintf(fp, "%s=%s\n", rows[i].pkg, rows[i].path);
+    }
+    fclose(fp);
+}
+
+static void make_icon_monogram(const char *pkg_name, const char *label, char out[3]) {
+    out[0] = 'A';
+    out[1] = '7';
+    out[2] = '\0';
+    if (pkg_name && strstr(pkg_name, "facebook") != NULL) {
+        out[0] = 'f';
+        out[1] = '\0';
+        return;
+    }
+    if (pkg_name && strstr(pkg_name, "instagram") != NULL) {
+        out[0] = 'I';
+        out[1] = 'G';
+        out[2] = '\0';
+        return;
+    }
+    if (pkg_name && strcmp(pkg_name, "com.bb10.android7.demo") == 0) {
+        out[0] = 'N';
+        out[1] = '7';
+        out[2] = '\0';
+        return;
+    }
+    const char *src = (label && *label) ? label : (pkg_name ? pkg_name : "A7");
+    int n = 0;
+    int word_start = 1;
+    for (const char *p = src; *p && n < 2; p++) {
+        if (*p == ' ' || *p == '.' || *p == '_' || *p == '-') {
+            word_start = 1;
+        } else if (word_start && isalnum((unsigned char)*p)) {
+            out[n++] = (char)toupper((unsigned char)*p);
+            word_start = 0;
+        }
+    }
+    if (n == 1 && src[1] && isalnum((unsigned char)src[1])) {
+        out[1] = (char)toupper((unsigned char)src[1]);
+        n = 2;
+    }
+    if (n > 0) out[n] = '\0';
+}
+
+static int afr_generate_monogram_icon_png(const char *pkg_name,
+                                          const char *label,
+                                          uint32_t accent_color,
+                                          const char *out_png_path) {
+    if (!out_png_path || !*out_png_path) return -1;
+
+    const char *slash = strrchr(out_png_path, '/');
+    if (slash && slash > out_png_path) {
+        char parent[512];
+        size_t plen = (size_t)(slash - out_png_path);
+        if (plen < sizeof(parent)) {
+            memcpy(parent, out_png_path, plen);
+            parent[plen] = '\0';
+            ensure_dir_recursive(parent);
+        }
+    }
+
+    canvas_t icon;
+    if (canvas_init(&icon, 144, 144) != 0) return -1;
+    canvas_clear_rgba(&icon, 0x00000000u);
+
+    uint32_t bg = (accent_color & 0x00FFFFFFu) ? accent_color : 0xFF0092CCu;
+    canvas_fill_round_rect(&icon, 4, 4, 136, 136, 26, bg);
+    canvas_stroke_round_rect(&icon, 4, 4, 136, 136, 26, 3, 0x44FFFFFFu);
+    canvas_fill_rect(&icon, 44, 118, 56, 5, 0xCCFFFFFFu);
+
+    char glyph[3];
+    make_icon_monogram(pkg_name, label, glyph);
+    int scale = (glyph[1] == '\0') ? 5 : 4;
+    int tw = 0, th = 0;
+    canvas_measure_text(glyph, scale, &tw, &th);
+    canvas_draw_text_bold(&icon, (144 - tw) / 2, (132 - th) / 2, glyph, scale, 0xFFFFFFFFu);
+
+    int rc = canvas_write_png(&icon, out_png_path);
+    canvas_destroy(&icon);
+    if (rc == 0) {
+        (void)chmod(out_png_path, 0644);
+    }
+    return rc;
+}
+
+static int afr_prepare_app_icon_png(android_runtime_t *rt,
+                                    const char *pkg_name,
+                                    const char *label,
+                                    const char *apk_path,
+                                    char *out_icon_path,
+                                    size_t out_icon_sz) {
+    if (!rt || !pkg_name || !*pkg_name || !out_icon_path || out_icon_sz == 0) return -1;
+    out_icon_path[0] = '\0';
+
+    char pkg_safe[160];
+    sanitize_filename(pkg_name, pkg_safe, sizeof(pkg_safe));
+
+    const char *dir_candidates[3];
+    size_t dir_count = 0;
+    if (rt->icons_dir[0]) {
+        dir_candidates[dir_count++] = rt->icons_dir;
+    } else {
+#ifdef __QNXNTO__
+        dir_candidates[dir_count++] = "/accounts/1000/shared/misc/bb10a7_icons";
+#endif
+        dir_candidates[dir_count++] = "data/icons";
+    }
+
+    for (size_t i = 0; i < dir_count; i++) {
+        ensure_dir_recursive(dir_candidates[i]);
+        (void)chmod(dir_candidates[i], 0755);
+
+        char cand[512];
+        snprintf(cand, sizeof(cand), "%s/%s.png", dir_candidates[i], pkg_safe);
+
+        int extracted = 0;
+#ifndef BB10_FRAMEWORK_STANDALONE
+        if (apk_path && *apk_path) {
+            char err[128] = {0};
+            apk_archive_t *apk = apk_open(apk_path, err, sizeof(err));
+            if (apk) {
+                apk_manifest_t man;
+                memset(&man, 0, sizeof(man));
+                (void)apk_parse_manifest(apk, &man, err, sizeof(err));
+                if (apk_extract_icon_png(apk, &man, cand) == 0) {
+                    extracted = 1;
+                    android_runtime_log(rt, "[HomeScreen] Extracted APK PNG icon -> %s", cand);
+                }
+                apk_close(apk);
+            }
+        }
+#else
+        (void)apk_path;
+#endif
+        if (!extracted) {
+            if (afr_generate_monogram_icon_png(pkg_name, label,
+                                               accent_color_for_package(pkg_name), cand) == 0) {
+                extracted = 1;
+                android_runtime_log(rt, "[HomeScreen] Generated 144x144 monogram PNG -> %s", cand);
+            }
+        }
+
+        if (extracted) {
+            snprintf(out_icon_path, out_icon_sz, "%s", cand);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static const android_package_info_t *find_package_in_catalog(const android_runtime_t *rt,
+                                                             const char *pkg_or_apk) {
+    if (!rt || !pkg_or_apk || !*pkg_or_apk) return NULL;
+    for (size_t i = 0; i < rt->package_count; i++) {
+        if (strcmp(rt->packages[i].package_name, pkg_or_apk) == 0 ||
+            strcmp(rt->packages[i].apk_path, pkg_or_apk) == 0) {
+            return &rt->packages[i];
+        }
+    }
+    for (size_t i = 0; i < rt->package_count; i++) {
+        size_t plen = strlen(rt->packages[i].package_name);
+        if (plen == strlen(pkg_or_apk)) {
+            int eq = 1;
+            for (size_t k = 0; k < plen; k++) {
+                if (tolower((unsigned char)rt->packages[i].package_name[k]) !=
+                    tolower((unsigned char)pkg_or_apk[k])) {
+                    eq = 0;
+                    break;
+                }
+            }
+            if (eq) return &rt->packages[i];
+        }
+    }
+    return NULL;
+}
+
+int android_runtime_pin_package(android_runtime_t *rt, const char *pkg_or_apk_path) {
+    if (!rt || !pkg_or_apk_path || !*pkg_or_apk_path) return -1;
+
+    char pkg_name[256] = {0};
+    char label[128] = {0};
+    char apk_path[512] = {0};
+
+    const android_package_info_t *info = find_package_in_catalog(rt, pkg_or_apk_path);
+    if (info) {
+        snprintf(pkg_name, sizeof(pkg_name), "%s", info->package_name);
+        snprintf(label, sizeof(label), "%.127s", info->label[0] ? info->label : info->package_name);
+        snprintf(apk_path, sizeof(apk_path), "%s", info->apk_path);
+    } else if (ends_with_ci(pkg_or_apk_path, ".apk")) {
+        snprintf(apk_path, sizeof(apk_path), "%s", pkg_or_apk_path);
+#ifndef BB10_FRAMEWORK_STANDALONE
+        apk_manifest_t man;
+        char err[128] = {0};
+        if (apk_inspect_file(apk_path, &man, err, sizeof(err)) == 0) {
+            snprintf(pkg_name, sizeof(pkg_name), "%s", man.package_name);
+            snprintf(label, sizeof(label), "%.127s",
+                     man.app_label[0] ? man.app_label : man.package_name);
+        }
+#endif
+    } else {
+        snprintf(pkg_name, sizeof(pkg_name), "%.255s", pkg_or_apk_path);
+        snprintf(label, sizeof(label), "%.127s", pkg_or_apk_path);
+    }
+
+    if (!pkg_name[0]) {
+        afr_show_toast(rt, "Cannot pin: unknown package", 0);
+        return -2;
+    }
+
+    char icon_path[512] = {0};
+    if (afr_prepare_app_icon_png(rt, pkg_name, label, apk_path,
+                                 icon_path, sizeof(icon_path)) != 0) {
+        android_runtime_log(rt, "[HomeScreen] Failed to write icon PNG for %s", pkg_name);
+        afr_show_toast(rt, "Failed to generate app icon", 0);
+        return -3;
+    }
+
+    if (rt->pin_to_homescreen) {
+        char perr[256] = {0};
+        int rc = rt->pin_to_homescreen(icon_path, label, pkg_name, apk_path,
+                                       perr, sizeof(perr), rt->pin_user_data);
+        if (rc == 0) {
+            char msg[192];
+            snprintf(msg, sizeof(msg), "Added %s to BB10 Home Screen", label);
+            android_runtime_log(rt, "[HomeScreen] Pinned '%s' (%s) icon='%s'",
+                                label, pkg_name, icon_path);
+            afr_show_toast(rt, msg, 1);
+            return 0;
+        }
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Pin failed: %.240s", perr[0] ? perr : "BB10 navigator error");
+        android_runtime_log(rt, "[HomeScreen] Pin FAILED for '%s' (%s): %s",
+                            label, pkg_name, perr[0] ? perr : "unknown");
+        afr_show_toast(rt, msg, 1);
+        return -4;
+    }
+
+    char msg[192];
+    snprintf(msg, sizeof(msg), "Added %s to BB10 Home Screen", label);
+    android_runtime_log(rt, "[HomeScreen] Prepared shortcut for '%s' (%s) icon='%s'",
+                        label, pkg_name, icon_path);
+    afr_show_toast(rt, msg, 0);
+    return 0;
+}
+
+int android_runtime_install_apk(android_runtime_t *rt, const char *apk_path, int launch_after) {
+    if (!rt || !apk_path || !*apk_path) return -1;
+
+    char pkg_name[256] = {0};
+    char label[128] = {0};
+
+#ifndef BB10_FRAMEWORK_STANDALONE
+    apk_manifest_t man;
+    memset(&man, 0, sizeof(man));
+    char err[256] = {0};
+    if (apk_inspect_file(apk_path, &man, err, sizeof(err)) != 0) {
+        android_runtime_log(rt, "[Install] Failed to inspect %s: %s", apk_path, err);
+        afr_show_toast(rt, "Install failed: invalid APK", 0);
+        return -2;
+    }
+    snprintf(pkg_name, sizeof(pkg_name), "%s", man.package_name);
+    snprintf(label, sizeof(label), "%.127s",
+             man.app_label[0] ? man.app_label : man.package_name);
+#else
+    const char *sl = strrchr(apk_path, '/');
+    const char *base = sl ? (sl + 1) : apk_path;
+    snprintf(pkg_name, sizeof(pkg_name), "apk.%.240s", base);
+    snprintf(label, sizeof(label), "%.127s", base);
+#endif
+
+    if (!pkg_name[0]) {
+        snprintf(pkg_name, sizeof(pkg_name), "unknown.apk");
+    }
+    if (!label[0]) {
+        snprintf(label, sizeof(label), "%.127s", pkg_name);
+    }
+
+    char pkg_safe[160];
+    sanitize_filename(pkg_name, pkg_safe, sizeof(pkg_safe));
+
+    const char *inst_dir = rt->installed_dir[0] ? rt->installed_dir : "data/installed";
+    ensure_dir_recursive(inst_dir);
+
+    char persistent_path[512];
+    snprintf(persistent_path, sizeof(persistent_path), "%s/%s.apk", inst_dir, pkg_safe);
+
+    const char *final_apk_path = apk_path;
+    if (copy_file_binary(apk_path, persistent_path) == 0) {
+        final_apk_path = persistent_path;
+        android_runtime_log(rt, "[Install] Copied %s -> %s", apk_path, persistent_path);
+    } else {
+        android_runtime_log(rt, "[Install] Copy to %s failed; registering original %s",
+                            persistent_path, apk_path);
+    }
+
+    register_installed_app_ini(rt, pkg_name, final_apk_path);
+    (void)android_runtime_scan_apks(rt);
+
+    /* Extract/generate real PNG icon and register BB10 Home Screen shortcut */
+    (void)android_runtime_pin_package(rt, pkg_name);
+
+    if (launch_after) {
+        return android_runtime_launch_apk(rt, final_apk_path);
+    }
+    return 0;
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static void percent_decode_copy(const char *src, size_t src_len, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) return;
+    size_t o = 0;
+    for (size_t i = 0; i < src_len && o + 1 < dst_sz; i++) {
+        if (src[i] == '%' && i + 2 < src_len) {
+            int hi = hex_nibble(src[i + 1]);
+            int lo = hex_nibble(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                dst[o++] = (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        dst[o++] = src[i];
+    }
+    dst[o] = '\0';
+}
+
+int android_runtime_parse_launch_uri(const char *pkg_or_uri, char *out_pkg, size_t out_sz) {
+    if (!pkg_or_uri || !out_pkg || out_sz == 0) return -1;
+    out_pkg[0] = '\0';
+
+    while (*pkg_or_uri && isspace((unsigned char)*pkg_or_uri)) pkg_or_uri++;
+    if (!*pkg_or_uri) return -1;
+
+    /* 1. Check query parameter ?pkg=<pkg> or &pkg=<pkg> */
+    const char *q = strchr(pkg_or_uri, '?');
+    if (q) {
+        const char *p = q + 1;
+        while (*p) {
+            if (strncmp(p, "pkg=", 4) == 0) {
+                const char *val = p + 4;
+                const char *end = val;
+                while (*end && *end != '&' && *end != '#' && *end != '/') end++;
+                if (end > val) {
+                    percent_decode_copy(val, (size_t)(end - val), out_pkg, out_sz);
+                    return (out_pkg[0] && strstr(out_pkg, "..") == NULL) ? 0 : -1;
+                }
+            }
+            const char *amp = strchr(p, '&');
+            if (!amp) break;
+            p = amp + 1;
+        }
+    }
+
+    /* 2. Check URI with scheme:// */
+    const char *scheme_sep = strstr(pkg_or_uri, "://");
+    const char *start = pkg_or_uri;
+    if (scheme_sep) {
+        const char *after_scheme = scheme_sep + 3;
+        if (strncmp(after_scheme, "launch/", 7) == 0) {
+            start = after_scheme + 7;
+        } else {
+            const char *launch_seg = strstr(after_scheme, "/launch/");
+            if (launch_seg) {
+                start = launch_seg + 8;
+            } else {
+                /* Fallback: bb10a7://<pkg> or http://host/<pkg> */
+                const char *slash = strchr(after_scheme, '/');
+                if (slash && slash[1] != '\0' && slash[1] != '?' && slash[1] != '#') {
+                    start = slash + 1;
+                } else {
+                    start = after_scheme;
+                }
+            }
+        }
+    }
+
+    const char *end = start;
+    while (*end && *end != '?' && *end != '#' && *end != '/' && !isspace((unsigned char)*end)) {
+        end++;
+    }
+    if (end <= start) return -1;
+
+    percent_decode_copy(start, (size_t)(end - start), out_pkg, out_sz);
+    if (!out_pkg[0] || strstr(out_pkg, "..") != NULL) {
+        out_pkg[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+int android_runtime_launch_package(android_runtime_t *rt, const char *pkg_or_uri) {
+    if (!rt || !pkg_or_uri || !*pkg_or_uri) return -1;
+
+    /* Direct .apk file path (no URI scheme) */
+    if (strstr(pkg_or_uri, "://") == NULL && ends_with_ci(pkg_or_uri, ".apk")) {
+        return android_runtime_launch_apk(rt, pkg_or_uri);
+    }
+
+    char pkg[256];
+    if (android_runtime_parse_launch_uri(pkg_or_uri, pkg, sizeof(pkg)) != 0) {
+        android_runtime_log(rt, "[Invoke] Invalid launch URI/package: '%s'", pkg_or_uri);
+        afr_show_toast(rt, "Invalid app launch URI", 0);
+        return -2;
+    }
+
+    android_runtime_log(rt, "[Invoke] Direct launch requested for '%s' (raw='%s')",
+                        pkg, pkg_or_uri);
+
+    /* Warm resume: if requested package is already the top running Activity, bring it forward */
+    android_activity_t *top = afr_top_activity(rt);
+    if (top && strcmp(top->package_name, pkg) == 0) {
+        rt->drawer_mode = ADRAWER_NONE;
+        rt->actionbar_hidden = 0;
+        rt->scroll_accum_dy = 0;
+        rt->screen_mode = ASCREEN_ACTIVITY;
+        if (top->paused) {
+            top->paused = 0;
+#ifndef BB10_FRAMEWORK_STANDALONE
+            if (top->vm && top->java_activity) {
+                (void)art_vm_activity_on_resume(top->vm, top->java_activity);
+            }
+#endif
+        }
+        android_runtime_log(rt, "[Invoke] Resumed running Activity for %s", pkg);
+        return 0;
+    }
+
+    const android_package_info_t *info = find_package_in_catalog(rt, pkg);
+    if (!info) {
+        (void)android_runtime_scan_apks(rt);
+        info = find_package_in_catalog(rt, pkg);
+    }
+
+    char target_apk[512] = {0};
+    if (info) {
+        snprintf(target_apk, sizeof(target_apk), "%s", info->apk_path);
+    } else {
+        /* Last-resort direct check in installed_dir */
+        char pkg_safe[160];
+        sanitize_filename(pkg, pkg_safe, sizeof(pkg_safe));
+        char cand[512];
+        snprintf(cand, sizeof(cand), "%s/%s.apk",
+                 rt->installed_dir[0] ? rt->installed_dir : "data/installed", pkg_safe);
+        struct stat st;
+        if (stat(cand, &st) == 0 && st.st_size > 0) {
+            snprintf(target_apk, sizeof(target_apk), "%s", cand);
+        }
+    }
+
+    if (!target_apk[0]) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "App not found: %.160s", pkg);
+        android_runtime_log(rt, "[Invoke] Package not found: %s", pkg);
+        afr_show_toast(rt, msg, 0);
+        return -3;
+    }
+
+    /* Cleanly pop any other open Activities so invoked app runs cleanly full-screen */
+    while (rt->activity_count > 0) {
+        afr_pop_activity(rt);
+    }
+
+    return android_runtime_launch_apk(rt, target_apk);
 }
 
 /* =========================================================================
@@ -2134,7 +2741,29 @@ static void handle_right_drawer_item(android_runtime_t *rt, int item) {
         trigger_rescan_apks(rt);
     } else if (item == 2) {
         switch_root_tab(rt, ASCREEN_DIAGNOSTICS);
-    } else if (item == 3 && rt->activity_count > 0) {
+    } else if (item == 3) {
+        /* Pin to Home Screen: active Activity app, or first installed app on Launcher */
+        android_activity_t *act = afr_top_activity(rt);
+        if (rt->screen_mode == ASCREEN_ACTIVITY && act && act->package_name[0]) {
+            (void)android_runtime_pin_package(rt, act->package_name);
+        } else {
+            const android_package_info_t *target = NULL;
+            for (size_t i = 0; i < rt->package_count; i++) {
+                if (!rt->packages[i].from_downloads) {
+                    target = &rt->packages[i];
+                    break;
+                }
+            }
+            if (!target && rt->package_count > 0) {
+                target = &rt->packages[0];
+            }
+            if (target) {
+                (void)android_runtime_pin_package(rt, target->package_name);
+            } else {
+                afr_show_toast(rt, "No Android app available to pin", 0);
+            }
+        }
+    } else if (item == 4 && rt->activity_count > 0) {
         afr_pop_activity(rt);
     } else if (item == 99) {
         /* Bottom-pinned destructive action in #D60000 */
@@ -2262,9 +2891,13 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         if (slot >= 0) return;
 
         if (rt->screen_mode == ASCREEN_LAUNCHER) {
-            rt->launcher_pressed_card = aui_launcher_hit_card(rt, x, y);
+            rt->launcher_pressed_pin_card = aui_launcher_hit_pin(rt, x, y);
+            rt->launcher_pressed_card = (rt->launcher_pressed_pin_card >= 0)
+                                        ? -1 : aui_launcher_hit_card(rt, x, y);
         } else if (rt->screen_mode == ASCREEN_DOWNLOADS) {
-            rt->launcher_pressed_card = aui_downloads_hit_row(rt, x, y);
+            rt->launcher_pressed_pin_card = aui_downloads_hit_pin(rt, x, y);
+            rt->launcher_pressed_card = (rt->launcher_pressed_pin_card >= 0)
+                                        ? -1 : aui_downloads_hit_row(rt, x, y);
         } else if (rt->screen_mode == ASCREEN_ACTIVITY) {
             android_activity_t *act = afr_top_activity(rt);
             if (act && !act->compat.is_compat_inspector && act->root_view) {
@@ -2310,6 +2943,7 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         if (abs(dx) > drag_thresh || abs(dy) > drag_thresh) {
             rt->touch_dragged = 1;
             rt->launcher_pressed_card = -1;
+            rt->launcher_pressed_pin_card = -1;
             rt->nav_pressed_idx = ABAR_NONE;
             android_activity_t *act = afr_top_activity(rt);
             if (act && act->pressed_view) {
@@ -2364,12 +2998,14 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         int was_drag = rt->touch_dragged;
         int pressed_nav = rt->nav_pressed_idx;
         int pressed_card = rt->launcher_pressed_card;
+        int pressed_pin = rt->launcher_pressed_pin_card;
         int pressed_drawer = rt->drawer_pressed_item;
 
         rt->touch_down = 0;
         rt->touch_dragged = 0;
         rt->nav_pressed_idx = ABAR_NONE;
         rt->launcher_pressed_card = -1;
+        rt->launcher_pressed_pin_card = -1;
         rt->drawer_pressed_item = -1;
 
         android_activity_t *act = afr_top_activity(rt);
@@ -2417,16 +3053,36 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
         }
 
         if (rt->screen_mode == ASCREEN_LAUNCHER) {
-            int card = aui_launcher_hit_card(rt, x, y);
-            if (card >= 0 && (size_t)card < rt->package_count &&
-                (pressed_card < 0 || pressed_card == card)) {
-                (void)android_runtime_launch_apk(rt, rt->packages[card].apk_path);
+            int pin_card = aui_launcher_hit_pin(rt, x, y);
+            if (pin_card >= 0 && (size_t)pin_card < rt->package_count &&
+                (pressed_pin < 0 || pressed_pin == pin_card)) {
+                (void)android_runtime_pin_package(rt, rt->packages[pin_card].package_name);
+            } else {
+                int card = aui_launcher_hit_card(rt, x, y);
+                if (card >= 0 && (size_t)card < rt->package_count &&
+                    (pressed_card < 0 || pressed_card == card)) {
+                    if (rt->packages[card].from_downloads) {
+                        (void)android_runtime_install_apk(rt, rt->packages[card].apk_path, 1);
+                    } else {
+                        (void)android_runtime_launch_apk(rt, rt->packages[card].apk_path);
+                    }
+                }
             }
         } else if (rt->screen_mode == ASCREEN_DOWNLOADS) {
-            int row = aui_downloads_hit_row(rt, x, y);
-            if (row >= 0 && (size_t)row < rt->package_count &&
-                (pressed_card < 0 || pressed_card == row)) {
-                (void)android_runtime_launch_apk(rt, rt->packages[row].apk_path);
+            int pin_row = aui_downloads_hit_pin(rt, x, y);
+            if (pin_row >= 0 && (size_t)pin_row < rt->package_count &&
+                (pressed_pin < 0 || pressed_pin == pin_row)) {
+                (void)android_runtime_pin_package(rt, rt->packages[pin_row].package_name);
+            } else {
+                int row = aui_downloads_hit_row(rt, x, y);
+                if (row >= 0 && (size_t)row < rt->package_count &&
+                    (pressed_card < 0 || pressed_card == row)) {
+                    if (rt->packages[row].from_downloads) {
+                        (void)android_runtime_install_apk(rt, rt->packages[row].apk_path, 1);
+                    } else {
+                        (void)android_runtime_launch_apk(rt, rt->packages[row].apk_path);
+                    }
+                }
             }
         } else if (rt->screen_mode == ASCREEN_ACTIVITY && act) {
             if (!act->compat.is_compat_inspector && act->root_view) {
@@ -2555,6 +3211,7 @@ android_runtime_t *android_runtime_create(int width, int height,
     rt->height = height;
     rt->ui_scale = (width >= 1200) ? 2 : 1;
     rt->launcher_pressed_card = -1;
+    rt->launcher_pressed_pin_card = -1;
     rt->nav_pressed_idx = ABAR_NONE;
     rt->drawer_pressed_item = -1;
     rt->screen_mode = ASCREEN_LAUNCHER;
@@ -2564,6 +3221,9 @@ android_runtime_t *android_runtime_create(int width, int height,
     snprintf(rt->prefs.prefs_dir, sizeof(rt->prefs.prefs_dir), "data/prefs");
     snprintf(rt->native_cache_dir, sizeof(rt->native_cache_dir), "data/native_cache");
     snprintf(rt->files_dir, sizeof(rt->files_dir), "data/files");
+    snprintf(rt->installed_dir, sizeof(rt->installed_dir), "data/installed");
+    snprintf(rt->installed_registry_path, sizeof(rt->installed_registry_path), "data/installed_apps.ini");
+    rt->icons_dir[0] = '\0';
 
     if (cfg) {
         rt->headless = cfg->headless;
@@ -2579,8 +3239,18 @@ android_runtime_t *android_runtime_create(int width, int height,
         if (cfg->native_cache_dir && cfg->native_cache_dir[0]) {
             snprintf(rt->native_cache_dir, sizeof(rt->native_cache_dir), "%s", cfg->native_cache_dir);
         }
+        if (cfg->installed_dir && cfg->installed_dir[0]) {
+            snprintf(rt->installed_dir, sizeof(rt->installed_dir), "%s", cfg->installed_dir);
+            snprintf(rt->installed_registry_path, sizeof(rt->installed_registry_path),
+                     "%s/installed_apps.ini", rt->installed_dir);
+        }
+        if (cfg->icons_dir && cfg->icons_dir[0]) {
+            snprintf(rt->icons_dir, sizeof(rt->icons_dir), "%s", cfg->icons_dir);
+        }
         rt->log_fn = cfg->log_fn;
         rt->log_user_data = cfg->log_user_data;
+        rt->pin_to_homescreen = cfg->pin_to_homescreen;
+        rt->pin_user_data = cfg->pin_user_data;
         size_t n = cfg->extra_apk_dir_count < 4u ? cfg->extra_apk_dir_count : 4u;
         for (size_t i = 0; i < n; i++) {
             if (cfg->extra_apk_dirs[i]) {
@@ -2711,6 +3381,18 @@ int android_runtime_get_app_card_center(const android_runtime_t *rt,
     if (!rt || index >= rt->package_count) return -1;
     canvas_rect_t r;
     if (aui_launcher_card_rect(rt, index, &r) != 0) return -1;
+    if (out_x) *out_x = r.x + r.w / 2;
+    if (out_y) *out_y = r.y + r.h / 2;
+    return 0;
+}
+
+int android_runtime_get_app_pin_center(const android_runtime_t *rt,
+                                       size_t index,
+                                       int *out_x,
+                                       int *out_y) {
+    if (!rt || index >= rt->package_count) return -1;
+    canvas_rect_t r;
+    if (aui_launcher_pin_rect(rt, index, &r) != 0) return -1;
     if (out_x) *out_x = r.x + r.w / 2;
     if (out_y) *out_y = r.y + r.h / 2;
     return 0;

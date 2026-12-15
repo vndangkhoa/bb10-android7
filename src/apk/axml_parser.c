@@ -634,6 +634,229 @@ int apk_resources_find_id(const apk_resources_t *res,
     return -1;
 }
 
+static int str_contains_ci_local(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return 0;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i]) {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == nlen) return 1;
+    }
+    return 0;
+}
+
+static int str_ends_with_ci_local(const char *s, const char *suffix) {
+    if (!s || !suffix) return 0;
+    size_t slen = strlen(s);
+    size_t suflen = strlen(suffix);
+    if (slen < suflen) return 0;
+    const char *p = s + (slen - suflen);
+    for (size_t i = 0; i < suflen; i++) {
+        char a = p[i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int score_icon_png_candidate(const char *path, uint16_t cfg_density) {
+    if (!path || !*path) return -1;
+    if (!str_ends_with_ci_local(path, ".png")) return -1;
+
+    int density_score = 100;
+    if (str_contains_ci_local(path, "xxxhdpi")) {
+        density_score = 640;
+    } else if (str_contains_ci_local(path, "xxhdpi")) {
+        density_score = 480;
+    } else if (str_contains_ci_local(path, "xhdpi")) {
+        density_score = 320;
+    } else if (str_contains_ci_local(path, "hdpi")) {
+        density_score = 240;
+    } else if (str_contains_ci_local(path, "tvdpi")) {
+        density_score = 213;
+    } else if (str_contains_ci_local(path, "mdpi")) {
+        density_score = 160;
+    } else if (str_contains_ci_local(path, "ldpi")) {
+        density_score = 120;
+    } else if (cfg_density >= 120u && cfg_density <= 640u) {
+        density_score = (int)cfg_density;
+    }
+
+    int score = density_score * 10;
+    if (!str_ends_with_ci_local(path, ".9.png")) score += 50;
+    if (str_contains_ci_local(path, "mipmap")) score += 20;
+    if (!str_contains_ci_local(path, "night")) score += 5;
+    return score;
+}
+
+int apk_resources_find_best_png(const uint8_t *arsc_data, size_t arsc_size,
+                                uint32_t res_id,
+                                char *out_path, size_t out_path_sz) {
+    if (!arsc_data || arsc_size < 12 || res_id == 0 || !out_path || out_path_sz == 0) {
+        return -1;
+    }
+    out_path[0] = '\0';
+
+    uint16_t type = rd16(arsc_data);
+    uint16_t hdr_sz = rd16(arsc_data + 2);
+    uint32_t total_sz = rd32(arsc_data + 4);
+    if (type != RES_TABLE_TYPE || hdr_sz < 12 || total_sz > arsc_size) {
+        return -1;
+    }
+
+    res_string_pool_t global_pool;
+    memset(&global_pool, 0, sizeof(global_pool));
+
+    size_t pos = hdr_sz;
+    while (pos + 8 <= total_sz) {
+        uint16_t ctype = rd16(arsc_data + pos);
+        uint32_t csize = rd32(arsc_data + pos + 4);
+        if (csize < 8 || pos + csize > total_sz) break;
+        if (ctype == RES_STRING_POOL_TYPE) {
+            res_pool_parse(arsc_data + pos, csize, &global_pool);
+            break;
+        }
+        pos += csize;
+    }
+    if (global_pool.count == 0) {
+        res_pool_free(&global_pool);
+        return -1;
+    }
+
+    int found = 0;
+    uint32_t cur_id = res_id;
+    for (int hop = 0; hop < 8 && cur_id != 0; hop++) {
+        uint32_t want_pkg = (cur_id >> 24) & 0xFFU;
+        uint8_t want_type = (uint8_t)((cur_id >> 16) & 0xFFU);
+        uint32_t want_entry = cur_id & 0xFFFFU;
+
+        int best_score = -1;
+        char best_path[256];
+        best_path[0] = '\0';
+        uint32_t next_ref_id = 0;
+
+        pos = hdr_sz;
+        while (pos + 8 <= total_sz) {
+            uint16_t ctype = rd16(arsc_data + pos);
+            uint16_t chdr = rd16(arsc_data + pos + 2);
+            uint32_t csize = rd32(arsc_data + pos + 4);
+            if (csize < 8 || pos + csize > total_sz) break;
+
+            if (ctype == RES_TABLE_PACKAGE_TYPE && chdr >= 284) {
+                const uint8_t *pkg = arsc_data + pos;
+                uint32_t pkg_id = rd32(pkg + 8) & 0xFFU;
+                if (pkg_id == want_pkg) {
+                    size_t ppos = chdr;
+                    while (ppos + 8 <= csize) {
+                        uint16_t s_type = rd16(pkg + ppos);
+                        uint16_t s_hdr = rd16(pkg + ppos + 2);
+                        uint32_t s_size = rd32(pkg + ppos + 4);
+                        if (s_size < 8 || ppos + s_size > csize) break;
+
+                        if (s_type == RES_TABLE_TYPE_TYPE && s_hdr >= 20) {
+                            const uint8_t *tc = pkg + ppos;
+                            uint8_t type_id = tc[8];
+                            if (type_id == want_type) {
+                                uint8_t tflags = tc[9];
+                                uint32_t entry_count = rd32(tc + 12);
+                                uint32_t entries_start = rd32(tc + 16);
+                                uint16_t cfg_density = 0;
+                                if (s_hdr >= 36 && rd32(tc + 20) >= 16) {
+                                    cfg_density = rd16(tc + 34);
+                                }
+
+                                int is_sparse = (tflags & 0x01U) != 0;
+                                int is_off16  = (tflags & 0x02U) != 0;
+                                size_t off_elem_sz = is_off16 ? 2 : 4;
+
+                                if ((size_t)s_hdr + (size_t)entry_count * off_elem_sz <= s_size &&
+                                    entries_start <= s_size) {
+                                    uint32_t eoff = 0xFFFFFFFFU;
+                                    if (is_sparse) {
+                                        for (uint32_t e = 0; e < entry_count; e++) {
+                                            uint32_t eid = rd16(tc + s_hdr + e * 4);
+                                            if (eid == want_entry) {
+                                                eoff = (uint32_t)rd16(tc + s_hdr + e * 4 + 2) * 4U;
+                                                break;
+                                            }
+                                        }
+                                    } else if (want_entry < entry_count) {
+                                        if (is_off16) {
+                                            uint16_t raw16 = rd16(tc + s_hdr + want_entry * 2);
+                                            if (raw16 != 0xFFFFU) eoff = (uint32_t)raw16 * 4U;
+                                        } else {
+                                            eoff = rd32(tc + s_hdr + want_entry * 4);
+                                        }
+                                    }
+
+                                    if (eoff != 0xFFFFFFFFU) {
+                                        size_t ep = (size_t)entries_start + (size_t)eoff;
+                                        if (ep + 8 <= s_size) {
+                                            uint16_t esize = rd16(tc + ep);
+                                            uint16_t eflags = rd16(tc + ep + 2);
+                                            uint8_t vtype = 0;
+                                            uint32_t vdata = 0;
+                                            int valid = 0;
+
+                                            if (eflags & 0x0008U) {
+                                                vtype = (uint8_t)((eflags >> 8) & 0xFFU);
+                                                vdata = rd32(tc + ep + 4);
+                                                valid = 1;
+                                            } else if ((eflags & 0x0001U) == 0 && ep + esize + 8 <= s_size) {
+                                                const uint8_t *val = tc + ep + esize;
+                                                vtype = val[3];
+                                                vdata = rd32(val + 4);
+                                                valid = 1;
+                                            }
+
+                                            if (valid && vtype == RES_TYPE_STRING) {
+                                                const char *sv = res_pool_get(&global_pool, (int32_t)vdata);
+                                                int sc = score_icon_png_candidate(sv, cfg_density);
+                                                if (sc > best_score) {
+                                                    best_score = sc;
+                                                    snprintf(best_path, sizeof(best_path), "%s", sv);
+                                                }
+                                            } else if (valid && vtype == RES_TYPE_REFERENCE &&
+                                                       vdata != 0 && vdata != cur_id && next_ref_id == 0) {
+                                                next_ref_id = vdata;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ppos += s_size;
+                    }
+                }
+            }
+            pos += csize;
+        }
+
+        if (best_score >= 0 && best_path[0]) {
+            snprintf(out_path, out_path_sz, "%s", best_path);
+            found = 1;
+            break;
+        }
+        if (next_ref_id != 0) {
+            cur_id = next_ref_id;
+        } else {
+            break;
+        }
+    }
+
+    res_pool_free(&global_pool);
+    return found ? 0 : -1;
+}
+
 /* --- Binary AXML AndroidManifest.xml Parser --- */
 
 static void normalize_class_name(const char *pkg, const char *raw, char *out, size_t out_sz) {

@@ -88,6 +88,32 @@ int apk_resources_find_id(const apk_resources_t *res,
                           const char *entry_name,
                           uint32_t *out_res_id);
 
+/* Resolves the highest-resolution .png entry path for a resource ID directly from
+ * resources.arsc (preferring xxxhdpi > xxhdpi > xhdpi > hdpi > mdpi > ldpi > any .png,
+ * skipping .xml adaptive icons). Returns 0 on success, -1 if no .png found. */
+int apk_resources_find_best_png(const uint8_t *arsc_data, size_t arsc_size,
+                                uint32_t res_id,
+                                char *out_path, size_t out_path_sz);
+
+/* Extracts the highest-resolution launcher PNG icon from an APK into a newly malloc'd
+ * buffer (caller frees *out_png). Resolves manifest->icon_res_id via resources.arsc first,
+ * then falls back to scanning res/mipmap* and res/drawable* launcher/icon PNGs.
+ * If out_entry_name is non-NULL, receives the chosen APK entry path.
+ * Returns 0 on success, -1 if no valid PNG icon is present in the APK. */
+int apk_extract_icon_png_mem(const apk_archive_t *apk,
+                             const apk_manifest_t *manifest,
+                             uint8_t **out_png,
+                             size_t *out_size,
+                             char *out_entry_name,
+                             size_t out_entry_name_sz);
+
+/* Extracts the highest-resolution launcher PNG icon from an APK and writes it to
+ * out_png_path (creating parent directories if needed and setting mode 0644).
+ * Returns 0 on success, -1 if no PNG icon exists or writing fails. */
+int apk_extract_icon_png(const apk_archive_t *apk,
+                         const apk_manifest_t *manifest,
+                         const char *out_png_path);
+
 /* --- Binary AXML Layout Tree Parser (src/apk/axml_layout.c) --- */
 
 typedef struct axml_node {

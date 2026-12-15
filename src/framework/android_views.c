@@ -1011,6 +1011,43 @@ int aui_launcher_hit_card(const android_runtime_t *rt, int x, int y) {
     return -1;
 }
 
+static void row_pin_pill_rect(const android_runtime_t *rt, const canvas_rect_t *row, canvas_rect_t *out) {
+    int s = rt->ui_scale;
+    int pill_w = 88 * s;
+    int pill_h = 32 * s;
+    int pill_x = rt->width - pill_w - 16 * s;
+    int pin_w = 56 * s;
+    int pin_x = pill_x - pin_w - 8 * s;
+    int pin_y = row->y + (row->h - pill_h) / 2;
+    out->x = pin_x;
+    out->y = pin_y;
+    out->w = pin_w;
+    out->h = pill_h;
+}
+
+int aui_launcher_pin_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out) {
+    if (!rt || !out || idx >= rt->package_count) return -1;
+    if (rt->packages[idx].from_downloads) return -1;
+    canvas_rect_t row;
+    if (aui_launcher_card_rect(rt, idx, &row) != 0) return -1;
+    row_pin_pill_rect(rt, &row, out);
+    return 0;
+}
+
+int aui_launcher_hit_pin(const android_runtime_t *rt, int x, int y) {
+    if (!rt) return -1;
+    if (y < title_bar_h(rt) || y >= rt->height) return -1;
+    if (aui_actionbar_hit(rt, x, y) >= 0) return -1;
+    for (size_t i = 0; i < rt->package_count; i++) {
+        canvas_rect_t pr;
+        if (aui_launcher_pin_rect(rt, i, &pr) == 0 &&
+            rect_contains(pr.x, pr.y, pr.w, pr.h, x, y)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 int aui_downloads_row_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out) {
     if (!rt || !out || idx >= rt->package_count) return -1;
     int s = rt->ui_scale;
@@ -1078,6 +1115,29 @@ int aui_downloads_hit_row(const android_runtime_t *rt, int x, int y) {
         canvas_rect_t r;
         if (aui_downloads_row_rect(rt, i, &r) == 0 &&
             rect_contains(r.x, r.y, r.w, r.h, x, y)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+int aui_downloads_pin_rect(const android_runtime_t *rt, size_t idx, canvas_rect_t *out) {
+    if (!rt || !out || idx >= rt->package_count) return -1;
+    if (rt->packages[idx].from_downloads) return -1;
+    canvas_rect_t row;
+    if (aui_downloads_row_rect(rt, idx, &row) != 0) return -1;
+    row_pin_pill_rect(rt, &row, out);
+    return 0;
+}
+
+int aui_downloads_hit_pin(const android_runtime_t *rt, int x, int y) {
+    if (!rt) return -1;
+    if (y < title_bar_h(rt) || y >= rt->height) return -1;
+    if (aui_actionbar_hit(rt, x, y) >= 0) return -1;
+    for (size_t i = 0; i < rt->package_count; i++) {
+        canvas_rect_t pr;
+        if (aui_downloads_pin_rect(rt, i, &pr) == 0 &&
+            rect_contains(pr.x, pr.y, pr.w, pr.h, x, y)) {
             return (int)i;
         }
     }
@@ -1166,7 +1226,7 @@ int aui_right_drawer_hit(const android_runtime_t *rt, int x, int y) {
 
     int row_y0 = 56 * s;
     int row_h = 62 * s;
-    int count = rt->activity_count > 0 ? 4 : 3;
+    int count = rt->activity_count > 0 ? 5 : 4;
     for (int i = 0; i < count; i++) {
         if (y >= row_y0 + i * row_h && y < row_y0 + (i + 1) * row_h) {
             return i;
@@ -1299,9 +1359,25 @@ static void draw_app_list_row(android_runtime_t *rt,
     canvas_draw_text_bold(c, pill_x + (pill_w - tw) / 2, pill_y + (pill_h - th) / 2,
                           action_lbl, s, pressed ? BB10_TEXT_WHITE : BB10_PRIMARY);
 
+    /* Per-row "PIN" shortcut pill on installed apps (pins app to BB10 Home Screen) */
+    int right_edge_x = pill_x;
+    if (!is_download_row) {
+        int pin_w = 56 * s;
+        int pin_x = pill_x - pin_w - 8 * s;
+        int pin_pressed = (rt->launcher_pressed_pin_card == row_idx);
+        canvas_fill_rect(c, pin_x, pill_y, pin_w, pill_h,
+                         pin_pressed ? BB10_PRIMARY : BB10_SURFACE);
+        canvas_stroke_rect(c, pin_x, pill_y, pin_w, pill_h, s,
+                           pin_pressed ? BB10_HIGHLIGHT : BB10_DIVIDER);
+        canvas_measure_text("PIN", s, &tw, &th);
+        canvas_draw_text_bold(c, pin_x + (pin_w - tw) / 2, pill_y + (pill_h - th) / 2,
+                              "PIN", s, pin_pressed ? BB10_TEXT_WHITE : BB10_HIGHLIGHT);
+        right_edge_x = pin_x;
+    }
+
     /* Primary App Title (#F0F0F0 bold) + Single-line Metadata (#969696 with bullet •) */
     int tx = ix + icon_sz + 14 * s;
-    int max_tw = pill_x - tx - 12 * s;
+    int max_tw = right_edge_x - tx - 12 * s;
     const char *app_title = pkg->label[0] ? pkg->label : "Android App";
     draw_text_fit_bold(c, tx, row_y + 12 * s, max_tw, app_title, s, BB10_TEXT);
 
@@ -1604,13 +1680,14 @@ static void draw_right_actionset(android_runtime_t *rt) {
     draw_text_fit_bold(c, dx + 16 * s, 12 * s, dw - 28 * s, "Actions", s, BB10_TEXT);
     canvas_fill_rect(c, dx, 54 * s, dw, 2 * s, BB10_PRIMARY);
 
-    static const char *k_actions[4] = {
+    static const char *k_actions[5] = {
         "Rescan APKs",
         "Install from Downloads",
         "Diagnostics & Logs",
+        "Pin to Home Screen",
         "Close Active App"
     };
-    int count = rt->activity_count > 0 ? 4 : 3;
+    int count = rt->activity_count > 0 ? 5 : 4;
     int y = 56 * s;
     int row_h = 62 * s;
     for (int i = 0; i < count; i++) {
@@ -1619,7 +1696,7 @@ static void draw_right_actionset(android_runtime_t *rt) {
             canvas_fill_rect(c, dx, y, dw, row_h, BB10_FOCUS_BG);
         }
         int mid_y = y + row_h / 2;
-        uint32_t ic = pressed ? BB10_PRIMARY : BB10_MUTED;
+        uint32_t ic = pressed ? BB10_PRIMARY : (i == 3 ? BB10_HIGHLIGHT : BB10_MUTED);
         int ix = dx + 22 * s;
         if (i == 0) {
             canvas_stroke_circle(c, ix, mid_y, 7 * s, 2 * s, ic);
@@ -1628,6 +1705,11 @@ static void draw_right_actionset(android_runtime_t *rt) {
             canvas_fill_rect(c, ix - 7 * s, mid_y + 5 * s, 14 * s, 2 * s, ic);
         } else if (i == 2) {
             draw_icon_logs(c, ix, mid_y, s, ic);
+        } else if (i == 3) {
+            /* Home Screen shortcut pin glyph */
+            canvas_stroke_rect(c, ix - 7 * s, mid_y - 7 * s, 14 * s, 14 * s, 2 * s, ic);
+            canvas_fill_rect(c, ix - 1 * s, mid_y - 4 * s, 2 * s, 8 * s, ic);
+            canvas_fill_rect(c, ix - 4 * s, mid_y - 1 * s, 8 * s, 2 * s, ic);
         } else {
             canvas_draw_line(c, ix - 6 * s, mid_y - 6 * s, ix + 6 * s, mid_y + 6 * s, 2 * s, ic);
             canvas_draw_line(c, ix + 6 * s, mid_y - 6 * s, ix - 6 * s, mid_y + 6 * s, 2 * s, ic);
