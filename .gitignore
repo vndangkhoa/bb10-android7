@@ -1,6 +1,7 @@
 build/
 dist/
 emulator-screenshots/
+simulator/
 *.o
 *.so
 *.bar
