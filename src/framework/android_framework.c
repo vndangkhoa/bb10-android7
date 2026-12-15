@@ -2086,6 +2086,10 @@ int android_runtime_parse_launch_uri(const char *pkg_or_uri, char *out_pkg, size
     const char *scheme_sep = strstr(pkg_or_uri, "://");
     const char *start = pkg_or_uri;
     if (scheme_sep) {
+        /* Reject BB10 OS internal invocation bootstrap URIs (e.g. "invoke://localhost") */
+        if (strncmp(pkg_or_uri, "invoke://", 9) == 0) {
+            return -1;
+        }
         const char *after_scheme = scheme_sep + 3;
         if (strncmp(after_scheme, "launch/", 7) == 0) {
             start = after_scheme + 7;

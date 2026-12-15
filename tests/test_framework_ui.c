@@ -839,6 +839,7 @@ static void test_homescreen_shortcuts_and_direct_launch(void) {
     assert(strcmp(pkg, "com.bb10.android7.demo") == 0);
     assert(android_runtime_parse_launch_uri("", pkg, sizeof(pkg)) != 0);
     assert(android_runtime_parse_launch_uri("bb10a7://launch/../etc/passwd", pkg, sizeof(pkg)) != 0);
+    assert(android_runtime_parse_launch_uri("invoke://localhost", pkg, sizeof(pkg)) != 0);
 
     /* 2. Per-row PIN pill (monogram fallback PNG) + Right ActionSet Pin + Direct URI Launch */
     mock_pin_state_t pin_st;
