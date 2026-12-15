@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static int g_click_count = 0;
 static int g_looper_hits = 0;
@@ -387,10 +388,170 @@ static void test_views_launcher_keyboard_and_backstack(void) {
     printf("[PASS] test_views_launcher_keyboard_and_backstack\n");
 }
 
+static void test_table_layout_weights_and_compound_widgets(void) {
+    android_runtime_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.headless = 1;
+    cfg.prefs_dir = "/tmp/bb10_test_prefs";
+
+    android_runtime_t *rt = android_runtime_create(720, 720, &cfg);
+    assert(rt != NULL);
+
+    android_activity_t *act = afr_push_synthetic_activity(rt, "com.bb10.layouttest", "Layout Engine Test");
+    assert(act != NULL);
+
+    art_framework_bridge_t *br = &rt->art_bridge;
+    void *tbl = br->view_create(br->user_data, "TableLayout", NULL);
+    void *row = br->view_create(br->user_data, "TableRow", NULL);
+    void *b1  = br->view_create(br->user_data, "Button", NULL);
+    void *b2  = br->view_create(br->user_data, "Button", NULL);
+    br->text_set_text(br->user_data, b1, "7");
+    br->text_set_text(br->user_data, b2, "8");
+    br->view_set_weight(br->user_data, b1, 1.0f);
+    br->view_set_weight(br->user_data, b2, 2.0f);
+    br->view_add_child(br->user_data, row, b1);
+    br->view_add_child(br->user_data, row, b2);
+    br->view_add_child(br->user_data, tbl, row);
+
+    void *rg  = br->view_create(br->user_data, "RadioGroup", NULL);
+    br->view_set_orientation(br->user_data, rg, 0);
+    void *rb1 = br->view_create(br->user_data, "RadioButton", NULL);
+    void *rb2 = br->view_create(br->user_data, "RadioButton", NULL);
+    br->text_set_text(br->user_data, rb1, "Metric");
+    br->text_set_text(br->user_data, rb2, "Imperial");
+    br->view_set_checked(br->user_data, rb1, 1);
+    br->view_add_child(br->user_data, rg, rb1);
+    br->view_add_child(br->user_data, rg, rb2);
+    br->view_add_child(br->user_data, tbl, rg);
+
+    void *chk = br->view_create(br->user_data, "CheckBox", NULL);
+    br->text_set_text(br->user_data, chk, "Remember");
+    br->view_add_child(br->user_data, tbl, chk);
+
+    void *sw  = br->view_create(br->user_data, "Switch", NULL);
+    br->text_set_text(br->user_data, sw, "Dark Mode");
+    br->view_add_child(br->user_data, tbl, sw);
+
+    br->activity_set_content_view(br->user_data, NULL, tbl);
+    android_runtime_tick_and_render(rt);
+
+    /* Verify weight distribution (b2 ~ 2x b1 width) */
+    android_view_t *vb1 = (android_view_t *)b1;
+    android_view_t *vb2 = (android_view_t *)b2;
+    assert(vb1->w > 0 && vb2->w > vb1->w * 3 / 2);
+
+    /* Tap rb2 -> radio mutual exclusion flips rb1=0, rb2=1 */
+    android_view_t *vrb1 = (android_view_t *)rb1;
+    android_view_t *vrb2 = (android_view_t *)rb2;
+    assert(vrb1->checked == 1 && vrb2->checked == 0);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, vrb2->x + vrb2->w / 2, vrb2->y + vrb2->h / 2);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   vrb2->x + vrb2->w / 2, vrb2->y + vrb2->h / 2);
+    assert(vrb1->checked == 0 && vrb2->checked == 1);
+
+    /* Tap CheckBox & Switch -> both toggle to 1 */
+    android_view_t *vchk = (android_view_t *)chk;
+    android_view_t *vsw  = (android_view_t *)sw;
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, vchk->x + vchk->w / 2, vchk->y + vchk->h / 2);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   vchk->x + vchk->w / 2, vchk->y + vchk->h / 2);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, vsw->x + vsw->w / 2,   vsw->y + vsw->h / 2);
+    android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   vsw->x + vsw->w / 2,   vsw->y + vsw->h / 2);
+    assert(vchk->checked == 1 && vsw->checked == 1);
+
+    android_runtime_destroy(rt);
+    printf("[PASS] test_table_layout_weights_and_compound_widgets\n");
+}
+
+static int test_file_exists(const char *path) {
+    struct stat st;
+    return (path && stat(path, &st) == 0 && st.st_size > 0) ? 1 : 0;
+}
+
+static void test_optional_real_third_party_apks(void) {
+    const char *dir = getenv("BB10_REAL_APK_DIR");
+    if (!dir || !*dir) dir = "simulator/apks";
+    char bmi_path[512], fblite_path[512];
+    snprintf(bmi_path, sizeof(bmi_path), "%s/bmi-calculator.apk", dir);
+    snprintf(fblite_path, sizeof(fblite_path), "%s/facebook-lite.apk", dir);
+
+    if (!test_file_exists(bmi_path) && !test_file_exists(fblite_path)) {
+        printf("[SKIP] Real third-party APKs not present under '%s'\n", dir);
+        return;
+    }
+
+    if (test_file_exists(bmi_path)) {
+        android_runtime_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.headless = 1;
+        cfg.prefs_dir = "/tmp/bb10_test_real_bmi_prefs";
+        remove("/tmp/bb10_test_real_bmi_prefs/default_prefs.ini");
+
+        android_runtime_t *rt = android_runtime_create(1440, 1440, &cfg);
+        assert(rt != NULL);
+        assert(android_runtime_launch_apk(rt, bmi_path) == 0);
+        android_activity_t *act = afr_top_activity(rt);
+        assert(act != NULL);
+        assert(act->compat.is_compat_inspector == 0);
+        assert(act->root_view != NULL);
+        android_runtime_tick_and_render(rt);
+
+        android_view_t *et_h   = aview_find_by_id(act->root_view, 0x7f0800f9);
+        android_view_t *et_w   = aview_find_by_id(act->root_view, 0x7f0800fd);
+        android_view_t *tv_bmi = aview_find_by_id(act->root_view, 0x7f0800fb);
+        android_view_t *tv_cat = aview_find_by_id(act->root_view, 0x7f0800fc);
+        android_view_t *rb_met = aview_find_by_id(act->root_view, 0x7f08002b);
+        android_view_t *rb_imp = aview_find_by_id(act->root_view, 0x7f08002a);
+        assert(et_h && et_w && tv_bmi && tv_cat && rb_met && rb_imp);
+        assert(strstr(et_h->hint, "m") != NULL);
+
+        /* Tap Imperial -> android:onClick="setSystemOfUnits" switches live hints */
+        android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, rb_imp->x + rb_imp->w / 2, rb_imp->y + rb_imp->h / 2);
+        android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   rb_imp->x + rb_imp->w / 2, rb_imp->y + rb_imp->h / 2);
+        assert(rb_imp->checked == 1 && rb_met->checked == 0);
+        assert(strstr(et_h->hint, "inch") != NULL);
+        assert(strstr(et_w->hint, "pounds") != NULL);
+
+        /* Switch back to Metric and type Height=1.75m, Weight=70kg */
+        android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, rb_met->x + rb_met->w / 2, rb_met->y + rb_met->h / 2);
+        android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   rb_met->x + rb_met->w / 2, rb_met->y + rb_met->h / 2);
+        android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, et_h->x + et_h->w / 2, et_h->y + et_h->h / 2);
+        android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   et_h->x + et_h->w / 2, et_h->y + et_h->h / 2);
+        const char *hstr = "1.75";
+        for (const char *p = hstr; *p; p++) android_runtime_on_key(rt, ANDROID_KEY_FLAG_DOWN, (unsigned char)*p);
+        android_runtime_on_touch(rt, ANDROID_TOUCH_DOWN, et_w->x + et_w->w / 2, et_w->y + et_w->h / 2);
+        android_runtime_on_touch(rt, ANDROID_TOUCH_UP,   et_w->x + et_w->w / 2, et_w->y + et_w->h / 2);
+        const char *wstr = "70";
+        for (const char *p = wstr; *p; p++) android_runtime_on_key(rt, ANDROID_KEY_FLAG_DOWN, (unsigned char)*p);
+
+        assert(strstr(tv_bmi->text, "22.9") != NULL);
+        assert(strstr(tv_cat->text, "Normal") != NULL);
+        android_runtime_destroy(rt);
+        printf("[PASS] real F-Droid APK: bmi-calculator.apk (AXML inflate + onClick + TextWatcher -> '%s')\n",
+               "BMI: 22.9 / Normal");
+    }
+
+    if (test_file_exists(fblite_path)) {
+        android_runtime_config_t cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.headless = 1;
+        cfg.prefs_dir = "/tmp/bb10_test_real_fblite_prefs";
+        android_runtime_t *rt = android_runtime_create(1440, 1440, &cfg);
+        assert(rt != NULL);
+        assert(android_runtime_launch_apk(rt, fblite_path) == 0);
+        android_activity_t *act = afr_top_activity(rt);
+        assert(act != NULL);
+        assert(act->root_view != NULL);
+        assert(act->compat.is_compat_inspector == 0);
+        android_runtime_destroy(rt);
+        printf("[PASS] real Facebook Lite APK: facebook-lite.apk (inflated clientmain_activity + SoftwareRendererView)\n");
+    }
+}
+
 int main(void) {
     test_canvas_and_font();
     test_prefs_looper_and_m5();
     test_views_launcher_keyboard_and_backstack();
+    test_table_layout_weights_and_compound_widgets();
+    test_optional_real_third_party_apks();
     printf("ALL FRAMEWORK UI TESTS PASSED\n");
     return 0;
 }

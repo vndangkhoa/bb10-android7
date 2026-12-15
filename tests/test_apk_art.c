@@ -436,8 +436,56 @@ static void test_libcore_and_vm_primitives(void) {
     assert(art_vm_call_static(vm, "java.lang.Math", "sqrt", "(D)D", &darg, 1, &ret) == 0);
     assert(ret.v.d > 24.99 && ret.v.d < 25.01);
 
+    /* String.format positional %1$.1f, replace, split */
+    art_object_t *fargs = art_vm_new_array(vm, "Ljava/lang/Object;", 1);
+    art_object_t *dbox = art_vm_new_object(vm, "Ljava/lang/Double;");
+    art_obj_set_field(dbox, "value", art_val_double(22.857));
+    art_array_set(fargs, 0, art_val_obj(dbox));
+    art_value_t fmt_args[2] = { art_val_obj(art_vm_new_string(vm, "BMI: %1$.1f")), art_val_obj(fargs) };
+    assert(art_vm_call_static(vm, "java.lang.String", "format",
+                              "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;",
+                              fmt_args, 2, &ret) == 0);
+    assert(strcmp(art_obj_get_string(ret.v.l), "BMI: 22.9") == 0);
+
+    art_object_t *comma_str = art_vm_new_string(vm, "1,75");
+    art_value_t rep_args[2] = { art_val_int(','), art_val_int('.') };
+    assert(art_vm_call_method(vm, comma_str, "replace", "(CC)Ljava/lang/String;", rep_args, 2, &ret) == 0);
+    assert(strcmp(art_obj_get_string(ret.v.l), "1.75") == 0);
+
+    /* Double.valueOf invalid string throws NumberFormatException */
+    art_value_t bad_d = art_val_obj(art_vm_new_string(vm, ""));
+    assert(art_vm_call_static(vm, "java.lang.Double", "valueOf", "(Ljava/lang/String;)Ljava/lang/Double;",
+                              &bad_d, 1, &ret) != 0);
+    assert(art_vm_get_exception(vm) != NULL);
+    art_vm_clear_exception(vm);
+
+    /* AtomicReferenceFieldUpdater & Class reflection */
+    art_value_t up_args[3] = {
+        art_val_obj(art_vm_new_object(vm, "Ljava/lang/Class;")),
+        art_val_obj(art_vm_new_object(vm, "Ljava/lang/Class;")),
+        art_val_obj(art_vm_new_string(vm, "state"))
+    };
+    assert(art_vm_call_static(vm, "java.util.concurrent.atomic.AtomicReferenceFieldUpdater", "newUpdater",
+                              "(Ljava/lang/Class;Ljava/lang/Class;Ljava/lang/String;)Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;",
+                              up_args, 3, &ret) == 0);
+    art_object_t *updater = ret.v.l;
+    assert(updater != NULL);
+    art_object_t *holder = art_vm_new_object(vm, "java.lang.Object");
+    art_value_t set_args[2] = { art_val_obj(holder), art_val_obj(art_vm_new_string(vm, "ready")) };
+    assert(art_vm_call_method(vm, updater, "set", "(Ljava/lang/Object;Ljava/lang/Object;)V", set_args, 2, &ret) == 0);
+    art_value_t get_arg = art_val_obj(holder);
+    assert(art_vm_call_method(vm, updater, "get", "(Ljava/lang/Object;)Ljava/lang/Object;", &get_arg, 1, &ret) == 0);
+    assert(strcmp(art_obj_get_string(ret.v.l), "ready") == 0);
+
+    /* Complex dimension decoder check (20sp = 0x1402, 16dp = 0x1001) */
+    int unit = -1;
+    float sp20 = apk_decode_complex_dimen(0x1402U, &unit);
+    assert(sp20 > 19.9f && sp20 < 20.1f && unit == 2);
+    float dp16 = apk_decode_complex_dimen(0x1001U, &unit);
+    assert(dp16 > 15.9f && dp16 < 16.1f && unit == 1);
+
     art_vm_destroy(vm);
-    printf("  [PASS] libcore primitives\n");
+    printf("  [PASS] libcore, reflection, concurrency & complex dimen primitives\n");
 }
 
 static int file_exists(const char *path) {
@@ -506,18 +554,57 @@ static void test_real_production_apk(const char *apk_path,
     apk_close(apk);
 }
 
+static void test_real_layout_apk(const char *apk_path,
+                                 const char *expected_pkg,
+                                 const char *expected_label,
+                                 const char *layout_entry_name) {
+    printf("  Testing real-world AXML layout APK: %s\n", apk_path);
+    char err[256] = {0};
+    apk_archive_t *apk = apk_open(apk_path, err, sizeof(err));
+    assert(apk != NULL);
+    apk_manifest_t mf;
+    assert(apk_parse_manifest(apk, &mf, err, sizeof(err)) == 0);
+    assert(strcmp(mf.package_name, expected_pkg) == 0);
+    assert(strcmp(mf.app_label, expected_label) == 0);
+
+    apk_resources_t *res = apk_open_resources(apk);
+    assert(res != NULL);
+    uint32_t lay_id = 0;
+    assert(apk_resources_find_id(res, "layout", layout_entry_name, &lay_id) == 0);
+    assert(lay_id != 0);
+    axml_node_t *tree = apk_load_layout_by_id(apk, res, lay_id, err, sizeof(err));
+    assert(tree != NULL);
+    assert(tree->child_count > 0);
+    printf("    [PASS] %s: inflated R.layout.%s (0x%08x) -> <%s> (%zu direct children)\n",
+           expected_label, layout_entry_name, lay_id, tree->tag, tree->child_count);
+    apk_axml_node_free(tree);
+    apk_resources_free(res);
+    apk_close(apk);
+}
+
 static void test_optional_real_apks(void) {
     const char *dir = getenv("BB10_REAL_APK_DIR");
     if (!dir || !*dir) dir = "simulator/apks";
-    char fb_path[512], ig_path[512];
+    char bmi_path[512], fblite_path[512], fb_path[512], ig_path[512];
+    snprintf(bmi_path, sizeof(bmi_path), "%s/bmi-calculator.apk", dir);
+    snprintf(fblite_path, sizeof(fblite_path), "%s/facebook-lite.apk", dir);
     snprintf(fb_path, sizeof(fb_path), "%s/facebook.apk", dir);
     snprintf(ig_path, sizeof(ig_path), "%s/instagram.apk", dir);
 
-    if (!file_exists(fb_path) && !file_exists(ig_path)) {
+    if (!file_exists(bmi_path) && !file_exists(fblite_path) &&
+        !file_exists(fb_path) && !file_exists(ig_path)) {
         printf("[4/4] Real-world APKs not present under '%s' — skipping optional real-APK check\n", dir);
         return;
     }
     printf("[4/4] Testing real-world production APKs under '%s'...\n", dir);
+    if (file_exists(bmi_path)) {
+        test_real_layout_apk(bmi_path, "com.github.characterdog.bmicalculator",
+                             "BMI Calculator", "activity_main");
+    }
+    if (file_exists(fblite_path)) {
+        test_real_layout_apk(fblite_path, "com.facebook.lite",
+                             "Lite", "clientmain_activity");
+    }
     if (file_exists(fb_path)) {
         test_real_production_apk(fb_path, "com.facebook.katana", "Facebook");
     }

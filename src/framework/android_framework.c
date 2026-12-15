@@ -315,7 +315,7 @@ android_activity_t *afr_top_activity(android_runtime_t *rt) {
     return &rt->activities[rt->activity_count - 1u];
 }
 
-static void activity_track_view(android_activity_t *act, android_view_t *v) {
+void afr_track_activity_view(android_activity_t *act, android_view_t *v) {
     if (!act || !v) return;
     if (act->owned_count >= act->owned_cap) {
         size_t next_cap = act->owned_cap == 0 ? 32u : act->owned_cap * 2u;
@@ -326,6 +326,10 @@ static void activity_track_view(android_activity_t *act, android_view_t *v) {
         act->owned_cap = next_cap;
     }
     act->owned_views[act->owned_count++] = v;
+}
+
+static void activity_track_view(android_activity_t *act, android_view_t *v) {
+    afr_track_activity_view(act, v);
 }
 
 static void activity_cleanup(android_activity_t *act) {
@@ -341,6 +345,10 @@ static void activity_cleanup(android_activity_t *act) {
     if (act->vm) {
         art_vm_destroy(act->vm);
         act->vm = NULL;
+    }
+    if (act->resources) {
+        apk_resources_free(act->resources);
+        act->resources = NULL;
     }
     if (act->apk) {
         apk_close(act->apk);
@@ -520,7 +528,17 @@ static const char *br_text_get_text(void *ud, void *view_peer) {
 
 static void br_text_set_hint(void *ud, void *view_peer, const char *hint) {
     (void)ud;
-    aview_set_hint((android_view_t *)view_peer, hint);
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v) return;
+    aview_set_hint(v, hint);
+    /* Propagate TextInputLayout.setHint() down to child EditText / AutoCompleteTextView */
+    if (v->kind != AVIEW_EDIT_TEXT) {
+        for (size_t i = 0; i < v->child_count; i++) {
+            if (v->children[i] && v->children[i]->kind == AVIEW_EDIT_TEXT) {
+                aview_set_hint(v->children[i], hint);
+            }
+        }
+    }
 }
 
 static void br_text_set_text_size(void *ud, void *view_peer, float sp) {
@@ -650,6 +668,124 @@ static void br_prefs_put_int(void *ud, const char *prefs_name,
     afr_prefs_put_int(&rt->prefs, prefs_scope_name(rt, prefs_name), key, val);
 }
 
+static art_object_t *br_layout_inflate(void *ud, art_vm_t *vm,
+                                       art_object_t *activity_obj, int32_t layout_res_id) {
+    return android_inflater_inflate((android_runtime_t *)ud, vm, activity_obj, layout_res_id);
+}
+
+static art_object_t *br_view_get_java_obj(void *ud, void *view_peer) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    return v ? v->java_view_obj : NULL;
+}
+
+static const char *br_res_get_string(void *ud, int32_t res_id) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_activity_t *act = afr_top_activity(rt);
+    if (!act) return NULL;
+#ifndef BB10_FRAMEWORK_STANDALONE
+    if (!act->resources && act->apk) {
+        act->resources = apk_open_resources(act->apk);
+    }
+    if (act->resources) {
+        return apk_resources_get_string(act->resources, (uint32_t)res_id);
+    }
+#else
+    (void)res_id;
+#endif
+    return NULL;
+}
+
+static int br_res_get_color(void *ud, int32_t res_id, uint32_t *out_argb) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_activity_t *act = afr_top_activity(rt);
+    if (!act || !out_argb) return -1;
+#ifndef BB10_FRAMEWORK_STANDALONE
+    if (!act->resources && act->apk) {
+        act->resources = apk_open_resources(act->apk);
+    }
+    if (act->resources) {
+        return apk_resources_get_color(act->resources, (uint32_t)res_id, out_argb);
+    }
+#else
+    (void)res_id;
+#endif
+    return -1;
+}
+
+static float br_res_get_dimension(void *ud, int32_t res_id) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    android_activity_t *act = afr_top_activity(rt);
+    if (!act) return 0.0f;
+#ifndef BB10_FRAMEWORK_STANDALONE
+    if (!act->resources && act->apk) {
+        act->resources = apk_open_resources(act->apk);
+    }
+    if (act->resources) {
+        return apk_resources_get_dimension(act->resources, (uint32_t)res_id,
+                                           (float)(rt->ui_scale > 0 ? rt->ui_scale : 1));
+    }
+#else
+    (void)res_id;
+#endif
+    return 0.0f;
+}
+
+static void br_view_set_checked(void *ud, void *view_peer, int checked) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v) return;
+    v->checked = checked ? 1 : 0;
+    if (v->kind == AVIEW_RADIO_BUTTON && v->checked && v->parent) {
+        for (size_t i = 0; i < v->parent->child_count; i++) {
+            android_view_t *sib = v->parent->children[i];
+            if (sib && sib != v && sib->kind == AVIEW_RADIO_BUTTON) {
+                sib->checked = 0;
+            }
+        }
+    }
+}
+
+static int br_view_get_checked(void *ud, void *view_peer) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    return v ? v->checked : 0;
+}
+
+static void br_view_set_enabled(void *ud, void *view_peer, int enabled) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (v) v->enabled = enabled ? 1 : 0;
+}
+
+static void br_view_set_weight(void *ud, void *view_peer, float weight) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (v) v->layout_weight = weight;
+}
+
+static void br_view_set_text_watcher(void *ud, void *view_peer, art_object_t *watcher_obj) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (v) v->text_watcher_obj = watcher_obj;
+}
+
+static void br_view_set_on_click_method(void *ud, void *view_peer,
+                                        art_object_t *activity_obj, const char *method_name) {
+    (void)ud;
+    android_view_t *v = (android_view_t *)view_peer;
+    if (!v || !method_name) return;
+    snprintf(v->on_click_method, sizeof(v->on_click_method), "%s", method_name);
+    v->on_click_activity_obj = activity_obj;
+}
+
+static void br_activity_get_display_size(void *ud, int *out_w, int *out_h, float *out_density) {
+    android_runtime_t *rt = (android_runtime_t *)ud;
+    if (out_w) *out_w = rt ? rt->width : 720;
+    if (out_h) *out_h = rt ? rt->height : 720;
+    if (out_density) *out_density = rt ? (float)(rt->ui_scale > 0 ? rt->ui_scale : 1) : 1.0f;
+}
+
 void afr_init_art_bridge(android_runtime_t *rt) {
     if (!rt) return;
     memset(&rt->art_bridge, 0, sizeof(rt->art_bridge));
@@ -686,6 +822,18 @@ void afr_init_art_bridge(android_runtime_t *rt) {
     rt->art_bridge.audio_close               = m5_audio_close;
     rt->art_bridge.http_get                  = m5_http_get;
     rt->art_bridge.gms_is_available          = m5_gms_is_available;
+    rt->art_bridge.layout_inflate            = br_layout_inflate;
+    rt->art_bridge.view_get_java_obj         = br_view_get_java_obj;
+    rt->art_bridge.res_get_string            = br_res_get_string;
+    rt->art_bridge.res_get_color             = br_res_get_color;
+    rt->art_bridge.res_get_dimension         = br_res_get_dimension;
+    rt->art_bridge.view_set_checked          = br_view_set_checked;
+    rt->art_bridge.view_get_checked          = br_view_get_checked;
+    rt->art_bridge.view_set_enabled          = br_view_set_enabled;
+    rt->art_bridge.view_set_weight           = br_view_set_weight;
+    rt->art_bridge.view_set_text_watcher     = br_view_set_text_watcher;
+    rt->art_bridge.view_set_on_click_method  = br_view_set_on_click_method;
+    rt->art_bridge.activity_get_display_size = br_activity_get_display_size;
 }
 
 /* =========================================================================
@@ -1066,6 +1214,7 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
     memset(act, 0, sizeof(*act));
     act->active = 1;
     act->apk = apk;
+    act->resources = apk_open_resources(apk);
     snprintf(act->apk_path, sizeof(act->apk_path), "%s", apk_path);
     snprintf(act->package_name, sizeof(act->package_name), "%s",
              man.package_name[0] ? man.package_name : "unknown.package");
@@ -1237,21 +1386,54 @@ void afr_dispatch_view_click(android_runtime_t *rt, android_view_t *v) {
     if (!rt || !v) return;
     /* Walk up to find nearest clickable view */
     android_view_t *cur = v;
-    while (cur && !cur->click_listener_obj && !cur->native_on_click) {
+    while (cur && !cur->click_listener_obj && !cur->native_on_click &&
+           !cur->on_click_method[0] &&
+           cur->kind != AVIEW_RADIO_BUTTON &&
+           cur->kind != AVIEW_CHECK_BOX &&
+           cur->kind != AVIEW_SWITCH) {
         cur = cur->parent;
     }
-    if (!cur) return;
+    if (!cur || !cur->enabled) return;
+
+    /* Handle compound-button state transitions before dispatching listeners */
+    if (cur->kind == AVIEW_RADIO_BUTTON) {
+        br_view_set_checked(rt, cur, 1);
+    } else if (cur->kind == AVIEW_CHECK_BOX || cur->kind == AVIEW_SWITCH) {
+        cur->checked = !cur->checked;
+    }
 
     if (cur->native_on_click) {
         cur->native_on_click(cur, cur->native_click_ud);
     }
 #ifndef BB10_FRAMEWORK_STANDALONE
     android_activity_t *act = afr_top_activity(rt);
-    if (act && act->vm && cur->click_listener_obj) {
-        int rc = art_vm_invoke_click_listener(act->vm, cur->click_listener_obj,
-                                              cur->click_view_obj ? cur->click_view_obj : cur->java_view_obj);
-        if (rc != 0) {
-            android_runtime_log(rt, "[ART] onClick error: %s", art_vm_last_error(act->vm));
+    if (act && act->vm) {
+        art_object_t *view_arg = cur->click_view_obj ? cur->click_view_obj : cur->java_view_obj;
+        if (cur->click_listener_obj) {
+            int rc = art_vm_invoke_click_listener(act->vm, cur->click_listener_obj, view_arg);
+            if (rc != 0) {
+                android_runtime_log(rt, "[ART] onClick error: %s", art_vm_last_error(act->vm));
+                art_vm_clear_exception(act->vm);
+            }
+        }
+        if (cur->on_click_method[0]) {
+            art_object_t *target = cur->on_click_activity_obj ? cur->on_click_activity_obj : act->java_activity;
+            if (target) {
+                art_value_t arg = art_val_obj(view_arg);
+                art_value_t ret = art_val_void();
+                int rc = art_vm_call_method(act->vm, target, cur->on_click_method,
+                                            "(Landroid/view/View;)V", &arg, 1, &ret);
+                if (rc != 0) {
+                    android_runtime_log(rt, "[ART] xml android:onClick=%s error: %s",
+                                        cur->on_click_method, art_vm_last_error(act->vm));
+                    art_vm_clear_exception(act->vm);
+                }
+            }
+        }
+        if (act->root_view) {
+            canvas_rect_t vp;
+            aui_activity_viewport(rt, &vp);
+            aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
         }
     }
 #endif
@@ -1466,7 +1648,10 @@ void android_runtime_on_touch(android_runtime_t *rt, int raw_type, int x, int y)
                 aui_activity_viewport(rt, &vp);
                 aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
                 android_view_t *hit = aview_hit_test(act->root_view, x, y);
-                if (hit && (hit->kind == AVIEW_BUTTON || hit->click_listener_obj || hit->native_on_click)) {
+                if (hit && (hit->kind == AVIEW_BUTTON || hit->kind == AVIEW_RADIO_BUTTON ||
+                            hit->kind == AVIEW_CHECK_BOX || hit->kind == AVIEW_SWITCH ||
+                            hit->click_listener_obj || hit->native_on_click ||
+                            hit->on_click_method[0])) {
                     hit->pressed = 1;
                     act->pressed_view = hit;
                 }
@@ -1643,7 +1828,37 @@ int android_runtime_on_key(android_runtime_t *rt, int flags, int sym) {
     if (rt->screen_mode == ASCREEN_ACTIVITY && rt->drawer_mode == ADRAWER_NONE) {
         android_activity_t *act = afr_top_activity(rt);
         if (act && act->focused_view && act->focused_view->kind == AVIEW_EDIT_TEXT) {
+            char prev_text[ANDROID_VIEW_TEXT_CAP];
+            snprintf(prev_text, sizeof(prev_text), "%s", act->focused_view->text);
             int rc = aview_handle_key(act->focused_view, flags, sym);
+#ifndef BB10_FRAMEWORK_STANDALONE
+            if (rc > 0 && strcmp(prev_text, act->focused_view->text) != 0 &&
+                act->vm && act->focused_view->text_watcher_obj) {
+                art_object_t *str_obj = art_vm_new_string(act->vm, act->focused_view->text);
+                int32_t new_len = (int32_t)strlen(act->focused_view->text);
+                art_value_t otc_args[4] = {
+                    art_val_obj(str_obj),
+                    art_val_int(0),
+                    art_val_int((int32_t)strlen(prev_text)),
+                    art_val_int(new_len)
+                };
+                art_value_t ret = art_val_void();
+                (void)art_vm_call_method(act->vm, act->focused_view->text_watcher_obj,
+                                         "onTextChanged", "(Ljava/lang/CharSequence;III)V",
+                                         otc_args, 4, &ret);
+                art_vm_clear_exception(act->vm);
+                art_value_t atc_arg = art_val_obj(str_obj);
+                (void)art_vm_call_method(act->vm, act->focused_view->text_watcher_obj,
+                                         "afterTextChanged", "(Landroid/text/Editable;)V",
+                                         &atc_arg, 1, &ret);
+                art_vm_clear_exception(act->vm);
+                if (act->root_view) {
+                    canvas_rect_t vp;
+                    aui_activity_viewport(rt, &vp);
+                    aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+                }
+            }
+#endif
             if (rc == 2) {
                 afr_dispatch_view_click(rt, act->focused_view);
                 return 1;

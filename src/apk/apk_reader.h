@@ -73,11 +73,69 @@ int apk_extract_entry(const apk_archive_t *apk, const char *name, const char *de
 /* --- resources.arsc Resolver --- */
 
 apk_resources_t *apk_resources_parse(const uint8_t *data, size_t size);
+apk_resources_t *apk_open_resources(const apk_archive_t *apk);
 void apk_resources_free(apk_resources_t *res);
 const char *apk_resources_get_string(const apk_resources_t *res, uint32_t res_id);
 const char *apk_resources_get_by_name(const apk_resources_t *res,
                                       const char *type_name,
                                       const char *entry_name);
+int apk_resources_get_raw(const apk_resources_t *res, uint32_t res_id,
+                          uint8_t *out_type, uint32_t *out_data);
+int apk_resources_get_color(const apk_resources_t *res, uint32_t res_id, uint32_t *out_argb);
+float apk_resources_get_dimension(const apk_resources_t *res, uint32_t res_id, float density);
+int apk_resources_find_id(const apk_resources_t *res,
+                          const char *type_name,
+                          const char *entry_name,
+                          uint32_t *out_res_id);
+
+/* --- Binary AXML Layout Tree Parser (src/apk/axml_layout.c) --- */
+
+typedef struct axml_node {
+    char tag[128];
+    int32_t id;
+    char text[256];
+    int has_text;
+    char hint[256];
+    int has_hint;
+    char on_click[96];
+    int orientation; /* 0=horizontal, 1=vertical, -1=unset */
+    int visibility;  /* 0=VISIBLE, 4=INVISIBLE, 8=GONE */
+    int has_visibility;
+    uint32_t bg_color;
+    int has_bg_color;
+    uint32_t text_color;
+    int has_text_color;
+    float text_size_sp;
+    int pad_l;
+    int pad_t;
+    int pad_r;
+    int pad_b;
+    int has_padding;
+    float layout_weight;
+    int32_t layout_width;  /* -1=match_parent, -2=wrap_content, >0 dp */
+    int32_t layout_height;
+    int checked;
+    int has_checked;
+    int enabled;
+    uint32_t include_layout_id;
+    struct axml_node *parent;
+    struct axml_node **children;
+    size_t child_count;
+    size_t child_cap;
+} axml_node_t;
+
+float apk_decode_complex_dimen(uint32_t data, int *out_unit);
+
+axml_node_t *apk_parse_axml_layout(const uint8_t *axml_data, size_t axml_size,
+                                   const apk_resources_t *res,
+                                   char *errbuf, size_t errbuf_sz);
+
+axml_node_t *apk_load_layout_by_id(const apk_archive_t *apk,
+                                   const apk_resources_t *res,
+                                   uint32_t layout_res_id,
+                                   char *errbuf, size_t errbuf_sz);
+
+void apk_axml_node_free(axml_node_t *root);
 
 /* --- Binary AXML AndroidManifest.xml Parser --- */
 

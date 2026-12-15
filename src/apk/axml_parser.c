@@ -18,11 +18,18 @@
 #define RES_TABLE_TYPE_SPEC_TYPE     0x0202
 
 /* Res_value data types */
-#define RES_TYPE_REFERENCE   0x01
-#define RES_TYPE_STRING      0x03
-#define RES_TYPE_INT_DEC     0x10
-#define RES_TYPE_INT_HEX     0x11
-#define RES_TYPE_INT_BOOLEAN 0x12
+#define RES_TYPE_REFERENCE      0x01
+#define RES_TYPE_STRING         0x03
+#define RES_TYPE_FLOAT          0x04
+#define RES_TYPE_DIMENSION      0x05
+#define RES_TYPE_FRACTION       0x06
+#define RES_TYPE_INT_DEC        0x10
+#define RES_TYPE_INT_HEX        0x11
+#define RES_TYPE_INT_BOOLEAN    0x12
+#define RES_TYPE_INT_COLOR_ARGB8 0x1c
+#define RES_TYPE_INT_COLOR_RGB8  0x1d
+#define RES_TYPE_INT_COLOR_ARGB4 0x1e
+#define RES_TYPE_INT_COLOR_RGB4  0x1f
 
 /* Standard Android framework attribute resource IDs */
 #define ATTR_ID_LABEL            0x01010001U
@@ -193,7 +200,9 @@ static int res_pool_parse(const uint8_t *chunk, size_t chunk_size, res_string_po
 typedef struct {
     uint32_t res_id;
     uint32_t ref_id;
-    uint8_t is_default_cfg;
+    uint8_t val_type;
+    uint32_t val_data;
+    uint8_t is_default_cfg; /* 2=pure default config, 1=default locale, 0=localized/qualified */
     char type_name[32];
     char entry_name[64];
     char *value;
@@ -247,17 +256,21 @@ static res_kv_t *res_find_by_id(const apk_resources_t *res, uint32_t res_id) {
 
 static void res_add_item(apk_resources_t *res, uint32_t res_id,
                          const char *type_name, const char *entry_name,
-                         const char *value, uint32_t ref_id, uint8_t is_default_cfg) {
-    if (!res || (!value && ref_id == 0)) return;
+                         const char *value, uint32_t ref_id,
+                         uint8_t val_type, uint32_t val_data,
+                         uint8_t is_default_cfg) {
+    if (!res || (!value && ref_id == 0 && val_type == 0)) return;
 
     res_kv_t *existing = res_find_by_id(res, res_id);
     if (existing) {
-        /* Prefer default-locale config over localized configs */
-        if (!existing->is_default_cfg && is_default_cfg) {
+        /* Prefer higher defaultness (pure default > default locale > localized) */
+        if (is_default_cfg > existing->is_default_cfg) {
             free(existing->value);
             existing->value = NULL;
             existing->ref_id = ref_id;
-            existing->is_default_cfg = 1;
+            existing->val_type = val_type;
+            existing->val_data = val_data;
+            existing->is_default_cfg = is_default_cfg;
             if (value) {
                 size_t vlen = strlen(value);
                 existing->value = (char *)malloc(vlen + 1);
@@ -283,6 +296,8 @@ static void res_add_item(apk_resources_t *res, uint32_t res_id,
     res_kv_t *it = &res->items[idx];
     it->res_id = res_id;
     it->ref_id = ref_id;
+    it->val_type = val_type;
+    it->val_data = val_data;
     it->is_default_cfg = is_default_cfg;
     snprintf(it->type_name, sizeof(it->type_name), "%s", type_name ? type_name : "");
     snprintf(it->entry_name, sizeof(it->entry_name), "%s", entry_name ? entry_name : "");
@@ -360,13 +375,24 @@ apk_resources_t *apk_resources_parse(const uint8_t *data, size_t size) {
                         ? res_pool_get(&type_pool, (int32_t)(type_id - 1))
                         : "";
 
-                    /* Check ResTable_config at tc + 20 for default (empty) locale */
-                    uint8_t is_default_cfg = 1;
+                    /* Check ResTable_config at tc + 20 for default config/locale */
+                    uint8_t is_default_cfg = 2;
                     if (s_hdr >= 32) {
                         uint32_t cfg_sz = rd32(tc + 20);
                         if (cfg_sz >= 12) {
                             if (tc[28] != 0 || tc[29] != 0 || tc[30] != 0 || tc[31] != 0) {
-                                is_default_cfg = 0;
+                                is_default_cfg = 0; /* non-default locale */
+                            } else {
+                                /* Check orientation / screen / sdk qualifiers */
+                                size_t chk_end = 20u + (size_t)cfg_sz;
+                                if (chk_end > (size_t)s_hdr) chk_end = (size_t)s_hdr;
+                                if (chk_end > 52u) chk_end = 52u;
+                                for (size_t k = 24u; k < chk_end; k++) {
+                                    if (tc[k] != 0) {
+                                        is_default_cfg = 1;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -421,10 +447,20 @@ apk_resources_t *apk_resources_parse(const uint8_t *data, size_t size) {
                             if (vtype == RES_TYPE_STRING) {
                                 const char *sv = res_pool_get(&global_pool, (int32_t)vdata);
                                 if (sv) {
-                                    res_add_item(res, res_id, tname, ename, sv, 0, is_default_cfg);
+                                    res_add_item(res, res_id, tname, ename, sv, 0,
+                                                 vtype, vdata, is_default_cfg);
                                 }
                             } else if (vtype == RES_TYPE_REFERENCE && vdata != 0 && vdata != res_id) {
-                                res_add_item(res, res_id, tname, ename, NULL, vdata, is_default_cfg);
+                                res_add_item(res, res_id, tname, ename, NULL, vdata,
+                                             vtype, vdata, is_default_cfg);
+                            } else if (vtype == RES_TYPE_FLOAT ||
+                                       vtype == RES_TYPE_DIMENSION ||
+                                       vtype == RES_TYPE_INT_DEC ||
+                                       vtype == RES_TYPE_INT_HEX ||
+                                       vtype == RES_TYPE_INT_BOOLEAN ||
+                                       (vtype >= RES_TYPE_INT_COLOR_ARGB8 && vtype <= RES_TYPE_INT_COLOR_RGB4)) {
+                                res_add_item(res, res_id, tname, ename, NULL, 0,
+                                             vtype, vdata, is_default_cfg);
                             }
                         }
                     }
@@ -478,6 +514,124 @@ const char *apk_resources_get_by_name(const apk_resources_t *res,
         }
     }
     return NULL;
+}
+
+apk_resources_t *apk_open_resources(const apk_archive_t *apk) {
+    if (!apk) return NULL;
+    uint8_t *buf = NULL;
+    size_t sz = 0;
+    if (apk_read_entry(apk, "resources.arsc", &buf, &sz) != 0 || !buf) {
+        return NULL;
+    }
+    apk_resources_t *res = apk_resources_parse(buf, sz);
+    free(buf);
+    return res;
+}
+
+int apk_resources_get_raw(const apk_resources_t *res, uint32_t res_id,
+                          uint8_t *out_type, uint32_t *out_data) {
+    if (!res || res_id == 0) return -1;
+    uint32_t cur = res_id;
+    for (int hop = 0; hop < 8 && cur != 0; hop++) {
+        const res_kv_t *it = res_find_by_id(res, cur);
+        if (!it) return -1;
+        if (it->ref_id != 0 && it->ref_id != cur && it->val_type == RES_TYPE_REFERENCE) {
+            cur = it->ref_id;
+            continue;
+        }
+        if (out_type) *out_type = it->val_type;
+        if (out_data) *out_data = it->val_data;
+        return 0;
+    }
+    return -1;
+}
+
+static uint32_t expand_color_value(uint8_t vtype, uint32_t vdata) {
+    if (vtype == RES_TYPE_INT_COLOR_ARGB8) return vdata;
+    if (vtype == RES_TYPE_INT_COLOR_RGB8) return 0xFF000000U | (vdata & 0x00FFFFFFU);
+    if (vtype == RES_TYPE_INT_COLOR_ARGB4) {
+        uint32_t a = ((vdata >> 12) & 0xFU) * 17U;
+        uint32_t r = ((vdata >> 8) & 0xFU) * 17U;
+        uint32_t g = ((vdata >> 4) & 0xFU) * 17U;
+        uint32_t b = (vdata & 0xFU) * 17U;
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    if (vtype == RES_TYPE_INT_COLOR_RGB4) {
+        uint32_t r = ((vdata >> 8) & 0xFU) * 17U;
+        uint32_t g = ((vdata >> 4) & 0xFU) * 17U;
+        uint32_t b = (vdata & 0xFU) * 17U;
+        return 0xFF000000U | (r << 16) | (g << 8) | b;
+    }
+    return vdata;
+}
+
+int apk_resources_get_color(const apk_resources_t *res, uint32_t res_id, uint32_t *out_argb) {
+    if (!res || res_id == 0 || !out_argb) return -1;
+    uint8_t vt = 0;
+    uint32_t vd = 0;
+    if (apk_resources_get_raw(res, res_id, &vt, &vd) != 0) return -1;
+    if (vt >= RES_TYPE_INT_COLOR_ARGB8 && vt <= RES_TYPE_INT_COLOR_RGB4) {
+        *out_argb = expand_color_value(vt, vd);
+        return 0;
+    }
+    if (vt == RES_TYPE_INT_DEC || vt == RES_TYPE_INT_HEX) {
+        *out_argb = vd;
+        return 0;
+    }
+    return -1;
+}
+
+float apk_decode_complex_dimen(uint32_t data, int *out_unit) {
+    static const float k_radix_mults[4] = {
+        1.0f,
+        1.0f / 128.0f,
+        1.0f / 32768.0f,
+        1.0f / 8388608.0f
+    };
+    int32_t signed_val = (int32_t)(data & 0xFFFFFF00U);
+    int32_t mantissa = signed_val / 256;
+    int radix = (int)((data >> 4) & 0x3U);
+    int unit = (int)(data & 0xFU);
+    if (out_unit) *out_unit = unit;
+    return (float)mantissa * k_radix_mults[radix];
+}
+
+float apk_resources_get_dimension(const apk_resources_t *res, uint32_t res_id, float density) {
+    if (!res || res_id == 0) return 0.0f;
+    if (density <= 0.0f) density = 1.0f;
+    uint8_t vt = 0;
+    uint32_t vd = 0;
+    if (apk_resources_get_raw(res, res_id, &vt, &vd) != 0) return 0.0f;
+    if (vt == RES_TYPE_DIMENSION) {
+        int unit = 0;
+        float val = apk_decode_complex_dimen(vd, &unit);
+        if (unit == 1 || unit == 2) return val * density; /* dp / sp */
+        return val;
+    }
+    if (vt == RES_TYPE_FLOAT) {
+        float f = 0.0f;
+        memcpy(&f, &vd, sizeof(f));
+        return f;
+    }
+    if (vt == RES_TYPE_INT_DEC || vt == RES_TYPE_INT_HEX) {
+        return (float)(int32_t)vd;
+    }
+    return 0.0f;
+}
+
+int apk_resources_find_id(const apk_resources_t *res,
+                          const char *type_name,
+                          const char *entry_name,
+                          uint32_t *out_res_id) {
+    if (!res || !entry_name || !out_res_id) return -1;
+    for (size_t i = 0; i < res->count; i++) {
+        if (type_name && strcmp(res->items[i].type_name, type_name) != 0) continue;
+        if (strcmp(res->items[i].entry_name, entry_name) == 0) {
+            *out_res_id = res->items[i].res_id;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 /* --- Binary AXML AndroidManifest.xml Parser --- */

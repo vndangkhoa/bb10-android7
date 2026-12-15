@@ -102,6 +102,20 @@ typedef struct art_framework_bridge {
     int (*http_get)(void *user_data, const char *url,
                     char *resp_buf, size_t resp_buf_sz, int *out_status);
     int (*gms_is_available)(void *user_data);
+    art_object_t *(*layout_inflate)(void *user_data, art_vm_t *vm,
+                                    art_object_t *activity_obj, int32_t layout_res_id);
+    art_object_t *(*view_get_java_obj)(void *user_data, void *view_peer);
+    const char *(*res_get_string)(void *user_data, int32_t res_id);
+    int (*res_get_color)(void *user_data, int32_t res_id, uint32_t *out_argb);
+    float (*res_get_dimension)(void *user_data, int32_t res_id);
+    void (*view_set_checked)(void *user_data, void *view_peer, int checked);
+    int (*view_get_checked)(void *user_data, void *view_peer);
+    void (*view_set_enabled)(void *user_data, void *view_peer, int enabled);
+    void (*view_set_weight)(void *user_data, void *view_peer, float weight);
+    void (*view_set_text_watcher)(void *user_data, void *view_peer, art_object_t *watcher_obj);
+    void (*view_set_on_click_method)(void *user_data, void *view_peer,
+                                     art_object_t *activity_obj, const char *method_name);
+    void (*activity_get_display_size)(void *user_data, int *out_w, int *out_h, float *out_density);
 } art_framework_bridge_t;
 
 #else
@@ -124,10 +138,20 @@ typedef enum {
     AVIEW_BASE = 0,
     AVIEW_LINEAR_LAYOUT,
     AVIEW_FRAME_LAYOUT,
+    AVIEW_RELATIVE_LAYOUT,
+    AVIEW_TABLE_LAYOUT,
+    AVIEW_TABLE_ROW,
+    AVIEW_GRID_LAYOUT,
     AVIEW_SCROLL_VIEW,
     AVIEW_TEXT_VIEW,
     AVIEW_BUTTON,
     AVIEW_EDIT_TEXT,
+    AVIEW_IMAGE_VIEW,
+    AVIEW_CHECK_BOX,
+    AVIEW_RADIO_BUTTON,
+    AVIEW_SWITCH,
+    AVIEW_PROGRESS_BAR,
+    AVIEW_SPACE,
     AVIEW_SURFACE_VIEW,
     AVIEW_WEB_VIEW
 } android_view_kind_t;
@@ -174,11 +198,14 @@ struct android_view {
     int has_text_color;
     float text_size_sp;
 
-    /* Text / EditText */
+    /* Text / EditText / CompoundButton */
     char text[ANDROID_VIEW_TEXT_CAP];
     char hint[256];
     int focused;
     int pressed;
+    int checked;
+    int enabled;
+    float layout_weight;
     int scroll_y;
     int content_h;
 
@@ -191,6 +218,9 @@ struct android_view {
     art_object_t *java_view_obj;
     art_object_t *click_listener_obj;
     art_object_t *click_view_obj;
+    char on_click_method[96];
+    art_object_t *on_click_activity_obj;
+    art_object_t *text_watcher_obj;
     android_native_click_fn native_on_click;
     void *native_click_ud;
 
@@ -254,6 +284,7 @@ typedef struct {
     int finishing;
 
     apk_archive_t *apk;
+    apk_resources_t *resources;
     art_vm_t *vm;
     art_object_t *java_activity;
 
@@ -462,6 +493,17 @@ android_activity_t *afr_push_synthetic_activity(android_runtime_t *rt,
                                                 const char *title);
 void afr_pop_activity(android_runtime_t *rt);
 void afr_dispatch_view_click(android_runtime_t *rt, android_view_t *v);
+void afr_track_activity_view(android_activity_t *act, android_view_t *v);
+
+/* --- Binary AXML LayoutInflater (src/framework/android_inflater.c) --- */
+art_object_t *android_inflater_inflate(android_runtime_t *rt,
+                                       art_vm_t *vm,
+                                       art_object_t *activity_obj,
+                                       int32_t layout_res_id);
+android_view_t *android_inflater_inflate_native_only(android_runtime_t *rt,
+                                                     const apk_archive_t *apk,
+                                                     const apk_resources_t *res,
+                                                     int32_t layout_res_id);
 
 /* --- Milestone 5 Bridges (src/framework/android_m5_bridges.c) --- */
 void *m5_audio_open(void *user_data, int sample_rate, int channels, int encoding);

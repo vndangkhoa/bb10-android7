@@ -79,6 +79,7 @@ BIONIC_SRCS=(
 APK_ART_SRCS=(
     src/apk/apk_reader.c
     src/apk/axml_parser.c
+    src/apk/axml_layout.c
     src/dalvik_art/dex_parser.c
     src/dalvik_art/art_vm.c
     src/dalvik_art/art_libcore.c
@@ -87,6 +88,7 @@ APK_ART_SRCS=(
 FRAMEWORK_SRCS=(
     src/render/gl_canvas.c
     src/framework/android_views.c
+    src/framework/android_inflater.c
     src/framework/android_framework.c
     src/framework/android_m5_bridges.c
 )
@@ -130,8 +132,8 @@ set -e
 mkdir -p build/qnx build/qnx-x86 dist
 
 BIONIC_SRCS="src/bionic_loader/bionic_elf.c src/bionic_loader/bionic_shims.c src/bionic_loader/bionic_linux_compat.c"
-APK_ART_SRCS="src/apk/apk_reader.c src/apk/axml_parser.c src/dalvik_art/dex_parser.c src/dalvik_art/art_vm.c src/dalvik_art/art_libcore.c src/dalvik_art/art_jni.c"
-FRAMEWORK_SRCS="src/render/gl_canvas.c src/framework/android_views.c src/framework/android_framework.c src/framework/android_m5_bridges.c"
+APK_ART_SRCS="src/apk/apk_reader.c src/apk/axml_parser.c src/apk/axml_layout.c src/dalvik_art/dex_parser.c src/dalvik_art/art_vm.c src/dalvik_art/art_libcore.c src/dalvik_art/art_jni.c"
+FRAMEWORK_SRCS="src/render/gl_canvas.c src/framework/android_views.c src/framework/android_inflater.c src/framework/android_framework.c src/framework/android_m5_bridges.c"
 
 ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -O2 \
     $BIONIC_SRCS \
