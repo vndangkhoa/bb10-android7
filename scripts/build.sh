@@ -84,9 +84,12 @@ APK_ART_SRCS=(
     src/dalvik_art/art_vm.c
     src/dalvik_art/art_libcore.c
     src/dalvik_art/art_jni.c
+    src/dalvik_art/art_net_io.c
+    src/dalvik_art/art_graphics.c
 )
 FRAMEWORK_SRCS=(
     src/render/gl_canvas.c
+    src/framework/android_canvas.c
     src/framework/android_views.c
     src/framework/android_inflater.c
     src/framework/android_framework.c
@@ -109,20 +112,20 @@ gcc -std=c99 -DHAVE_ZLIB -Wall -Wextra -O2 \
 ./build/test_m2b_loader build/m2b_arm
 ./build/test_m2b_loader build/m2b_x86
 
-gcc -std=c99 -DHAVE_ZLIB -Wall -Wextra -O2 \
+gcc -std=c99 -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
     "${BIONIC_SRCS[@]}" \
     "${APK_ART_SRCS[@]}" \
     tests/test_apk_art.c \
-    -lz -lpthread -lm \
+    -lssl -lcrypto -lz -lpthread -lm \
     -o build/test_apk_art
 ./build/test_apk_art dist/sample-api25-app.apk dist/bb10-notes-api25.apk
 
-gcc -std=c99 -DHAVE_ZLIB -DBB10_HEADLESS_TEST -Wall -Wextra -O2 \
+gcc -std=c99 -DHAVE_ZLIB -DBB10_HEADLESS_TEST -Wall -Wextra -Werror -O2 \
     "${BIONIC_SRCS[@]}" \
     "${APK_ART_SRCS[@]}" \
     "${FRAMEWORK_SRCS[@]}" \
     tests/test_framework_ui.c \
-    -lz -lpthread -lm \
+    -lssl -lcrypto -lz -lpthread -lm \
     -o build/test_framework_ui
 ./build/test_framework_ui
 
@@ -132,28 +135,28 @@ set -e
 mkdir -p build/qnx build/qnx-x86 dist
 
 BIONIC_SRCS="src/bionic_loader/bionic_elf.c src/bionic_loader/bionic_shims.c src/bionic_loader/bionic_linux_compat.c"
-APK_ART_SRCS="src/apk/apk_reader.c src/apk/axml_parser.c src/apk/axml_layout.c src/dalvik_art/dex_parser.c src/dalvik_art/art_vm.c src/dalvik_art/art_libcore.c src/dalvik_art/art_jni.c"
-FRAMEWORK_SRCS="src/render/gl_canvas.c src/framework/android_views.c src/framework/android_inflater.c src/framework/android_framework.c src/framework/android_m5_bridges.c"
+APK_ART_SRCS="src/apk/apk_reader.c src/apk/axml_parser.c src/apk/axml_layout.c src/dalvik_art/dex_parser.c src/dalvik_art/art_vm.c src/dalvik_art/art_libcore.c src/dalvik_art/art_jni.c src/dalvik_art/art_net_io.c src/dalvik_art/art_graphics.c"
+FRAMEWORK_SRCS="src/render/gl_canvas.c src/framework/android_canvas.c src/framework/android_views.c src/framework/android_inflater.c src/framework/android_framework.c src/framework/android_m5_bridges.c"
 
-ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -O2 \
+ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
     $BIONIC_SRCS \
     src/bionic_loader/bionic_loader_cli.c \
     -lz -lm -o build/qnx/bionic_loader_test
 
-ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -O2 \
+ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
     $BIONIC_SRCS \
     $APK_ART_SRCS \
     $FRAMEWORK_SRCS \
     src/shell/main.c \
-    -lscreen -lbps -lEGL -lGLESv2 -lsocket -lz -lm \
+    -lscreen -lbps -lEGL -lGLESv2 -lssl -lcrypto -lsocket -lz -lm \
     -o build/qnx/bb10-android7-host
 
-ntox86-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -O2 \
+ntox86-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
     $BIONIC_SRCS \
     $APK_ART_SRCS \
     $FRAMEWORK_SRCS \
     src/shell/main.c \
-    -lscreen -lbps -lEGL -lGLESv2 -lsocket -lz -lm \
+    -lscreen -lbps -lEGL -lGLESv2 -lssl -lcrypto -lsocket -lz -lm \
     -o build/qnx-x86/bb10-android7-host
 
 cp build/qnx/bionic_loader_test dist/bionic_loader_test

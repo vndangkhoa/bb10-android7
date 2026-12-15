@@ -81,8 +81,8 @@ arm-linux-gnueabi-gcc -std=c99 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=softfp
     -lpthread -lm \
     -o /work/build/emu/bionic_loader_test_arm
 
-gcc -std=c99 -DBB10_EMU_HOST -I/work/src/emu_host/include \
-    -Wall -Wextra -O2 \
+gcc -std=c99 -DBB10_EMU_HOST -DHAVE_ZLIB -I/work/src/emu_host/include \
+    -Wall -Wextra -Werror -O2 \
     /work/src/shell/main.c \
     /work/src/emu_host/qnx_emu_shim.c \
     /work/src/emu_host/bionic_qemu_bridge.c \
@@ -93,12 +93,15 @@ gcc -std=c99 -DBB10_EMU_HOST -I/work/src/emu_host/include \
     /work/src/dalvik_art/art_vm.c \
     /work/src/dalvik_art/art_libcore.c \
     /work/src/dalvik_art/art_jni.c \
+    /work/src/dalvik_art/art_net_io.c \
+    /work/src/dalvik_art/art_graphics.c \
     /work/src/render/gl_canvas.c \
+    /work/src/framework/android_canvas.c \
     /work/src/framework/android_views.c \
     /work/src/framework/android_inflater.c \
     /work/src/framework/android_framework.c \
     /work/src/framework/android_m5_bridges.c \
-    -lX11 -lEGL -lGLESv2 -lpthread -lm -lz \
+    -lX11 -lEGL -lGLESv2 -lssl -lcrypto -lpthread -lm -lz \
     -o /work/build/emu/bb10-passport-emu-ui
 """
     docker_run(compile_cmd)
