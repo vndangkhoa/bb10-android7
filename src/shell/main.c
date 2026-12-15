@@ -244,7 +244,9 @@ int main(int argc, char **argv) {
             launch_apk_arg = argv[++i];
         } else if (strcmp(argv[i], "--launch") == 0 && i + 1 < argc) {
             launch_pkg_arg = argv[++i];
-        } else if (strstr(argv[i], "://") != NULL) {
+        } else if (strncmp(argv[i], "bb10a7://", 9) == 0 ||
+                   strncmp(argv[i], "http://bb10a7.local/", 20) == 0 ||
+                   strncmp(argv[i], "https://bb10a7.local/", 21) == 0) {
             launch_pkg_arg = argv[i];
         } else if (strstr(argv[i], ".apk") != NULL) {
             launch_apk_arg = argv[i];
