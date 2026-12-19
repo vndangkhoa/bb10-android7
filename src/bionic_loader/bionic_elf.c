@@ -40,6 +40,7 @@
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
 #define PT_TLS 7
+#define PT_ARM_EXIDX 0x70000001U
 
 #define SHN_UNDEF 0
 #define SHN_ABS 0xfff1U
@@ -380,7 +381,7 @@ static int is_system_shimmed_lib(const char *name) {
  * Resolve a library name to a filesystem path.
  * Returns:
  *   1 = found on disk (out_path populated)
- *   2 = system/shimmed library not overridden in search paths (skip DT_NEEDED)
+ *   2 = system/shimmed library not overridden in search paths or parent dir (skip DT_NEEDED)
  *   0 = not found
  */
 static int resolve_library_path(const char *name, const char *parent_dir,
@@ -419,12 +420,8 @@ static int resolve_library_path(const char *name, const char *parent_dir,
         }
     }
 
-    /* 2. Skip system/shimmed libraries unless found in search paths */
-    if (is_system_shimmed_lib(name)) {
-        return 2;
-    }
-
-    /* 3. Check parent DSO's directory */
+    /* 2. Check parent DSO's directory before system-shimmed skip so an APK's
+     *    bundled libc++_shared.so sitting beside libeverythingmerged.so is loaded. */
     if (parent_dir && parent_dir[0]) {
         char cand[512];
         int n = snprintf(cand, sizeof(cand), "%s/%s", parent_dir, name);
@@ -432,6 +429,11 @@ static int resolve_library_path(const char *name, const char *parent_dir,
             snprintf(out_path, out_sz, "%s", cand);
             return 1;
         }
+    }
+
+    /* 3. Skip system/shimmed libraries unless found in search paths or parent dir */
+    if (is_system_shimmed_lib(name)) {
+        return 2;
     }
 
     /* 4. Check current directory */
@@ -774,8 +776,7 @@ static int decode_android_rel(const uint8_t *data, size_t size,
 static void flush_icache(void *base, size_t len) {
 #ifdef __QNXNTO__
     msync(base, len, MS_INVALIDATE_ICACHE);
-#endif
-#if defined(__GNUC__) || defined(__clang__)
+#elif defined(__GNUC__) || defined(__clang__)
     __builtin___clear_cache((char *)base, (char *)base + len);
 #endif
 }
@@ -1423,6 +1424,12 @@ static bionic_handle_t *bionic_dlopen_internal(const char *path, const char *par
 
     flush_icache(mapped, span);
     h->state = MOD_STATE_READY;
+    fprintf(stderr, "BIONIC_MAP base=0x%08lx end=0x%08lx bias=0x%08lx path=%s\n",
+            (unsigned long)(uintptr_t)h->base,
+            (unsigned long)((uintptr_t)h->base + h->map_size),
+            (unsigned long)h->load_bias,
+            h->path);
+    fflush(stderr);
 
     /* Ensure %gs is initialized on QNX x86 before running guest constructors */
     bionic_init_x86_tls_gs();
@@ -1627,6 +1634,35 @@ int bionic_dladdr(const void *addr, void *dl_info) {
     return 0;
 }
 
+void *bionic_dl_unwind_find_exidx(const void *pc, int *pcount) {
+    if (pcount) {
+        *pcount = 0;
+    }
+    if (!pc || !pcount) {
+        return NULL;
+    }
+    uintptr_t target = (uintptr_t)pc;
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        bionic_handle_t *m = g_loaded_modules[i];
+        if (!m || m->is_shim_pseudo || !m->base || !m->phdrs || m->phnum == 0) {
+            continue;
+        }
+        uintptr_t lo = (uintptr_t)m->base;
+        uintptr_t hi = lo + m->map_size;
+        if (target < lo || target >= hi) {
+            continue;
+        }
+        for (uint16_t j = 0; j < m->phnum; j++) {
+            if (m->phdrs[j].p_type == PT_ARM_EXIDX) {
+                *pcount = (int)(m->phdrs[j].p_memsz / 8U);
+                return (void *)(m->load_bias + m->phdrs[j].p_vaddr);
+            }
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
 #else /* Host x86_64 inspection-only stubs */
 
 bionic_handle_t *bionic_dlopen(const char *path, char *errbuf, size_t errbuf_sz) {
@@ -1665,6 +1701,14 @@ int bionic_dladdr(const void *addr, void *dl_info) {
     (void)addr;
     (void)dl_info;
     return 0;
+}
+
+void *bionic_dl_unwind_find_exidx(const void *pc, int *pcount) {
+    (void)pc;
+    if (pcount) {
+        *pcount = 0;
+    }
+    return NULL;
 }
 
 #endif /* BIONIC_CAN_LOAD_NATIVE */

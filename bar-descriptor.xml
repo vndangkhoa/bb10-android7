@@ -31,9 +31,6 @@
     </invoke-target>
 
     <env var="LD_LIBRARY_PATH" value="app/native/lib:/usr/lib/qt4/lib"/>
-    <asset path="build/qnx/bb10-android7-host" entry="true" type="Qnx/Elf">bb10-android7-host</asset>
-    <asset path="dist/libguest_android7.so">assets/libguest_android7.so</asset>
-    <asset path="dist/sample-api25-app.apk">assets/sample-api25-app.apk</asset>
-    <asset path="dist/bb10-notes-api25.apk">assets/bb10-notes-api25.apk</asset>
+    <asset path="build/passport-arm/bb10-android7-host" entry="true" type="Qnx/Elf">bb10-android7-host</asset>
     <asset path="assets/icon.png">assets/icon.png</asset>
 </qnx>

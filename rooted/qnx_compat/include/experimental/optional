@@ -1,0 +1,39 @@
+#ifndef QNX_COMPAT_EXPERIMENTAL_OPTIONAL_H
+#define QNX_COMPAT_EXPERIMENTAL_OPTIONAL_H
+
+#include <utility>
+
+namespace std {
+namespace experimental {
+
+struct nullopt_t {
+    explicit constexpr nullopt_t(int) {}
+};
+static constexpr nullopt_t nullopt{0};
+
+template <typename T>
+class optional {
+public:
+    constexpr optional() noexcept : mHasValue(false), mValue() {}
+    constexpr optional(nullopt_t) noexcept : mHasValue(false), mValue() {}
+    constexpr optional(const T& v) : mHasValue(true), mValue(v) {}
+    constexpr optional(T&& v) : mHasValue(true), mValue(std::move(v)) {}
+
+    explicit constexpr operator bool() const noexcept { return mHasValue; }
+    constexpr bool has_value() const noexcept { return mHasValue; }
+    T& value() { return mValue; }
+    const T& value() const { return mValue; }
+    T& operator*() { return mValue; }
+    const T& operator*() const { return mValue; }
+    template <typename U>
+    constexpr T value_or(U&& def) const { return mHasValue ? mValue : static_cast<T>(def); }
+
+private:
+    bool mHasValue;
+    T mValue;
+};
+
+}  // namespace experimental
+}  // namespace std
+
+#endif  // QNX_COMPAT_EXPERIMENTAL_OPTIONAL_H

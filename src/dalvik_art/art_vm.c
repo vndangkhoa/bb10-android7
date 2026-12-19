@@ -4,7 +4,9 @@
 
 #include "art_internal.h"
 
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -12,10 +14,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
-#define ART_MAX_CALL_DEPTH    128
+#define ART_MAX_CALL_DEPTH    256
 #define ART_MAX_MAIN_STEPS    100000000U
 
 static void compat_add_unique(char list[ART_COMPAT_MAX_ITEMS][192],
@@ -285,8 +288,17 @@ void art_vm_relock_all(art_vm_t *vm, int saved_depth) {
 
 void art_vm_yield_lock(art_vm_t *vm) {
     if (!vm) return;
+    art_thread_slot_t *tls = art_vm_tls(vm);
+    int is_worker = (tls && tls->is_worker);
     int saved = art_vm_unlock_all(vm);
-    sched_yield();
+    if (is_worker) {
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 200000L; /* 0.2 ms so UI/network threads reliably acquire the VM lock */
+        (void)nanosleep(&ts, NULL);
+    } else {
+        sched_yield();
+    }
     art_vm_relock_all(vm, saved);
 }
 
@@ -334,6 +346,29 @@ void art_vm_notify_cond(art_vm_t *vm) {
     pthread_mutex_lock(&vm->raw_mutex);
     pthread_cond_broadcast(&vm->wait_cond);
     pthread_mutex_unlock(&vm->raw_mutex);
+}
+
+void art_vm_monitor_enter(art_vm_t *vm, art_object_t *obj) {
+    if (!vm || !obj) return;
+    pthread_t self = pthread_self();
+    while (obj->mon_count > 0 && !pthread_equal(obj->mon_owner, self) && !vm->shutting_down) {
+        art_vm_wait_cond(vm, 10);
+    }
+    if (!vm->shutting_down) {
+        if (obj->mon_count == 0) obj->mon_owner = self;
+        obj->mon_count++;
+    }
+}
+
+void art_vm_monitor_exit(art_vm_t *vm, art_object_t *obj) {
+    if (!vm || !obj) return;
+    pthread_t self = pthread_self();
+    if (obj->mon_count > 0 && pthread_equal(obj->mon_owner, self)) {
+        obj->mon_count--;
+        if (obj->mon_count == 0) {
+            art_vm_notify_cond(vm);
+        }
+    }
 }
 
 void art_vm_register_fd(art_vm_t *vm, int fd) {
@@ -395,8 +430,24 @@ static void *art_worker_thread_main(void *arg_ptr) {
     return NULL;
 }
 
+static void art_vm_reap_finished_threads(art_vm_t *vm) {
+    if (!vm) return;
+    pthread_t self = pthread_self();
+    for (int i = 1; i < ART_MAX_THREADS; i++) {
+        if (vm->threads[i].in_use && vm->threads[i].is_worker && vm->threads[i].finished &&
+            !pthread_equal(vm->threads[i].tid, self)) {
+            pthread_t dead_tid = vm->threads[i].tid;
+            vm->threads[i].in_use = 0;
+            vm->threads[i].finished = 0;
+            vm->threads[i].thread_obj = NULL;
+            (void)pthread_join(dead_tid, NULL);
+        }
+    }
+}
+
 int art_vm_spawn_thread(art_vm_t *vm, art_object_t *thread_obj, art_object_t *runnable_obj) {
     if (!vm || vm->shutting_down) return -1;
+    art_vm_reap_finished_threads(vm);
     int slot_idx = -1;
     for (int i = 1; i < ART_MAX_THREADS; i++) {
         if (!vm->threads[i].in_use) {
@@ -419,7 +470,16 @@ int art_vm_spawn_thread(art_vm_t *vm, art_object_t *thread_obj, art_object_t *ru
     vm->threads[slot_idx].thread_obj = thread_obj;
 
     pthread_t tid;
-    if (pthread_create(&tid, NULL, art_worker_thread_main, arg) != 0) {
+    pthread_attr_t attr;
+    int have_attr = (pthread_attr_init(&attr) == 0);
+    if (have_attr) {
+        (void)pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+    }
+    int prc = pthread_create(&tid, have_attr ? &attr : NULL, art_worker_thread_main, arg);
+    if (have_attr) {
+        (void)pthread_attr_destroy(&attr);
+    }
+    if (prc != 0) {
         vm->threads[slot_idx].in_use = 0;
         free(arg);
         return -1;
@@ -546,6 +606,7 @@ static void free_object(art_vm_t *vm, art_object_t *obj) {
         }
         free(obj->map_keys);
     }
+    free(obj->map_key_objs);
     free(obj->map_vals);
     free(obj);
 }
@@ -607,11 +668,13 @@ void *art_obj_get_peer(const art_object_t *obj) {
     return obj ? obj->native_peer : NULL;
 }
 
+static dex_class_def_t *find_any_class_def(art_vm_t *vm, const char *class_desc);
+
 static const char *resolve_dex_field_owner(art_vm_t *vm, const char *ref_cls, const char *field_name) {
     if (!vm || !ref_cls || !field_name) return NULL;
     const char *cur = ref_cls;
     for (int depth = 0; depth < 16 && cur && *cur; depth++) {
-        dex_class_def_t *cd = art_vm_find_class_def(vm, cur);
+        dex_class_def_t *cd = find_any_class_def(vm, cur);
         if (!cd) return NULL;
         (void)dex_ensure_class_loaded(cd);
         for (size_t i = 0; i < cd->instance_field_count; i++) {
@@ -632,6 +695,14 @@ static int art_obj_set_field_decl(art_object_t *obj, const char *decl_cls, const
             (dc[0] == '\0' || strcmp(obj->fields[i].decl_cls, dc) == 0)) {
             obj->fields[i].val = val;
             return 0;
+        }
+    }
+    if (dc[0] != '\0') {
+        for (size_t i = 0; i < obj->field_count; i++) {
+            if (strcmp(obj->fields[i].name, name) == 0 && obj->fields[i].decl_cls[0] == '\0') {
+                obj->fields[i].val = val;
+                return 0;
+            }
         }
     }
     if (obj->field_count >= obj->field_cap) {
@@ -656,6 +727,14 @@ static int art_obj_get_field_decl(const art_object_t *obj, const char *decl_cls,
             (dc[0] == '\0' || strcmp(obj->fields[i].decl_cls, dc) == 0)) {
             *out_val = obj->fields[i].val;
             return 0;
+        }
+    }
+    if (dc[0] != '\0') {
+        for (size_t i = 0; i < obj->field_count; i++) {
+            if (strcmp(obj->fields[i].name, name) == 0 && obj->fields[i].decl_cls[0] == '\0') {
+                *out_val = obj->fields[i].val;
+                return 0;
+            }
         }
     }
     *out_val = art_val_int(0);
@@ -738,8 +817,436 @@ art_vm_t *art_vm_create(void) {
     return vm;
 }
 
+static art_vm_t *g_active_asset_vm = NULL;
+
+typedef struct {
+    char path[1024];
+    size_t size;
+} art_ndk_asset_t;
+
+static void asset_ensure_dir(const char *dir) {
+    if (!dir || !*dir) return;
+    char tmp[640];
+    snprintf(tmp, sizeof(tmp), "%s", dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+static void *bridge_AAssetManager_fromJava(void *env, void *assetManager) {
+    (void)env;
+    (void)assetManager;
+    static int g_amgr_fallback = 1;
+    return g_active_asset_vm ? (void *)g_active_asset_vm : (void *)&g_amgr_fallback;
+}
+
+static void *bridge_AAssetManager_open(void *mgr, const char *filename, int mode) {
+    (void)mode;
+    art_vm_t *vm = g_active_asset_vm;
+    if (!vm && mgr) {
+        /* mgr could be fallback tag when vm active check not needed */
+        return NULL;
+    }
+    if (!vm || !vm->owned_apk || !filename || !*filename) return NULL;
+
+    char entry[512];
+    if (strncmp(filename, "assets/", 7) == 0) {
+        snprintf(entry, sizeof(entry), "%s", filename);
+    } else {
+        snprintf(entry, sizeof(entry), "assets/%s", filename);
+    }
+    const apk_entry_t *e = apk_find_entry(vm->owned_apk, entry);
+    if (!e) return NULL;
+
+    char safe[256];
+    size_t j = 0;
+    for (size_t i = 0; filename[i] && j + 1 < sizeof(safe); i++) {
+        char c = filename[i];
+        safe[j++] = (c == '/' || c == '\\' || c == ':') ? '_' : c;
+    }
+    safe[j] = '\0';
+
+    const char *base_dir = vm->native_lib_dir[0] ? vm->native_lib_dir : "/tmp";
+    char out_dir[640];
+    snprintf(out_dir, sizeof(out_dir), "%.511s/assets_cache", base_dir);
+    asset_ensure_dir(out_dir);
+
+    art_ndk_asset_t *a = (art_ndk_asset_t *)calloc(1, sizeof(art_ndk_asset_t));
+    if (!a) return NULL;
+    snprintf(a->path, sizeof(a->path), "%.639s/%.255s", out_dir, safe);
+    struct stat st;
+    if (stat(a->path, &st) != 0 || (uint32_t)st.st_size != e->uncompressed_size) {
+        if (apk_extract_entry(vm->owned_apk, entry, a->path) != 0) {
+            free(a);
+            return NULL;
+        }
+    }
+    a->size = e->uncompressed_size;
+    return a;
+}
+
+static int bridge_AAsset_openFileDescriptor(void *asset, off_t *outStart, off_t *outLength) {
+    art_ndk_asset_t *a = (art_ndk_asset_t *)asset;
+    if (!a || !a->path[0]) {
+        errno = ENOENT;
+        return -1;
+    }
+    int fd = open(a->path, O_RDONLY);
+    if (fd < 0) return -1;
+    if (outStart) *outStart = 0;
+    if (outLength) *outLength = (off_t)a->size;
+    return fd;
+}
+
+static void bridge_AAsset_close(void *asset) {
+    free(asset);
+}
+
+static void art_vm_bind_asset_bridge(art_vm_t *vm) {
+    g_active_asset_vm = vm;
+    (void)bionic_register_symbol("AAssetManager_fromJava",
+                                 (void *)(uintptr_t)bridge_AAssetManager_fromJava);
+    (void)bionic_register_symbol("AAssetManager_open",
+                                 (void *)(uintptr_t)bridge_AAssetManager_open);
+    (void)bionic_register_symbol("AAsset_openFileDescriptor",
+                                 (void *)(uintptr_t)bridge_AAsset_openFileDescriptor);
+    (void)bionic_register_symbol("AAsset_close",
+                                 (void *)(uintptr_t)bridge_AAsset_close);
+}
+
+static int ends_with_ext_ci(const char *s, const char *ext) {
+    if (!s || !ext) return 0;
+    size_t sl = strlen(s), el = strlen(ext);
+    if (sl < el) return 0;
+    const char *p = s + (sl - el);
+    for (size_t i = 0; i < el; i++) {
+        char a = p[i], b = ext[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int load_cached_superpack_dex_dir(art_vm_t *vm, const char *dex_dir, int *out_loaded) {
+    if (out_loaded) *out_loaded = 0;
+    DIR *d = opendir(dex_dir);
+    if (!d) return 0;
+    char names[32][256];
+    int count = 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && count < 32) {
+        if (ent->d_name[0] == '.') continue;
+        if (!ends_with_ext_ci(ent->d_name, ".dex")) continue;
+        snprintf(names[count], sizeof(names[count]), "%s", ent->d_name);
+        count++;
+    }
+    closedir(d);
+    if (count == 0) return 0;
+
+    /* Simple bubble sort by filename (secondary-1.dex, secondary-2.dex, ...) */
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (strcmp(names[i], names[j]) > 0) {
+                char tmp[256];
+                memcpy(tmp, names[i], sizeof(tmp));
+                memcpy(names[i], names[j], sizeof(tmp));
+                memcpy(names[j], tmp, sizeof(tmp));
+            }
+        }
+    }
+
+    int loaded = 0;
+    for (int i = 0; i < count; i++) {
+        char p[1024];
+        snprintf(p, sizeof(p), "%.639s/%.255s", dex_dir, names[i]);
+        FILE *fp = fopen(p, "rb");
+        if (!fp) continue;
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        if (sz > 112 && sz < 64L * 1024L * 1024L) {
+            uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+            if (buf && fread(buf, 1, (size_t)sz, fp) == (size_t)sz) {
+                char lerr[128] = {0};
+                if (art_vm_load_dex(vm, buf, (size_t)sz, lerr, sizeof(lerr)) == 0) {
+                    loaded++;
+                }
+            }
+            free(buf);
+        }
+        fclose(fp);
+    }
+    if (out_loaded) *out_loaded = loaded;
+    return loaded > 0 ? 0 : -1;
+}
+
+#if !(defined(__LP64__) || defined(_LP64) || defined(__x86_64__) || defined(__aarch64__))
+static int superpack_extract_archive_file(art_vm_t *vm,
+                                          const char *archive_path,
+                                          const char *fmt,
+                                          const char *out_dir,
+                                          int load_dex,
+                                          int *out_files) {
+    art_value_t opts_ret = art_val_long(0);
+    if (fmt && strcmp(fmt, "spo") == 0) {
+        art_value_t thr_arg = art_val_int(1);
+        (void)art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackArchive;",
+                                 "getThreadNumOption", "(I)J", &thr_arg, 1, &opts_ret);
+        art_vm_clear_exception(vm);
+    }
+
+    art_value_t rargs[3] = {
+        art_val_obj(art_vm_new_string(vm, archive_path)),
+        art_val_obj(art_vm_new_string(vm, fmt)),
+        art_val_long(opts_ret.v.j)
+    };
+    art_value_t arc_ret = art_val_long(0);
+    if (art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackArchive;",
+                           "readNative", "(Ljava/lang/String;Ljava/lang/String;J)J",
+                           rargs, 3, &arc_ret) != 0 || arc_ret.v.j == 0) {
+        art_vm_clear_exception(vm);
+        rargs[2] = art_val_long(0);
+        if (art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackArchive;",
+                               "readNative", "(Ljava/lang/String;Ljava/lang/String;J)J",
+                               rargs, 3, &arc_ret) != 0 || arc_ret.v.j == 0) {
+            art_vm_clear_exception(vm);
+            return -1;
+        }
+    }
+
+    int64_t arc = arc_ret.v.j;
+    const int32_t k_chunk = 131072;
+    art_object_t *chunk_arr = art_vm_new_array(vm, "[B", k_chunk);
+    uint8_t *raw_chunk = (uint8_t *)malloc((size_t)k_chunk);
+    if (!chunk_arr || !raw_chunk) {
+        free(raw_chunk);
+        art_value_t carg = art_val_long(arc);
+        art_value_t vret = art_val_void();
+        (void)art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackArchive;",
+                                 "closeNative", "(J)V", &carg, 1, &vret);
+        return -1;
+    }
+
+    int count = 0;
+    for (;;) {
+        art_value_t narg = art_val_long(arc);
+        art_value_t fptr_ret = art_val_long(0);
+        if (art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackArchive;",
+                               "nextNative", "(J)J", &narg, 1, &fptr_ret) != 0 ||
+            fptr_ret.v.j == 0) {
+            art_vm_clear_exception(vm);
+            break;
+        }
+        int64_t fptr = fptr_ret.v.j;
+
+        art_value_t farg = art_val_long(fptr);
+        art_value_t name_ret = art_val_obj(NULL);
+        art_value_t len_ret = art_val_int(0);
+        (void)art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackFile;",
+                                 "getNameNative", "(J)Ljava/lang/String;", &farg, 1, &name_ret);
+        (void)art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackFile;",
+                                 "getLengthNative", "(J)I", &farg, 1, &len_ret);
+        art_vm_clear_exception(vm);
+
+        const char *ename = name_ret.v.l ? art_obj_get_string(name_ret.v.l) : NULL;
+        int32_t elen = len_ret.v.i;
+        if (ename && *ename && elen > 0 && elen < 64 * 1024 * 1024) {
+            const char *slash = strrchr(ename, '/');
+            const char *base = slash ? (slash + 1) : ename;
+            char out_path[1024];
+            snprintf(out_path, sizeof(out_path), "%.639s/%.255s", out_dir, base);
+
+            FILE *fp = fopen(out_path, "wb");
+            uint8_t *full_buf = load_dex && ends_with_ext_ci(base, ".dex")
+                                ? (uint8_t *)malloc((size_t)elen) : NULL;
+            int32_t off = 0;
+            int ok = (fp != NULL);
+            while (ok && off < elen) {
+                int32_t n = elen - off;
+                if (n > k_chunk) n = k_chunk;
+                art_value_t rb_args[5] = {
+                    art_val_long(fptr),
+                    art_val_int(off),
+                    art_val_int(n),
+                    art_val_obj(chunk_arr),
+                    art_val_int(0)
+                };
+                art_value_t vret = art_val_void();
+                if (art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackFile;",
+                                       "readBytesNative", "(JII[BI)V",
+                                       rb_args, 5, &vret) != 0) {
+                    art_vm_clear_exception(vm);
+                    ok = 0;
+                    break;
+                }
+                for (int32_t i = 0; i < n; i++) {
+                    raw_chunk[i] = (uint8_t)(chunk_arr->array_data[i].v.i & 0xFF);
+                }
+                if (fwrite(raw_chunk, 1, (size_t)n, fp) != (size_t)n) {
+                    ok = 0;
+                    break;
+                }
+                if (full_buf) memcpy(full_buf + off, raw_chunk, (size_t)n);
+                off += n;
+            }
+            if (fp) fclose(fp);
+            if (ok) {
+                count++;
+                if (full_buf) {
+                    char lerr[128] = {0};
+                    (void)art_vm_load_dex(vm, full_buf, (size_t)elen, lerr, sizeof(lerr));
+                }
+            }
+            free(full_buf);
+        }
+
+        art_value_t vret = art_val_void();
+        (void)art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackFile;",
+                                 "closeNative", "(J)V", &farg, 1, &vret);
+        art_vm_clear_exception(vm);
+    }
+
+    free(raw_chunk);
+    art_value_t carg = art_val_long(arc);
+    art_value_t vret = art_val_void();
+    (void)art_vm_call_static(vm, "Lcom/facebook/superpack/SuperpackArchive;",
+                             "closeNative", "(J)V", &carg, 1, &vret);
+    art_vm_clear_exception(vm);
+
+    if (out_files) *out_files += count;
+    return count > 0 ? 0 : -1;
+}
+#endif
+
+static __attribute__((noinline)) int mirror_so_dir_to_native_cache(const char *src_dir,
+                                                                   const char *dst_dir) {
+    if (!src_dir || !*src_dir || !dst_dir || !*dst_dir) return 0;
+    DIR *d = opendir(src_dir);
+    if (!d) return 0;
+    int copied = 0;
+    uint8_t *buf = NULL;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        if (!ends_with_ext_ci(de->d_name, ".so")) continue;
+        char spath[1024], dpath[1024];
+        snprintf(spath, sizeof(spath), "%.639s/%.255s", src_dir, de->d_name);
+        snprintf(dpath, sizeof(dpath), "%.639s/%.255s", dst_dir, de->d_name);
+        struct stat sst, dst;
+        if (stat(spath, &sst) != 0 || !S_ISREG(sst.st_mode) || sst.st_size <= 0) continue;
+        if (stat(dpath, &dst) == 0 && dst.st_size == sst.st_size) continue;
+        (void)unlink(dpath);
+        if (link(spath, dpath) == 0) {
+            copied++;
+            continue;
+        }
+        if (!buf) buf = (uint8_t *)malloc(32768);
+        FILE *in = buf ? fopen(spath, "rb") : NULL;
+        FILE *out = in ? fopen(dpath, "wb") : NULL;
+        if (in && out) {
+            size_t n;
+            int ok = 1;
+            while ((n = fread(buf, 1, 32768, in)) > 0) {
+                if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+            }
+            fclose(out);
+            fclose(in);
+            if (ok) copied++;
+            else (void)unlink(dpath);
+        } else {
+            if (in) fclose(in);
+            if (out) fclose(out);
+        }
+    }
+    free(buf);
+    closedir(d);
+    return copied;
+}
+
+static __attribute__((noinline)) void art_vm_unpack_superpack_assets(art_vm_t *vm,
+                                                                     const apk_archive_t *apk,
+                                                                     const char *native_cache_dir) {
+    if (!vm || !apk || !native_cache_dir || !*native_cache_dir) return;
+
+    char so_dir[640];
+    snprintf(so_dir, sizeof(so_dir), "%.511s/superpack_so", native_cache_dir);
+    bionic_add_search_path(native_cache_dir);
+    bionic_add_search_path(so_dir);
+    int mirrored_so = mirror_so_dir_to_native_cache(so_dir, native_cache_dir);
+
+    int has_spo = (apk_find_entry(apk, "assets/secondary-program-dex-jars/store-0.dex.spo") != NULL);
+    int has_spk = (apk_find_entry(apk, "assets/lib/libs.spk.xz") != NULL);
+    if (!has_spo && !has_spk && !vm->compat.has_secondary_dex_assets) return;
+
+    char dex_dir[640];
+    snprintf(dex_dir, sizeof(dex_dir), "%.511s/superpack_dex", native_cache_dir);
+    asset_ensure_dir(dex_dir);
+
+    int cached_dex = 0;
+    int unpacked_dex = 0;
+    int unpacked_so = mirrored_so;
+    (void)load_cached_superpack_dex_dir(vm, dex_dir, &cached_dex);
+
+#if !(defined(__LP64__) || defined(_LP64) || defined(__x86_64__) || defined(__aarch64__))
+    int need_so = 0;
+    if (has_spk) {
+        char probe_so[640];
+        snprintf(probe_so, sizeof(probe_so), "%.511s/libeverythingmerged.so", native_cache_dir);
+        struct stat st;
+        if (stat(probe_so, &st) != 0 || st.st_size <= 0) need_so = 1;
+    }
+
+    if ((has_spo && cached_dex == 0) || need_so) {
+        if (art_vm_load_native_library(vm, "superpack-jni") == 0) {
+            if (has_spo && cached_dex == 0) {
+                for (int idx = 0; idx < 8; idx++) {
+                    char entry[128], tmp_spo[640];
+                    snprintf(entry, sizeof(entry),
+                             "assets/secondary-program-dex-jars/store-%d.dex.spo", idx);
+                    if (!apk_find_entry(apk, entry)) break;
+                    snprintf(tmp_spo, sizeof(tmp_spo), "%.511s/store-%d.dex.spo",
+                             native_cache_dir, idx);
+                    if (apk_extract_entry(apk, entry, tmp_spo) == 0) {
+                        (void)superpack_extract_archive_file(vm, tmp_spo, "spo",
+                                                             dex_dir, 1, &unpacked_dex);
+                    }
+                }
+            }
+            if (need_so) {
+                char tmp_spk[640];
+                snprintf(tmp_spk, sizeof(tmp_spk), "%.511s/libs.spk.xz", native_cache_dir);
+                if (apk_extract_entry(apk, "assets/lib/libs.spk.xz", tmp_spk) == 0) {
+                    if (superpack_extract_archive_file(vm, tmp_spk, "xz",
+                                                       native_cache_dir, 0, &unpacked_so) != 0) {
+                        (void)superpack_extract_archive_file(vm, tmp_spk, "spk",
+                                                             native_cache_dir, 0, &unpacked_so);
+                    }
+                }
+            }
+        }
+    }
+#endif
+    if (vm->bridge.log_print && (cached_dex > 0 || unpacked_dex > 0 || unpacked_so > 0)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+                 "Superpack: cached=%d unpacked_dex=%d unpacked_so=%d total_dex=%zu total_classes=%zu",
+                 cached_dex, unpacked_dex, unpacked_so,
+                 art_vm_dex_count(vm), art_vm_class_count(vm));
+        vm->bridge.log_print(vm->bridge.user_data, 4, "Superpack", msg);
+    }
+}
+
 void art_vm_destroy(art_vm_t *vm) {
     if (!vm) return;
+    if (g_active_asset_vm == vm) {
+        g_active_asset_vm = NULL;
+    }
 
     /* Signal shutdown & unblock any worker threads waiting on condvars or sockets */
     pthread_mutex_lock(&vm->raw_mutex);
@@ -776,6 +1283,10 @@ void art_vm_destroy(art_vm_t *vm) {
         dex_file_free(vm->dex_files[i]);
     }
     free(vm->dex_files);
+    for (size_t i = 0; i < vm->boot_dex_count; i++) {
+        dex_file_free(vm->boot_dex_files[i]);
+    }
+    free(vm->boot_dex_files);
     for (size_t i = 0; i < vm->obj_count; i++) {
         free_object(vm, vm->objects[i]);
     }
@@ -802,6 +1313,9 @@ void art_vm_set_bridge(art_vm_t *vm, const art_framework_bridge_t *bridge) {
 void art_vm_set_native_lib_dir(art_vm_t *vm, const char *dir) {
     if (!vm) return;
     snprintf(vm->native_lib_dir, sizeof(vm->native_lib_dir), "%s", dir ? dir : "");
+    if (dir && *dir) {
+        bionic_add_search_path(dir);
+    }
 }
 
 int art_vm_load_dex(art_vm_t *vm, const uint8_t *dex_data, size_t dex_size,
@@ -823,6 +1337,79 @@ int art_vm_load_dex(art_vm_t *vm, const uint8_t *dex_data, size_t dex_size,
     return 0;
 }
 
+static int art_vm_add_boot_dex(art_vm_t *vm, const uint8_t *dex_data, size_t dex_size,
+                               char *errbuf, size_t errbuf_sz) {
+    if (!vm) return -1;
+    dex_file_t *dex = dex_parse_buffer(dex_data, dex_size, errbuf, errbuf_sz);
+    if (!dex) return -1;
+    if (vm->boot_dex_count >= vm->boot_dex_cap) {
+        size_t ncap = vm->boot_dex_cap ? vm->boot_dex_cap * 2 : 8;
+        dex_file_t **nd = (dex_file_t **)realloc(vm->boot_dex_files, ncap * sizeof(dex_file_t *));
+        if (!nd) {
+            dex_file_free(dex);
+            return -1;
+        }
+        vm->boot_dex_files = nd;
+        vm->boot_dex_cap = ncap;
+    }
+    vm->boot_dex_files[vm->boot_dex_count++] = dex;
+    return 0;
+}
+
+int art_vm_load_boot_classpath(art_vm_t *vm, const char *jar_path) {
+    if (!vm || !jar_path || !*jar_path) return -1;
+    apk_archive_t *boot = apk_open(jar_path, NULL, 0);
+    if (!boot) return -1;
+    int dex_cnt = apk_count_dex_files(boot);
+    if (dex_cnt <= 0) {
+        apk_close(boot);
+        return -1;
+    }
+    int loaded = 0;
+    for (int i = 0; i < dex_cnt; i++) {
+        uint8_t *buf = NULL;
+        size_t sz = 0;
+        if (apk_read_dex_index(boot, i, &buf, &sz) == 0 && buf && sz > 0) {
+            if (art_vm_add_boot_dex(vm, buf, sz, NULL, 0) == 0) loaded++;
+            free(buf);
+        }
+    }
+    apk_close(boot);
+    if (loaded > 0 && vm->has_bridge && vm->bridge.log_print) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "Loaded %d AOSP boot DEXes (%zu classes)",
+                 loaded, art_vm_boot_class_count(vm));
+        vm->bridge.log_print(vm->bridge.user_data, 4, "BootCP", msg);
+    }
+    return loaded > 0 ? 0 : -1;
+}
+
+size_t art_vm_boot_class_count(const art_vm_t *vm) {
+    if (!vm) return 0;
+    size_t total = 0;
+    for (size_t i = 0; i < vm->boot_dex_count; i++) {
+        total += vm->boot_dex_files[i]->class_count;
+    }
+    return total;
+}
+
+static void maybe_load_default_boot_classpath(art_vm_t *vm) {
+    if (!vm || vm->boot_dex_attempted || vm->boot_dex_count > 0 || getenv("BB10_NO_BOOT_CP")) {
+        return;
+    }
+    vm->boot_dex_attempted = 1;
+    const char *cands[4];
+    cands[0] = getenv("BB10_AOSP_BOOT_JAR");
+    cands[1] = "data/aosp30/aosp30-boot.jar";
+    cands[2] = "app/native/assets/aosp30-boot.jar";
+    cands[3] = "simulator/aosp30/aosp30-boot.jar";
+    for (int i = 0; i < 4; i++) {
+        if (cands[i] && cands[i][0] && access(cands[i], R_OK) == 0) {
+            if (art_vm_load_boot_classpath(vm, cands[i]) == 0) return;
+        }
+    }
+}
+
 int art_vm_load_apk(art_vm_t *vm, const apk_archive_t *apk,
                     const char *native_cache_dir,
                     char *errbuf, size_t errbuf_sz) {
@@ -839,20 +1426,22 @@ int art_vm_load_apk(art_vm_t *vm, const apk_archive_t *apk,
                                  vm->compat.host_abi_lib_count > 0) ? 1 : 0;
     vm->compat.has_secondary_dex_assets = apk_has_secondary_dex_assets(apk);
 
-    apk_manifest_t man;
-    memset(&man, 0, sizeof(man));
-    if (apk_parse_manifest(apk, &man, NULL, 0) == 0) {
-        snprintf(vm->compat.package_name, sizeof(vm->compat.package_name), "%s", man.package_name);
-        snprintf(vm->compat.app_label, sizeof(vm->compat.app_label), "%s", man.app_label);
-        snprintf(vm->compat.version_name, sizeof(vm->compat.version_name), "%s", man.version_name);
-        vm->compat.version_code = man.version_code;
-        vm->compat.min_sdk_version = man.min_sdk_version;
-        vm->compat.target_sdk_version = man.target_sdk_version;
-        snprintf(vm->compat.application_class, sizeof(vm->compat.application_class), "%s", man.application_class);
-        snprintf(vm->compat.main_activity, sizeof(vm->compat.main_activity), "%s", man.main_activity);
-        snprintf(vm->compat.main_activity_alias, sizeof(vm->compat.main_activity_alias), "%s", man.main_activity_alias);
-        vm->compat.total_activities = man.total_activity_count ? man.total_activity_count : man.activity_count;
-        vm->compat.total_permissions = man.total_permission_count ? man.total_permission_count : man.permission_count;
+    apk_manifest_t *man = (apk_manifest_t *)calloc(1, sizeof(*man));
+    if (man) {
+        if (apk_parse_manifest(apk, man, NULL, 0) == 0) {
+            snprintf(vm->compat.package_name, sizeof(vm->compat.package_name), "%s", man->package_name);
+            snprintf(vm->compat.app_label, sizeof(vm->compat.app_label), "%s", man->app_label);
+            snprintf(vm->compat.version_name, sizeof(vm->compat.version_name), "%s", man->version_name);
+            vm->compat.version_code = man->version_code;
+            vm->compat.min_sdk_version = man->min_sdk_version;
+            vm->compat.target_sdk_version = man->target_sdk_version;
+            snprintf(vm->compat.application_class, sizeof(vm->compat.application_class), "%s", man->application_class);
+            snprintf(vm->compat.main_activity, sizeof(vm->compat.main_activity), "%s", man->main_activity);
+            snprintf(vm->compat.main_activity_alias, sizeof(vm->compat.main_activity_alias), "%s", man->main_activity_alias);
+            vm->compat.total_activities = man->total_activity_count ? man->total_activity_count : man->activity_count;
+            vm->compat.total_permissions = man->total_permission_count ? man->total_permission_count : man->permission_count;
+        }
+        free(man);
     }
 
     int dex_cnt = apk_count_dex_files(apk);
@@ -896,7 +1485,19 @@ int art_vm_load_apk(art_vm_t *vm, const apk_archive_t *apk,
         vm->owned_apk = apk_open(ap, NULL, 0);
         if (vm->owned_apk) {
             vm->owned_res = apk_open_resources(vm->owned_apk);
+            art_vm_bind_asset_bridge(vm);
         }
+    }
+
+    art_vm_unpack_superpack_assets(vm, apk, native_cache_dir);
+    maybe_load_default_boot_classpath(vm);
+    vm->compat.dex_count = art_vm_dex_count(vm);
+    vm->compat.total_classes = art_vm_class_count(vm);
+    if (vm->compat.application_class[0] != '\0') {
+        vm->compat.app_class_found = art_vm_has_class(vm, vm->compat.application_class);
+    }
+    if (vm->compat.main_activity[0] != '\0') {
+        vm->compat.main_activity_found = art_vm_has_class(vm, vm->compat.main_activity);
     }
     return 0;
 }
@@ -912,6 +1513,23 @@ size_t art_vm_class_count(const art_vm_t *vm) {
         total += vm->dex_files[i]->class_count;
     }
     return total;
+}
+
+dex_class_def_t *art_vm_find_boot_class_def(art_vm_t *vm, const char *class_desc) {
+    if (!vm || !class_desc || vm->boot_dex_count == 0) return NULL;
+    char norm[192];
+    art_normalize_class_desc(class_desc, norm, sizeof(norm));
+    for (size_t d = 0; d < vm->boot_dex_count; d++) {
+        dex_class_def_t *cd = dex_find_class(vm->boot_dex_files[d], norm);
+        if (cd) return cd;
+    }
+    return NULL;
+}
+
+static dex_class_def_t *find_any_class_def(art_vm_t *vm, const char *class_desc) {
+    dex_class_def_t *cd = art_vm_find_class_def(vm, class_desc);
+    if (cd) return cd;
+    return art_vm_find_boot_class_def(vm, class_desc);
 }
 
 dex_class_def_t *art_vm_find_class_def(art_vm_t *vm, const char *class_desc) {
@@ -930,6 +1548,9 @@ int art_vm_has_class(const art_vm_t *vm, const char *class_name) {
 }
 
 static const char *builtin_superclass(const char *desc) {
+    if (strcmp(desc, "Ldalvik/system/PathClassLoader;") == 0) return "Ldalvik/system/BaseDexClassLoader;";
+    if (strcmp(desc, "Ldalvik/system/BaseDexClassLoader;") == 0 ||
+        strcmp(desc, "Ljava/lang/BootClassLoader;") == 0) return "Ljava/lang/ClassLoader;";
     if (strcmp(desc, "Ljava/lang/Object;") == 0) return NULL;
     if (strcmp(desc, "Landroid/widget/AutoCompleteTextView;") == 0 ||
         strcmp(desc, "Landroidx/appcompat/widget/AppCompatEditText;") == 0 ||
@@ -993,8 +1614,22 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Landroid/widget/ProgressBar;") == 0 ||
         strcmp(desc, "Landroid/widget/Space;") == 0 ||
         strcmp(desc, "Landroid/view/SurfaceView;") == 0 ||
+        strcmp(desc, "Landroid/view/ViewStub;") == 0 ||
         strcmp(desc, "Landroid/view/ViewGroup;") == 0) {
         return "Landroid/view/View;";
+    }
+    if (strcmp(desc, "Landroid/widget/FrameLayout$LayoutParams;") == 0 ||
+        strcmp(desc, "Landroid/widget/LinearLayout$LayoutParams;") == 0 ||
+        strcmp(desc, "Landroid/widget/RelativeLayout$LayoutParams;") == 0) {
+        return "Landroid/view/ViewGroup$MarginLayoutParams;";
+    }
+    if (strcmp(desc, "Landroid/view/ViewGroup$MarginLayoutParams;") == 0) {
+        return "Landroid/view/ViewGroup$LayoutParams;";
+    }
+    if (strcmp(desc, "Ljava/lang/reflect/Method;") == 0 ||
+        strcmp(desc, "Ljava/lang/reflect/Field;") == 0 ||
+        strcmp(desc, "Ljava/lang/reflect/Constructor;") == 0) {
+        return "Ljava/lang/reflect/AccessibleObject;";
     }
     if (strcmp(desc, "Landroidx/appcompat/app/AppCompatActivity;") == 0) {
         return "Landroidx/fragment/app/FragmentActivity;";
@@ -1010,12 +1645,28 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Landroid/app/ActivityGroup;") == 0) {
         return "Landroid/app/Activity;";
     }
-    if (strcmp(desc, "Landroid/app/Activity;") == 0 ||
+    if (strcmp(desc, "Landroid/app/Activity;") == 0) {
+        return "Landroid/view/ContextThemeWrapper;";
+    }
+    if (strcmp(desc, "Landroid/view/ContextThemeWrapper;") == 0 ||
         strcmp(desc, "Landroid/app/Application;") == 0 ||
         strcmp(desc, "Landroid/app/Service;") == 0) {
         return "Landroid/content/ContextWrapper;";
     }
     if (strcmp(desc, "Landroid/content/ContextWrapper;") == 0) return "Landroid/content/Context;";
+    if (strcmp(desc, "Landroid/util/SparseLongArray;") == 0 ||
+        strcmp(desc, "Landroid/util/SparseArray;") == 0 ||
+        strcmp(desc, "Landroid/util/SparseIntArray;") == 0 ||
+        strcmp(desc, "Landroid/util/SparseBooleanArray;") == 0 ||
+        strcmp(desc, "Landroid/util/LongSparseArray;") == 0 ||
+        strcmp(desc, "Landroidx/collection/LongSparseArray;") == 0) {
+        return "Ljava/lang/Object;";
+    }
+    if (strcmp(desc, "Lorg/json/JSONException;") == 0 ||
+        strcmp(desc, "Landroid/util/AndroidException;") == 0) return "Ljava/lang/Exception;";
+    if (strcmp(desc, "Landroid/content/pm/PackageManager$NameNotFoundException;") == 0) {
+        return "Landroid/util/AndroidException;";
+    }
     if (strcmp(desc, "Ljava/lang/UnsatisfiedLinkError;") == 0) return "Ljava/lang/LinkageError;";
     if (strcmp(desc, "Ljava/lang/LinkageError;") == 0) return "Ljava/lang/Error;";
     if (strcmp(desc, "Ljava/lang/Error;") == 0 ||
@@ -1060,8 +1711,56 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Ljava/util/zip/GZIPOutputStream;") == 0) {
         return "Ljava/io/OutputStream;";
     }
-    if (strcmp(desc, "Landroid/graphics/drawable/BitmapDrawable;") == 0) {
+    if (strcmp(desc, "Landroid/graphics/drawable/BitmapDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/ShapeDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/ColorDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/GradientDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/NinePatchDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/LayerDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/InsetDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/DrawableContainer;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/ClipDrawable;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/ScaleDrawable;") == 0) {
         return "Landroid/graphics/drawable/Drawable;";
+    }
+    if (strcmp(desc, "Landroid/graphics/drawable/PaintDrawable;") == 0) {
+        return "Landroid/graphics/drawable/ShapeDrawable;";
+    }
+    if (strcmp(desc, "Landroid/graphics/drawable/RippleDrawable;") == 0) {
+        return "Landroid/graphics/drawable/LayerDrawable;";
+    }
+    if (strcmp(desc, "Landroid/graphics/drawable/StateListDrawable;") == 0) {
+        return "Landroid/graphics/drawable/DrawableContainer;";
+    }
+    if (strcmp(desc, "Landroid/graphics/drawable/shapes/OvalShape;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/shapes/RoundRectShape;") == 0) {
+        return "Landroid/graphics/drawable/shapes/RectShape;";
+    }
+    if (strcmp(desc, "Landroid/graphics/drawable/shapes/RectShape;") == 0) {
+        return "Landroid/graphics/drawable/shapes/Shape;";
+    }
+    if (strcmp(desc, "Landroid/graphics/drawable/shapes/Shape;") == 0) {
+        return "Ljava/lang/Object;";
+    }
+    if (strcmp(desc, "Ljava/lang/ref/WeakReference;") == 0 ||
+        strcmp(desc, "Ljava/lang/ref/SoftReference;") == 0 ||
+        strcmp(desc, "Ljava/lang/ref/PhantomReference;") == 0) {
+        return "Ljava/lang/ref/Reference;";
+    }
+    if (strcmp(desc, "Ljava/lang/Thread$State;") == 0 ||
+        strcmp(desc, "Landroid/graphics/Bitmap$Config;") == 0 ||
+        strcmp(desc, "Landroid/graphics/Paint$Style;") == 0 ||
+        strcmp(desc, "Landroid/graphics/Paint$Align;") == 0 ||
+        strcmp(desc, "Landroid/graphics/Bitmap$CompressFormat;") == 0 ||
+        strcmp(desc, "Landroid/graphics/Matrix$ScaleToFit;") == 0 ||
+        strcmp(desc, "Landroid/graphics/drawable/GradientDrawable$Orientation;") == 0) {
+        return "Ljava/lang/Enum;";
+    }
+    if (strcmp(desc, "Ljava/nio/MappedByteBuffer;") == 0) {
+        return "Ljava/nio/ByteBuffer;";
+    }
+    if (strcmp(desc, "Ljava/nio/channels/FileChannel;") == 0) {
+        return "Ljava/nio/channels/spi/AbstractInterruptibleChannel;";
     }
     if (strcmp(desc, "Landroid/text/TextPaint;") == 0) {
         return "Landroid/graphics/Paint;";
@@ -1079,6 +1778,80 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Ljava/lang/AssertionError;") == 0) {
         return "Ljava/lang/Error;";
     }
+    if (strcmp(desc, "Ljava/lang/Byte;") == 0 ||
+        strcmp(desc, "Ljava/lang/Short;") == 0 ||
+        strcmp(desc, "Ljava/lang/Integer;") == 0 ||
+        strcmp(desc, "Ljava/lang/Long;") == 0 ||
+        strcmp(desc, "Ljava/lang/Float;") == 0 ||
+        strcmp(desc, "Ljava/lang/Double;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/atomic/AtomicInteger;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/atomic/AtomicLong;") == 0) {
+        return "Ljava/lang/Number;";
+    }
+    if (strcmp(desc, "Ljava/util/concurrent/ScheduledThreadPoolExecutor;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/ThreadPoolExecutor;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/ForkJoinPool;") == 0) {
+        return "Ljava/util/concurrent/AbstractExecutorService;";
+    }
+    if (strcmp(desc, "Ljava/util/concurrent/AbstractExecutorService;") == 0) {
+        return "Ljava/util/concurrent/ExecutorService;";
+    }
+    if (strcmp(desc, "Ljava/util/concurrent/ScheduledExecutorService;") == 0) {
+        return "Ljava/util/concurrent/ExecutorService;";
+    }
+    if (strcmp(desc, "Ljava/util/concurrent/ExecutorService;") == 0) {
+        return "Ljava/util/concurrent/Executor;";
+    }
+    if (strcmp(desc, "Ljava/util/Properties;") == 0) {
+        return "Ljava/util/Hashtable;";
+    }
+    if (strcmp(desc, "Ljava/util/GregorianCalendar;") == 0) {
+        return "Ljava/util/Calendar;";
+    }
+    if (strcmp(desc, "Ljava/util/Stack;") == 0) {
+        return "Ljava/util/Vector;";
+    }
+    if (strcmp(desc, "Ljava/util/Vector;") == 0 ||
+        strcmp(desc, "Ljava/util/ArrayList;") == 0 ||
+        strcmp(desc, "Ljava/util/LinkedList;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/CopyOnWriteArrayList;") == 0 ||
+        strcmp(desc, "Ljava/util/Arrays$ArrayList;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$EmptyList;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$SingletonList;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$UnmodifiableList;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$SynchronizedList;") == 0) {
+        return "Ljava/util/AbstractList;";
+    }
+    if (strcmp(desc, "Ljava/util/HashSet;") == 0 ||
+        strcmp(desc, "Ljava/util/LinkedHashSet;") == 0 ||
+        strcmp(desc, "Ljava/util/TreeSet;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/CopyOnWriteArraySet;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$EmptySet;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$SingletonSet;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$UnmodifiableSet;") == 0 ||
+        strcmp(desc, "Ljava/util/Collections$SynchronizedSet;") == 0) {
+        return "Ljava/util/AbstractSet;";
+    }
+    if (strcmp(desc, "Ljava/util/ArrayDeque;") == 0 ||
+        strcmp(desc, "Ljava/util/PriorityQueue;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/ConcurrentLinkedQueue;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/LinkedBlockingQueue;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/ArrayBlockingQueue;") == 0) {
+        return "Ljava/util/AbstractQueue;";
+    }
+    if (strcmp(desc, "Ljava/util/AbstractList;") == 0 ||
+        strcmp(desc, "Ljava/util/AbstractSet;") == 0 ||
+        strcmp(desc, "Ljava/util/AbstractQueue;") == 0) {
+        return "Ljava/util/AbstractCollection;";
+    }
+    if (strcmp(desc, "Ljava/util/HashMap;") == 0 ||
+        strcmp(desc, "Ljava/util/LinkedHashMap;") == 0 ||
+        strcmp(desc, "Ljava/util/TreeMap;") == 0 ||
+        strcmp(desc, "Ljava/util/IdentityHashMap;") == 0 ||
+        strcmp(desc, "Ljava/util/WeakHashMap;") == 0 ||
+        strcmp(desc, "Ljava/util/concurrent/ConcurrentHashMap;") == 0) {
+        return "Ljava/util/AbstractMap;";
+    }
     if (strcmp(desc, "Landroid/database/sqlite/SQLiteDiskIOException;") == 0) {
         return "Landroid/database/sqlite/SQLiteException;";
     }
@@ -1086,6 +1859,11 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Landroid/database/sqlite/SQLiteException;") == 0) {
         return "Ljava/lang/RuntimeException;";
     }
+    if (strcmp(desc, "Ljava/text/DecimalFormat;") == 0) return "Ljava/text/NumberFormat;";
+    if (strcmp(desc, "Ljava/text/SimpleDateFormat;") == 0) return "Ljava/text/DateFormat;";
+    if (strcmp(desc, "Ljava/text/NumberFormat;") == 0 ||
+        strcmp(desc, "Ljava/text/DateFormat;") == 0) return "Ljava/text/Format;";
+    if (strcmp(desc, "Ljava/text/ParseException;") == 0) return "Ljava/lang/Exception;";
     if (strcmp(desc, "Ljava/lang/RuntimeException;") == 0 ||
         strcmp(desc, "Ljava/lang/ReflectiveOperationException;") == 0 ||
         strcmp(desc, "Ljava/io/IOException;") == 0) return "Ljava/lang/Exception;";
@@ -1102,14 +1880,16 @@ static const char *builtin_superclass(const char *desc) {
         strcmp(desc, "Ljava/lang/ClassCastException;") == 0 ||
         strcmp(desc, "Ljava/lang/IllegalArgumentException;") == 0 ||
         strcmp(desc, "Ljava/lang/IllegalStateException;") == 0 ||
-        strcmp(desc, "Ljava/lang/UnsupportedOperationException;") == 0) return "Ljava/lang/RuntimeException;";
+        strcmp(desc, "Ljava/lang/UnsupportedOperationException;") == 0 ||
+        strcmp(desc, "Ljava/util/EmptyStackException;") == 0 ||
+        strcmp(desc, "Ljava/util/NoSuchElementException;") == 0) return "Ljava/lang/RuntimeException;";
     return "Ljava/lang/Object;";
 }
 
 static int desc_implements_interface(art_vm_t *vm, const char *desc, const char *target, int depth) {
     if (!desc || !target || depth > 16) return 0;
     if (strcmp(desc, target) == 0) return 1;
-    dex_class_def_t *cd = art_vm_find_class_def(vm, desc);
+    dex_class_def_t *cd = find_any_class_def(vm, desc);
     if (!cd) return 0;
     (void)dex_ensure_class_loaded(cd);
     for (size_t i = 0; i < cd->interface_count; i++) {
@@ -1121,22 +1901,190 @@ static int desc_implements_interface(art_vm_t *vm, const char *desc, const char 
     return 0;
 }
 
-int art_obj_is_instance_of(art_vm_t *vm, const art_object_t *obj, const char *class_name) {
-    if (!obj || !class_name) return 0;
-    char target[192];
-    art_normalize_class_desc(class_name, target, sizeof(target));
-    if (strcmp(target, "Ljava/lang/Object;") == 0) return 1;
-    if ((strcmp(target, "Ljava/lang/CharSequence;") == 0 ||
-         strcmp(target, "Landroid/text/Editable;") == 0 ||
-         strcmp(target, "Landroid/text/Spanned;") == 0 ||
-         strcmp(target, "Landroid/text/Spannable;") == 0) &&
-        (strcmp(obj->class_desc, "Ljava/lang/String;") == 0 ||
-         strcmp(obj->class_desc, "Ljava/lang/StringBuilder;") == 0)) return 1;
+static int builtin_implements_interface(const char *cls, const char *target) {
+    if (!cls || !target) return 0;
+    if (strcmp(cls, "Ljava/util/HashSet;") == 0 ||
+        strcmp(cls, "Ljava/util/LinkedHashSet;") == 0 ||
+        strcmp(cls, "Ljava/util/TreeSet;") == 0 ||
+        strcmp(cls, "Ljava/util/AbstractSet;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/CopyOnWriteArraySet;") == 0 ||
+        strcmp(cls, "Ljava/util/Set;") == 0) {
+        return strcmp(target, "Ljava/util/Set;") == 0 ||
+               strcmp(target, "Ljava/util/Collection;") == 0 ||
+               strcmp(target, "Ljava/lang/Iterable;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0 ||
+               strcmp(target, "Ljava/lang/Cloneable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/ArrayList;") == 0 ||
+        strcmp(cls, "Ljava/util/LinkedList;") == 0 ||
+        strcmp(cls, "Ljava/util/Vector;") == 0 ||
+        strcmp(cls, "Ljava/util/Stack;") == 0 ||
+        strcmp(cls, "Ljava/util/AbstractList;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/CopyOnWriteArrayList;") == 0 ||
+        strcmp(cls, "Ljava/util/List;") == 0) {
+        return strcmp(target, "Ljava/util/List;") == 0 ||
+               strcmp(target, "Ljava/util/Collection;") == 0 ||
+               strcmp(target, "Ljava/lang/Iterable;") == 0 ||
+               strcmp(target, "Ljava/util/RandomAccess;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0 ||
+               strcmp(target, "Ljava/lang/Cloneable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/ArrayDeque;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ConcurrentLinkedQueue;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/LinkedBlockingQueue;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ArrayBlockingQueue;") == 0 ||
+        strcmp(cls, "Ljava/util/PriorityQueue;") == 0 ||
+        strcmp(cls, "Ljava/util/Queue;") == 0) {
+        return strcmp(target, "Ljava/util/Queue;") == 0 ||
+               strcmp(target, "Ljava/util/Deque;") == 0 ||
+               strcmp(target, "Ljava/util/Collection;") == 0 ||
+               strcmp(target, "Ljava/lang/Iterable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/AbstractCollection;") == 0 ||
+        strcmp(cls, "Ljava/util/Collection;") == 0) {
+        return strcmp(target, "Ljava/util/Collection;") == 0 ||
+               strcmp(target, "Ljava/lang/Iterable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/TreeMap;") == 0 ||
+        strcmp(cls, "Ljava/util/NavigableMap;") == 0 ||
+        strcmp(cls, "Ljava/util/SortedMap;") == 0) {
+        return strcmp(target, "Ljava/util/Map;") == 0 ||
+               strcmp(target, "Ljava/util/SortedMap;") == 0 ||
+               strcmp(target, "Ljava/util/NavigableMap;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0 ||
+               strcmp(target, "Ljava/lang/Cloneable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/HashMap;") == 0 ||
+        strcmp(cls, "Ljava/util/LinkedHashMap;") == 0 ||
+        strcmp(cls, "Ljava/util/EnumMap;") == 0 ||
+        strcmp(cls, "Ljava/util/Hashtable;") == 0 ||
+        strcmp(cls, "Ljava/util/Properties;") == 0 ||
+        strcmp(cls, "Ljava/util/WeakHashMap;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ConcurrentHashMap;") == 0 ||
+        strcmp(cls, "Ljava/util/AbstractMap;") == 0 ||
+        strcmp(cls, "Ljava/util/Map;") == 0) {
+        return strcmp(target, "Ljava/util/Map;") == 0 ||
+               strcmp(target, "Ljava/util/concurrent/ConcurrentMap;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0 ||
+               strcmp(target, "Ljava/lang/Cloneable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/concurrent/ExecutorService;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ScheduledExecutorService;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/AbstractExecutorService;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ThreadPoolExecutor;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ScheduledThreadPoolExecutor;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ForkJoinPool;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/Executors$DelegatedExecutorService;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/Executors$FinalizableDelegatedExecutorService;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/Executors$DelegatedScheduledExecutorService;") == 0) {
+        return strcmp(target, "Ljava/util/concurrent/Executor;") == 0 ||
+               strcmp(target, "Ljava/util/concurrent/ExecutorService;") == 0 ||
+               strcmp(target, "Ljava/util/concurrent/ScheduledExecutorService;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/concurrent/FutureTask;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/ScheduledFuture;") == 0 ||
+        strcmp(cls, "Ljava/util/concurrent/Future;") == 0) {
+        return strcmp(target, "Ljava/util/concurrent/Future;") == 0 ||
+               strcmp(target, "Ljava/util/concurrent/ScheduledFuture;") == 0 ||
+               strcmp(target, "Ljava/lang/Runnable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/lang/String;") == 0 ||
+        strcmp(cls, "Ljava/lang/StringBuilder;") == 0 ||
+        strcmp(cls, "Ljava/lang/StringBuffer;") == 0) {
+        return strcmp(target, "Ljava/lang/CharSequence;") == 0 ||
+               strcmp(target, "Ljava/lang/Comparable;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/lang/Byte;") == 0 ||
+        strcmp(cls, "Ljava/lang/Short;") == 0 ||
+        strcmp(cls, "Ljava/lang/Integer;") == 0 ||
+        strcmp(cls, "Ljava/lang/Long;") == 0 ||
+        strcmp(cls, "Ljava/lang/Float;") == 0 ||
+        strcmp(cls, "Ljava/lang/Double;") == 0 ||
+        strcmp(cls, "Ljava/lang/Boolean;") == 0 ||
+        strcmp(cls, "Ljava/lang/Character;") == 0 ||
+        strcmp(cls, "Ljava/io/File;") == 0) {
+        return strcmp(target, "Ljava/lang/Comparable;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/io/InputStream;") == 0 ||
+        strcmp(cls, "Ljava/io/OutputStream;") == 0 ||
+        strcmp(cls, "Ljava/io/Reader;") == 0 ||
+        strcmp(cls, "Ljava/io/Writer;") == 0 ||
+        strcmp(cls, "Ljava/io/RandomAccessFile;") == 0 ||
+        strcmp(cls, "Ljava/nio/channels/FileChannel;") == 0 ||
+        strcmp(cls, "Ljava/util/zip/ZipFile;") == 0 ||
+        strcmp(cls, "Ljava/nio/channels/FileLock;") == 0) {
+        return strcmp(target, "Ljava/io/Closeable;") == 0 ||
+               strcmp(target, "Ljava/lang/AutoCloseable;") == 0;
+    }
+    if (strcmp(cls, "Landroid/content/Intent;") == 0 ||
+        strcmp(cls, "Landroid/os/Bundle;") == 0 ||
+        strcmp(cls, "Landroid/net/Uri;") == 0 ||
+        strcmp(cls, "Landroid/content/ComponentName;") == 0 ||
+        strcmp(cls, "Landroid/graphics/Rect;") == 0 ||
+        strcmp(cls, "Landroid/content/ClipData;") == 0 ||
+        strcmp(cls, "Landroid/app/PendingIntent;") == 0 ||
+        strcmp(cls, "Landroid/app/job/JobInfo;") == 0 ||
+        strcmp(cls, "Landroid/accounts/Account;") == 0) {
+        return strcmp(target, "Landroid/os/Parcelable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/BitSet;") == 0) {
+        return strcmp(target, "Ljava/lang/Cloneable;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0;
+    }
+    if (strcmp(cls, "Ljava/util/ListIterator;") == 0) {
+        return strcmp(target, "Ljava/util/ListIterator;") == 0 ||
+               strcmp(target, "Ljava/util/Iterator;") == 0;
+    }
+    if (strcmp(cls, "Ljavax/crypto/spec/SecretKeySpec;") == 0) {
+        return strcmp(target, "Ljavax/crypto/SecretKey;") == 0 ||
+               strcmp(target, "Ljava/security/Key;") == 0 ||
+               strcmp(target, "Ljava/security/spec/KeySpec;") == 0 ||
+               strcmp(target, "Ljava/io/Serializable;") == 0;
+    }
+    return 0;
+}
 
-    const char *cur = obj->class_desc;
-    for (int depth = 0; depth < 32 && cur; depth++) {
+static int desc_is_assignable_to(art_vm_t *vm, const char *src_desc, const char *target, int depth) {
+    if (!src_desc || !target || depth > 8) return 0;
+    if (strcmp(src_desc, target) == 0) return 1;
+    if (strcmp(target, "Ljava/lang/Object;") == 0) return 1;
+    if (strcmp(target, "Ljava/lang/CharSequence;") == 0 &&
+        (strcmp(src_desc, "Ljava/lang/String;") == 0 ||
+         strcmp(src_desc, "Ljava/lang/StringBuilder;") == 0 ||
+         strcmp(src_desc, "Ljava/lang/StringBuffer;") == 0)) return 1;
+
+    /* Array covariance & array interfaces (Cloneable, Serializable) */
+    if (src_desc[0] == '[') {
+        if (strcmp(target, "Ljava/lang/Cloneable;") == 0 ||
+            strcmp(target, "Ljava/io/Serializable;") == 0) {
+            return 1;
+        }
+        if (target[0] == '[') {
+            const char *sc = src_desc;
+            const char *tc = target;
+            while (*sc == '[' && *tc == '[') {
+                sc++;
+                tc++;
+            }
+            if (strcmp(sc, tc) == 0) return 1;
+            if (*tc == 'L' && strcmp(tc, "Ljava/lang/Object;") == 0 &&
+                (*sc == 'L' || *sc == '[')) {
+                return 1;
+            }
+            if (*sc == 'L' && *tc == 'L') {
+                return desc_is_assignable_to(vm, sc, tc, depth + 1);
+            }
+        }
+        return 0;
+    }
+
+    const char *cur = src_desc;
+    for (int i = 0; i < 32 && cur; i++) {
         if (strcmp(cur, target) == 0) return 1;
-        dex_class_def_t *cd = art_vm_find_class_def(vm, cur);
+        if (builtin_implements_interface(cur, target)) return 1;
+        dex_class_def_t *cd = find_any_class_def(vm, cur);
         if (cd) {
             if (desc_implements_interface(vm, cur, target, 0)) return 1;
             if (strcmp(cd->super_desc, cur) == 0) break;
@@ -1148,13 +2096,127 @@ int art_obj_is_instance_of(art_vm_t *vm, const art_object_t *obj, const char *cl
     return 0;
 }
 
+int art_obj_is_instance_of(art_vm_t *vm, const art_object_t *obj, const char *class_name) {
+    if (!obj || !class_name) return 0;
+    char target[192];
+    art_normalize_class_desc(class_name, target, sizeof(target));
+    return desc_is_assignable_to(vm, obj->class_desc, target, 0);
+}
+
 /* --- Static Fields --- */
+
+static int is_c_peer_owned_class(const char *desc) {
+    static const char *const k_owned[] = {
+        "Ljava/lang/Object;",
+        "Ljava/lang/Boolean;",
+        "Ljava/lang/Byte;",
+        "Ljava/lang/Short;",
+        "Ljava/lang/Integer;",
+        "Ljava/lang/Long;",
+        "Ljava/lang/Float;",
+        "Ljava/lang/Double;",
+        "Ljava/lang/Character;",
+        "Ljava/lang/Class;",
+        "Ljava/lang/Throwable;",
+        "Ljava/lang/String;",
+        "Ljava/lang/StringBuilder;",
+        "Ljava/lang/StringBuffer;",
+        "Ljava/lang/Thread;",
+        "Ljava/lang/System;",
+        "Ljava/lang/Runtime;",
+        "Ljava/util/ArrayList;",
+        "Ljava/util/LinkedList;",
+        "Ljava/util/HashMap;",
+        "Ljava/util/LinkedHashMap;",
+        "Ljava/util/HashSet;",
+        "Ljava/util/TreeMap;",
+        "Ljava/util/concurrent/ConcurrentHashMap;",
+        "Ljava/io/File;",
+        "Ljava/io/InputStream;",
+        "Ljava/io/OutputStream;",
+        "Ljava/io/ByteArrayInputStream;",
+        "Ljava/io/ByteArrayOutputStream;",
+        "Ljava/io/BufferedInputStream;",
+        "Ljava/io/BufferedOutputStream;",
+        "Ljava/io/DataInputStream;",
+        "Ljava/io/DataOutputStream;",
+        "Ljava/io/FilterInputStream;",
+        "Ljava/io/FilterOutputStream;",
+        "Ljava/io/FileInputStream;",
+        "Ljava/io/FileOutputStream;",
+        "Ljava/io/RandomAccessFile;",
+        "Ljava/net/Socket;",
+        "Ljavax/net/ssl/SSLSocket;",
+        "Ljavax/net/ssl/SSLParameters;",
+        "Ljavax/net/ssl/SNIHostName;",
+        "Ljava/net/HttpURLConnection;",
+        "Ljavax/net/ssl/HttpsURLConnection;",
+        "Landroid/graphics/Bitmap;",
+        "Landroid/graphics/Canvas;",
+        "Landroid/graphics/Paint;",
+        "Landroid/graphics/Path;",
+        "Landroid/graphics/Matrix;",
+        "Landroid/graphics/Typeface;",
+        "Landroid/graphics/Typeface$Builder;",
+        "Landroid/graphics/fonts/Font$Builder;",
+        "Landroid/view/Display;",
+        "Landroid/view/View;",
+        "Landroid/view/ViewGroup;",
+        "Landroid/view/FrameLayout;",
+        "Landroid/widget/FrameLayout;",
+        "Landroid/widget/LinearLayout;",
+        "Landroid/widget/TextView;",
+        "Landroid/widget/Button;",
+        "Landroid/widget/EditText;",
+        "Landroid/widget/ImageView;",
+        "Landroid/widget/ScrollView;",
+        "Landroid/webkit/WebView;",
+        "Landroid/view/SurfaceView;",
+        "Landroid/app/Activity;",
+        "Landroid/view/ContextThemeWrapper;",
+        "Landroid/content/Context;",
+        "Landroid/content/ContextWrapper;",
+        "Landroid/content/res/Resources;",
+        "Landroid/app/Application;",
+        "Landroid/os/Build;",
+        "Landroid/os/Build$VERSION;",
+        "Landroid/os/Handler;",
+        "Landroid/os/Looper;",
+        "Landroid/os/LocaleList;",
+        "Landroid/os/Binder;",
+        "Landroid/os/BinderProxy;",
+        "Landroid/system/Os;",
+        "Landroid/system/OsConstants;",
+        "Llibcore/io/Linux;",
+        "Landroid/view/WindowMetrics;",
+        "Ldalvik/system/BlockGuard;",
+        "Landroid/os/Bundle;",
+        "Landroid/content/Intent;",
+        "Landroid/os/Parcel;",
+        "Lorg/json/JSONObject;",
+        "Lorg/json/JSONArray;",
+        "Landroid/util/JsonReader;",
+        "Landroid/util/SparseArray;",
+        "Landroid/util/SparseIntArray;",
+        "Landroid/util/SparseLongArray;",
+        "Landroid/util/LongSparseArray;",
+        "Ljava/util/concurrent/ThreadLocalRandom;",
+        "Ljava/text/DecimalFormat;",
+        "Ljava/text/NumberFormat;",
+        "Ljava/text/DecimalFormatSymbols;"
+    };
+    if (!desc) return 0;
+    for (size_t i = 0; i < sizeof(k_owned) / sizeof(k_owned[0]); i++) {
+        if (strcmp(desc, k_owned[i]) == 0) return 1;
+    }
+    return 0;
+}
 
 static const char *resolve_dex_static_field_owner(art_vm_t *vm, const char *ref_cls, const char *field_name) {
     if (!vm || !ref_cls || !field_name) return ref_cls;
     const char *cur = ref_cls;
     for (int depth = 0; depth < 16 && cur && *cur; depth++) {
-        dex_class_def_t *cd = art_vm_find_class_def(vm, cur);
+        dex_class_def_t *cd = find_any_class_def(vm, cur);
         if (!cd) break;
         (void)dex_ensure_class_loaded(cd);
         for (size_t i = 0; i < cd->static_field_count; i++) {
@@ -1164,7 +2226,7 @@ static const char *resolve_dex_static_field_owner(art_vm_t *vm, const char *ref_
         }
         /* Check implemented interfaces for interface constants */
         for (size_t i = 0; i < cd->interface_count; i++) {
-            dex_class_def_t *icd = art_vm_find_class_def(vm, cd->interfaces[i]);
+            dex_class_def_t *icd = find_any_class_def(vm, cd->interfaces[i]);
             if (!icd) continue;
             (void)dex_ensure_class_loaded(icd);
             for (size_t j = 0; j < icd->static_field_count; j++) {
@@ -1184,6 +2246,29 @@ int art_vm_get_static_field(art_vm_t *vm, const char *class_desc, const char *na
     char norm[192];
     art_normalize_class_desc(class_desc, norm, sizeof(norm));
 
+    /* Check pre-seeded C statics / built-in hooks first when class is NOT in app DEX */
+    if (!art_vm_find_class_def(vm, norm)) {
+        char pre_key[256];
+        snprintf(pre_key, sizeof(pre_key), "%s->%s", norm, name);
+        for (size_t i = 0; i < vm->static_count; i++) {
+            if (strcmp(vm->statics[i].key, pre_key) == 0) {
+                if (vm->statics[i].val.kind == ART_VAL_OBJECT && vm->statics[i].val.v.l == NULL &&
+                    (art_graphics_get_static_field(vm, norm, name, out) == 1 ||
+                     art_libcore_get_static_field(vm, norm, name, out) == 1)) {
+                    return 0;
+                }
+                *out = vm->statics[i].val;
+                return 0;
+            }
+        }
+        if (art_graphics_get_static_field(vm, norm, name, out) == 1) {
+            return 0;
+        }
+        if (art_libcore_get_static_field(vm, norm, name, out) == 1) {
+            return 0;
+        }
+    }
+
     const char *owner = resolve_dex_static_field_owner(vm, norm, name);
     art_vm_ensure_clinit(vm, owner);
     if (strcmp(owner, norm) != 0) art_vm_ensure_clinit(vm, norm);
@@ -1192,6 +2277,11 @@ int art_vm_get_static_field(art_vm_t *vm, const char *class_desc, const char *na
     snprintf(key, sizeof(key), "%s->%s", owner, name);
     for (size_t i = 0; i < vm->static_count; i++) {
         if (strcmp(vm->statics[i].key, key) == 0) {
+            if (vm->statics[i].val.kind == ART_VAL_OBJECT && vm->statics[i].val.v.l == NULL &&
+                (art_graphics_get_static_field(vm, norm, name, out) == 1 ||
+                 art_libcore_get_static_field(vm, norm, name, out) == 1)) {
+                return 0;
+            }
             *out = vm->statics[i].val;
             return 0;
         }
@@ -1200,6 +2290,11 @@ int art_vm_get_static_field(art_vm_t *vm, const char *class_desc, const char *na
         snprintf(key, sizeof(key), "%s->%s", norm, name);
         for (size_t i = 0; i < vm->static_count; i++) {
             if (strcmp(vm->statics[i].key, key) == 0) {
+                if (vm->statics[i].val.kind == ART_VAL_OBJECT && vm->statics[i].val.v.l == NULL &&
+                    (art_graphics_get_static_field(vm, norm, name, out) == 1 ||
+                     art_libcore_get_static_field(vm, norm, name, out) == 1)) {
+                    return 0;
+                }
                 *out = vm->statics[i].val;
                 return 0;
             }
@@ -1282,18 +2377,88 @@ dex_encoded_method_t *art_vm_find_dex_method(art_vm_t *vm, const char *class_des
     return NULL;
 }
 
+dex_encoded_method_t *art_vm_find_boot_dex_method(art_vm_t *vm, const char *class_desc,
+                                                  const char *method_name, const char *method_sig,
+                                                  int walk_super) {
+    if (!vm || vm->boot_dex_count == 0) return NULL;
+    char cur[192];
+    art_normalize_class_desc(class_desc, cur, sizeof(cur));
+    for (int depth = 0; depth < 32; depth++) {
+        dex_class_def_t *bcls = art_vm_find_boot_class_def(vm, cur);
+        if (bcls) {
+            dex_encoded_method_t *m = find_method_in_class(bcls, method_name, method_sig);
+            if (m) return m;
+        }
+        if (!walk_super) break;
+        dex_class_def_t *any = bcls ? bcls : art_vm_find_class_def(vm, cur);
+        const char *sup = (any && any->super_desc && any->super_desc[0]) ? any->super_desc : builtin_superclass(cur);
+        if (!sup || strcmp(sup, cur) == 0) break;
+        snprintf(cur, sizeof(cur), "%s", sup);
+    }
+    return NULL;
+}
+
+int art_vm_has_non_peer_boot_override(art_vm_t *vm, const char *class_desc,
+                                      const char *method_name, const char *method_sig) {
+    if (!vm || vm->boot_dex_count == 0 || !class_desc || !method_name) return 0;
+    dex_encoded_method_t *bm = art_vm_find_boot_dex_method(vm, class_desc, method_name, method_sig, 1);
+    if (!bm || !bm->class_desc) return 0;
+    if (strcmp(bm->class_desc, "Ljava/lang/Object;") == 0 ||
+        strcmp(bm->class_desc, "Ljava/lang/Throwable;") == 0) {
+        return 0;
+    }
+    if (is_c_peer_owned_class(bm->class_desc)) return 0;
+    return ((bm->access_flags & ACC_STATIC) != 0 || bm->has_code) ? 1 : 0;
+}
+
+static __attribute__((noinline)) int exec_dex_method(art_vm_t *vm,
+                                                   dex_encoded_method_t *method,
+                                                   art_object_t *this_obj,
+                                                   const art_value_t *args,
+                                                   int arg_count,
+                                                   art_value_t *out_ret);
+
+static int ensure_boot_clinit(art_vm_t *vm, dex_class_def_t *bcls) {
+    if (!vm || !bcls || bcls->clinit_done || is_c_peer_owned_class(bcls->class_desc)) return 0;
+    bcls->clinit_done = 1;
+    if (bcls->super_desc && bcls->super_desc[0] && strcmp(bcls->super_desc, bcls->class_desc) != 0) {
+        art_vm_ensure_clinit(vm, bcls->super_desc);
+    }
+    dex_init_static_values(vm, bcls);
+    dex_encoded_method_t *clinit = find_method_in_class(bcls, "<clinit>", "()V");
+    if (clinit && clinit->has_code) {
+        art_object_t *saved_exc = vm->pending_exception;
+        art_value_t dummy = art_val_void();
+        if (exec_dex_method(vm, clinit, NULL, NULL, 0, &dummy) != 0) {
+            if (getenv("ART_TRACE_EXC")) {
+                fprintf(stderr, "[ART_BOOT] clinit failed for %s (%s)\n",
+                        bcls->class_desc, vm->pending_exception ? vm->pending_exception->class_desc : "err");
+            }
+            vm->pending_exception = saved_exc;
+        }
+    }
+    return 0;
+}
+
 int art_vm_ensure_clinit(art_vm_t *vm, const char *class_desc) {
     dex_class_def_t *cls = art_vm_find_class_def(vm, class_desc);
-    if (!cls || cls->clinit_done) return 0;
-    cls->clinit_done = 1;
-    if (cls->super_desc && cls->super_desc[0] != '\0' && strcmp(cls->super_desc, cls->class_desc) != 0) {
-        art_vm_ensure_clinit(vm, cls->super_desc);
+    if (cls) {
+        if (cls->clinit_done) return 0;
+        cls->clinit_done = 1;
+        if (cls->super_desc && cls->super_desc[0] != '\0' && strcmp(cls->super_desc, cls->class_desc) != 0) {
+            art_vm_ensure_clinit(vm, cls->super_desc);
+        }
+        dex_init_static_values(vm, cls);
+        dex_encoded_method_t *clinit = find_method_in_class(cls, "<clinit>", "()V");
+        if (clinit) {
+            art_value_t dummy = art_val_void();
+            art_vm_invoke_resolved(vm, cls->class_desc, "<clinit>", "()V", NULL, NULL, 0, 0, &dummy);
+        }
+        return 0;
     }
-    dex_init_static_values(vm, cls);
-    dex_encoded_method_t *clinit = find_method_in_class(cls, "<clinit>", "()V");
-    if (clinit) {
-        art_value_t dummy = art_val_void();
-        art_vm_invoke_resolved(vm, cls->class_desc, "<clinit>", "()V", NULL, NULL, 0, 0, &dummy);
+    dex_class_def_t *bcls = art_vm_find_boot_class_def(vm, class_desc);
+    if (bcls) {
+        return ensure_boot_clinit(vm, bcls);
     }
     return 0;
 }
@@ -1400,7 +2565,7 @@ static int find_exception_handler(art_vm_t *vm, dex_file_t *dex, const dex_code_
     return 0;
 }
 
-static int exec_dex_method(art_vm_t *vm,
+static __attribute__((noinline)) int exec_dex_method(art_vm_t *vm,
                            dex_encoded_method_t *method,
                            art_object_t *this_obj,
                            const art_value_t *args,
@@ -1469,11 +2634,18 @@ static int exec_dex_method(art_vm_t *vm,
     }
 
     vm->call_depth++;
+    art_object_t *held_mons[16];
+    int held_mon_count = 0;
+    if (this_obj && (method->access_flags & (0x0020U | 0x20000U)) != 0) {
+        art_vm_monitor_enter(vm, this_obj);
+        held_mons[held_mon_count++] = this_obj;
+    }
     art_value_t last_result = art_val_void();
     art_object_t *caught_exc = NULL;
     uint32_t pc = 0;
     int rc = 0;
     uint32_t step_guard = 0;
+    uint32_t last_pc = 0;
     art_thread_slot_t *tls = art_vm_tls(vm);
     int is_worker = tls ? tls->is_worker : 0;
 
@@ -1483,7 +2655,7 @@ static int exec_dex_method(art_vm_t *vm,
             break;
         }
         ++step_guard;
-        if ((step_guard & 0x1FFFU) == 0U) {
+        if ((step_guard & 0x7FFFU) == 0U) {
             art_vm_yield_lock(vm);
             if (vm->shutting_down) {
                 rc = -1;
@@ -1498,6 +2670,8 @@ static int exec_dex_method(art_vm_t *vm,
         }
         vm->compat.instructions_executed++;
 
+        uint32_t prev_pc = last_pc;
+        last_pc = pc;
         uint32_t fault_pc = pc;
         uint16_t inst = insn_u16(insns, pc);
         uint8_t op = (uint8_t)(inst & 0xFFU);
@@ -1697,10 +2871,32 @@ static int exec_dex_method(art_vm_t *vm,
             }
 
             /* --- Monitors --- */
-            case 0x1d: /* monitor-enter */
-            case 0x1e: /* monitor-exit */
+            case 0x1d: /* monitor-enter vAA */ {
+                art_object_t *mo = regs[(inst >> 8) & 0xFFU].o;
+                if (mo) {
+                    art_vm_monitor_enter(vm, mo);
+                    if (held_mon_count < 16) held_mons[held_mon_count++] = mo;
+                }
                 pc += 1;
                 break;
+            }
+            case 0x1e: /* monitor-exit vAA */ {
+                art_object_t *mo = regs[(inst >> 8) & 0xFFU].o;
+                if (mo) {
+                    art_vm_monitor_exit(vm, mo);
+                    for (int mi = held_mon_count - 1; mi >= 0; mi--) {
+                        if (held_mons[mi] == mo) {
+                            for (int mj = mi + 1; mj < held_mon_count; mj++) {
+                                held_mons[mj - 1] = held_mons[mj];
+                            }
+                            held_mon_count--;
+                            break;
+                        }
+                    }
+                }
+                pc += 1;
+                break;
+            }
 
             /* --- Type Checks & Allocations --- */
             case 0x1f: /* check-cast vAA, type@BBBB */ {
@@ -1833,7 +3029,15 @@ static int exec_dex_method(art_vm_t *vm,
             case 0x27: /* throw vAA */ {
                 uint8_t a = (inst >> 8) & 0xFFU;
                 if (regs[a].o) {
-                    vm->pending_exception = regs[a].o;
+                    art_object_t *exc = regs[a].o;
+                    vm->pending_exception = exc;
+                    /* A DEX throw or rethrow supersedes earlier caught errors. */
+                    art_value_t detail = art_val_obj(NULL);
+                    art_obj_get_field(exc, "detailMessage", &detail);
+                    const char *msg = detail.kind == ART_VAL_OBJECT ? art_obj_get_string(detail.v.l) : NULL;
+                    snprintf(vm->compat.last_exception, sizeof(vm->compat.last_exception),
+                             "%.120s: %.120s", exc->class_desc, msg ? msg : "");
+                    art_vm_set_error(vm, "%s: %s", exc->class_desc, msg ? msg : "");
                 } else {
                     art_vm_throw(vm, "Ljava/lang/NullPointerException;", "throw null");
                 }
@@ -1994,7 +3198,12 @@ static int exec_dex_method(art_vm_t *vm,
                     } else if (arr->elem_desc[0] == 'F') {
                         arr->array_data[idx] = art_val_float(reg_f32(&regs[a]));
                     } else {
-                        arr->array_data[idx] = art_val_int(reg_i32(&regs[a]));
+                        int32_t sv = reg_i32(&regs[a]);
+                        if (op == 0x4e) sv &= 1;
+                        else if (op == 0x4f) sv = (int32_t)(int8_t)sv;
+                        else if (op == 0x50) sv = (int32_t)(uint16_t)sv;
+                        else if (op == 0x51) sv = (int32_t)(int16_t)sv;
+                        arr->array_data[idx] = art_val_int(sv);
                     }
                 }
                 pc += 2;
@@ -2046,7 +3255,12 @@ static int exec_dex_method(art_vm_t *vm,
                     } else if (dex->fields[fidx].type_desc[0] == 'F') {
                         v = art_val_float(reg_f32(&regs[a]));
                     } else {
-                        v = art_val_int(reg_i32(&regs[a]));
+                        int32_t sv = reg_i32(&regs[a]);
+                        if (op == 0x5c) sv &= 1;
+                        else if (op == 0x5d) sv = (int32_t)(int8_t)sv;
+                        else if (op == 0x5e) sv = (int32_t)(uint16_t)sv;
+                        else if (op == 0x5f) sv = (int32_t)(int16_t)sv;
+                        v = art_val_int(sv);
                     }
                     const char *owner = resolve_dex_field_owner(vm, dex->fields[fidx].class_desc,
                                                                 dex->fields[fidx].name);
@@ -2091,7 +3305,12 @@ static int exec_dex_method(art_vm_t *vm,
                     } else if (dex->fields[fidx].type_desc[0] == 'F') {
                         v = art_val_float(reg_f32(&regs[a]));
                     } else {
-                        v = art_val_int(reg_i32(&regs[a]));
+                        int32_t sv = reg_i32(&regs[a]);
+                        if (op == 0x6a) sv &= 1;
+                        else if (op == 0x6b) sv = (int32_t)(int8_t)sv;
+                        else if (op == 0x6c) sv = (int32_t)(uint16_t)sv;
+                        else if (op == 0x6d) sv = (int32_t)(int16_t)sv;
+                        v = art_val_int(sv);
                     }
                     art_vm_set_static_field(vm, dex->fields[fidx].class_desc, dex->fields[fidx].name, v);
                 }
@@ -2141,7 +3360,40 @@ static int exec_dex_method(art_vm_t *vm,
                     art_value_t call_args[32];
                     int argc = unpack_invoke_args(msig, regs, rlist, wcnt, is_static,
                                                   &callee_this, call_args, 32);
+                    /* A null constructor argument can surface only inside the
+                     * callee. Record the source field, never its contents. */
+                    if (prev_pc + 2 == pc && !is_static && wcnt > 1 &&
+                        strcmp(method->name, "<clinit>") == 0 && strcmp(mid->name, "<init>") == 0 &&
+                        getenv("ART_TRACE_EXC")) {
+                        uint16_t prev = insn_u16(insns, prev_pc);
+                        uint16_t f = insn_u16(insns, prev_pc + 1);
+                        if ((prev & 0xff) == 0x62 && f < dex->field_count) {
+                            for (int k = 1; k < wcnt; k++) {
+                                if (rlist[k] == (prev >> 8) && !regs[rlist[k]].o)
+                                    fprintf(stderr, "[ART_NULL] %s.<clinit> passes null %s.%s to %s%s\n",
+                                            method->class_desc, dex->fields[f].class_desc,
+                                            dex->fields[f].name, mid->class_desc, msig ? msig : "");
+                            }
+                        }
+                    }
                     if (!is_static && !callee_this) {
+                        if (getenv("ART_TRACE_EXC") && wcnt > 0) {
+                            fprintf(stderr, "[ART_NULL] %s.%s pc=%u v%u calling %s.%s%s\n",
+                                    method->class_desc, method->name, pc, (unsigned)rlist[0],
+                                    mid->class_desc, mid->name, msig ? msig : "");
+                            /* Only attribute a null receiver to a field when the
+                             * preceding instruction loaded that exact register. */
+                            uint16_t prev = insn_u16(insns, prev_pc);
+                            if (prev_pc + 2 == pc &&
+                                (((prev & 0xff) == 0x62 && (prev >> 8) == rlist[0]) ||
+                                 ((prev & 0xff) == 0x54 && ((prev >> 8) & 15) == rlist[0]))) {
+                                uint16_t field = insn_u16(insns, prev_pc + 1);
+                                if (field < dex->field_count)
+                                    fprintf(stderr, "[ART_NULL] field %s.%s %s\n",
+                                            dex->fields[field].class_desc, dex->fields[field].name,
+                                            dex->fields[field].type_desc);
+                            }
+                        }
                         art_vm_throw(vm, "Ljava/lang/NullPointerException;", mid->name);
                     } else {
                         const char *target_cls = mid->class_desc;
@@ -2448,6 +3700,9 @@ static int exec_dex_method(art_vm_t *vm,
     }
 
 done_method:
+    while (held_mon_count > 0) {
+        art_vm_monitor_exit(vm, held_mons[--held_mon_count]);
+    }
     vm->call_depth--;
     if (regs != stack_regs) free(regs);
     return rc;
@@ -2497,7 +3752,7 @@ int art_vm_invoke_resolved(art_vm_t *vm,
     const char *lookup_cls = norm;
     char super_buf[192];
     if (is_super) {
-        dex_class_def_t *cd = art_vm_find_class_def(vm, norm);
+        dex_class_def_t *cd = find_any_class_def(vm, norm);
         if (cd && cd->super_desc) {
             snprintf(super_buf, sizeof(super_buf), "%s", cd->super_desc);
             lookup_cls = super_buf;
@@ -2514,8 +3769,22 @@ int art_vm_invoke_resolved(art_vm_t *vm,
             art_vm_ensure_clinit(vm, dm->class_desc);
         }
         if ((dm->access_flags & ACC_NATIVE) != 0) {
-            return art_jni_invoke_native(vm, dm->class_desc, dm->name, dm->sig,
-                                         this_obj, args, arg_count, out_ret);
+            art_object_t *prev_exc = vm->pending_exception;
+            if (art_jni_invoke_native(vm, dm->class_desc, dm->name, dm->sig,
+                                      this_obj, args, arg_count, out_ret) == 0) {
+                return 0;
+            }
+            if (!prev_exc && vm->pending_exception &&
+                strcmp(vm->pending_exception->class_desc, "Ljava/lang/UnsatisfiedLinkError;") == 0) {
+                art_object_t *ule = vm->pending_exception;
+                vm->pending_exception = NULL;
+                if (art_libcore_invoke(vm, dm->class_desc, dm->name, dm->sig ? dm->sig : "",
+                                       this_obj, args, arg_count, out_ret) == 1) {
+                    return vm->pending_exception ? -1 : 0;
+                }
+                vm->pending_exception = ule;
+            }
+            return -1;
         }
         if (dm->has_code) {
             return exec_dex_method(vm, dm, this_obj, args, arg_count, out_ret);
@@ -2550,8 +3819,32 @@ int art_vm_invoke_resolved(art_vm_t *vm,
                                    this_obj, args, arg_count, out_ret) == 1) {
                 return vm->pending_exception ? -1 : 0;
             }
+            /* Check real AOSP 11 boot DEX class at each hierarchy level before walking to super */
+            if (vm->boot_dex_count > 0) {
+                dex_encoded_method_t *bm = art_vm_find_boot_dex_method(vm, cur_cls, method_name, method_sig, 0);
+                if (bm && ((bm->access_flags & ACC_STATIC) != 0 || !is_c_peer_owned_class(bm->class_desc))) {
+                    static int s_boot_trace_cnt = 0;
+                    if (getenv("ART_TRACE_EXC") && s_boot_trace_cnt < 200) {
+                        s_boot_trace_cnt++;
+                        fprintf(stderr, "[ART_BOOT] %s.%s%s\n", bm->class_desc, bm->name,
+                                bm->sig ? bm->sig : "");
+                    }
+                    if ((bm->access_flags & ACC_STATIC) != 0) {
+                        dex_class_def_t *bcls = art_vm_find_boot_class_def(vm, bm->class_desc);
+                        if (bcls) (void)ensure_boot_clinit(vm, bcls);
+                    }
+                    if ((bm->access_flags & ACC_NATIVE) != 0) {
+                        if (art_jni_invoke_native(vm, bm->class_desc, bm->name, bm->sig,
+                                                  this_obj, args, arg_count, out_ret) == 0) {
+                            return 0;
+                        }
+                    } else if (bm->has_code) {
+                        return exec_dex_method(vm, bm, this_obj, args, arg_count, out_ret);
+                    }
+                }
+            }
             if (strcmp(cur_cls, "Ljava/lang/Object;") == 0) break;
-            dex_class_def_t *cd = art_vm_find_class_def(vm, cur_cls);
+            dex_class_def_t *cd = find_any_class_def(vm, cur_cls);
             if (cd && cd->super_desc && cd->super_desc[0] != '\0') {
                 cur_cls = cd->super_desc;
             } else {
@@ -2640,6 +3933,15 @@ int art_vm_init_application(art_vm_t *vm, const char *app_class_name) {
     art_value_t dummy = art_val_void();
     (void)art_vm_invoke_resolved(vm, app->class_desc, "<init>", "()V", app, NULL, 0, 0, &dummy);
     art_vm_clear_exception(vm);
+    if (art_vm_find_dex_method(vm, app->class_desc, "attachBaseContext",
+                               "(Landroid/content/Context;)V", 1) != NULL) {
+        art_object_t *base_ctx = art_vm_new_object(vm, "Landroid/content/Context;");
+        art_value_t ctx_arg = art_val_obj(base_ctx ? base_ctx : app);
+        (void)art_vm_invoke_resolved(vm, app->class_desc, "attachBaseContext",
+                                     "(Landroid/content/Context;)V",
+                                     app, &ctx_arg, 1, 0, &dummy);
+        art_vm_clear_exception(vm);
+    }
     int rc = art_vm_invoke_resolved(vm, app->class_desc, "onCreate", "()V", app, NULL, 0, 0, &dummy);
     vm->compat.app_on_create_rc = rc;
     art_vm_clear_exception(vm);
@@ -2740,8 +4042,9 @@ int art_vm_get_compat_report(const art_vm_t *vm,
         out_report->abi_compatible = (out_report->total_native_lib_count == 0 ||
                                       out_report->host_abi_lib_count > 0) ? 1 : 0;
         out_report->has_secondary_dex_assets = apk_has_secondary_dex_assets(apk);
-        if (out_report->dex_count == 0) {
-            out_report->dex_count = (size_t)apk_count_dex_files(apk);
+        size_t apk_dex = (size_t)apk_count_dex_files(apk);
+        if (out_report->dex_count < apk_dex) {
+            out_report->dex_count = apk_dex;
         }
     }
 
@@ -2788,6 +4091,136 @@ int art_vm_get_compat_report(const art_vm_t *vm,
     return 0;
 }
 
+static void vm_attach_and_layout_view_tree(art_vm_t *vm, art_object_t *view,
+                                           int dw, int dh, int depth) {
+    if (!vm || !view || depth > 24) return;
+    art_value_t wv = art_val_int(0), hv = art_val_int(0);
+    if (art_obj_get_field(view, "__width", &wv) != 0 || wv.v.i <= 0) {
+        art_obj_set_field(view, "__width", art_val_int(dw));
+        art_obj_set_field(view, "__measuredWidth", art_val_int(dw));
+    }
+    if (art_obj_get_field(view, "__height", &hv) != 0 || hv.v.i <= 0) {
+        art_obj_set_field(view, "__height", art_val_int(dh));
+        art_obj_set_field(view, "__measuredHeight", art_val_int(dh));
+    }
+
+    art_value_t att = art_val_int(0);
+    int newly_attached = 0;
+    if (art_obj_get_field(view, "__attached", &att) != 0 || !att.v.i) {
+        art_obj_set_field(view, "__attached", art_val_int(1));
+        newly_attached = 1;
+        if (art_vm_find_dex_method(vm, view->class_desc, "onAttachedToWindow", "()V", 1) != NULL) {
+            art_value_t r = art_val_void();
+            (void)art_vm_invoke_resolved(vm, view->class_desc, "onAttachedToWindow", "()V",
+                                         view, NULL, 0, 0, &r);
+            vm->pending_exception = NULL;
+        }
+    }
+
+    art_value_t laid = art_val_int(0), dirty = art_val_int(0);
+    int need_layout = (art_obj_get_field(view, "__laidOut", &laid) != 0 || !laid.v.i) ||
+                      (art_obj_get_field(view, "__needsLayout", &dirty) == 0 && dirty.v.i);
+    if (need_layout) {
+        art_obj_set_field(view, "__laidOut", art_val_int(1));
+        art_obj_set_field(view, "__needsLayout", art_val_int(0));
+        int32_t spec_w = (int32_t)(0x40000000U | ((uint32_t)dw & 0x3FFFFFFFU));
+        int32_t spec_h = (int32_t)(0x40000000U | ((uint32_t)dh & 0x3FFFFFFFU));
+        if (art_vm_find_dex_method(vm, view->class_desc, "onMeasure", "(II)V", 1) != NULL) {
+            art_value_t margs[2] = { art_val_int(spec_w), art_val_int(spec_h) };
+            art_value_t r = art_val_void();
+            (void)art_vm_invoke_resolved(vm, view->class_desc, "onMeasure", "(II)V",
+                                         view, margs, 2, 0, &r);
+            vm->pending_exception = NULL;
+        }
+        if (newly_attached &&
+            art_vm_find_dex_method(vm, view->class_desc, "onSizeChanged", "(IIII)V", 1) != NULL) {
+            art_value_t sargs[4] = { art_val_int(dw), art_val_int(dh), art_val_int(0), art_val_int(0) };
+            art_value_t r = art_val_void();
+            (void)art_vm_invoke_resolved(vm, view->class_desc, "onSizeChanged", "(IIII)V",
+                                         view, sargs, 4, 0, &r);
+            vm->pending_exception = NULL;
+        }
+        if (art_vm_find_dex_method(vm, view->class_desc, "onLayout", "(ZIIII)V", 1) != NULL) {
+            art_value_t largs[5] = {
+                art_val_int(1), art_val_int(0), art_val_int(0), art_val_int(dw), art_val_int(dh)
+            };
+            art_value_t r = art_val_void();
+            (void)art_vm_invoke_resolved(vm, view->class_desc, "onLayout", "(ZIIII)V",
+                                         view, largs, 5, 0, &r);
+            vm->pending_exception = NULL;
+        }
+        if (view->native_peer && vm->has_bridge && vm->bridge.view_set_weight) {
+            art_value_t lpv = art_val_obj(NULL);
+            if (art_obj_get_field(view, "__layoutParams", &lpv) == 0 &&
+                lpv.kind == ART_VAL_OBJECT && lpv.v.l) {
+                art_value_t wv = art_val_float(0.0f);
+                if (art_obj_get_field(lpv.v.l, "weight", &wv) == 0 && wv.v.f > 0.0f) {
+                    vm->bridge.view_set_weight(vm->bridge.user_data, view->native_peer, wv.v.f);
+                } else {
+                    art_value_t hv = art_val_int(0), pv = art_val_obj(NULL);
+                    if (art_obj_get_field(lpv.v.l, "height", &hv) == 0 && hv.v.i == -1 &&
+                        art_obj_get_field(view, "__parent", &pv) == 0 &&
+                        pv.kind == ART_VAL_OBJECT && pv.v.l &&
+                        art_obj_is_instance_of(vm, pv.v.l, "Landroid/widget/LinearLayout;")) {
+                        art_value_t ori = art_val_int(1);
+                        (void)art_obj_get_field(pv.v.l, "__orientation", &ori);
+                        if (ori.v.i != 0) {
+                            vm->bridge.view_set_weight(vm->bridge.user_data, view->native_peer, 1.0f);
+                        }
+                    }
+                }
+            }
+        }
+        if (view->native_peer && vm->has_bridge && vm->bridge.view_invalidate &&
+            (art_vm_find_dex_method(vm, view->class_desc, "onDraw", "(Landroid/graphics/Canvas;)V", 1) != NULL ||
+             art_vm_find_dex_method(vm, view->class_desc, "dispatchDraw", "(Landroid/graphics/Canvas;)V", 1) != NULL ||
+             art_vm_find_dex_method(vm, view->class_desc, "draw", "(Landroid/graphics/Canvas;)V", 1) != NULL)) {
+            vm->bridge.view_invalidate(vm->bridge.user_data, view->native_peer);
+        }
+    }
+
+    for (size_t i = 0; i < view->map_count; i++) {
+        if (view->map_vals && view->map_vals[i].kind == ART_VAL_OBJECT && view->map_vals[i].v.l) {
+            vm_attach_and_layout_view_tree(vm, view->map_vals[i].v.l, dw, dh, depth + 1);
+        }
+    }
+}
+
+static void vm_sync_activity_window(art_vm_t *vm, art_object_t *activity_obj) {
+    if (!vm || !activity_obj) return;
+    int dw = 720, dh = 720;
+    float dens = 2.0f;
+    if (vm->has_bridge && vm->bridge.activity_get_display_size) {
+        vm->bridge.activity_get_display_size(vm->bridge.user_data, &dw, &dh, &dens);
+    }
+    if (dw <= 0) dw = 720;
+    if (dh <= 0) dh = 720;
+
+    art_value_t watt = art_val_int(0);
+    if (art_obj_get_field(activity_obj, "__windowAttached", &watt) != 0 || !watt.v.i) {
+        art_obj_set_field(activity_obj, "__windowAttached", art_val_int(1));
+        if (art_vm_find_dex_method(vm, activity_obj->class_desc, "onAttachedToWindow", "()V", 1) != NULL) {
+            art_value_t r = art_val_void();
+            (void)art_vm_invoke_resolved(vm, activity_obj->class_desc, "onAttachedToWindow", "()V",
+                                         activity_obj, NULL, 0, 0, &r);
+            vm->pending_exception = NULL;
+        }
+        if (art_vm_find_dex_method(vm, activity_obj->class_desc, "onWindowFocusChanged", "(Z)V", 1) != NULL) {
+            art_value_t farg = art_val_int(1);
+            art_value_t r = art_val_void();
+            (void)art_vm_invoke_resolved(vm, activity_obj->class_desc, "onWindowFocusChanged", "(Z)V",
+                                         activity_obj, &farg, 1, 0, &r);
+            vm->pending_exception = NULL;
+        }
+    }
+
+    art_value_t cv = art_val_obj(NULL);
+    if (art_obj_get_field(activity_obj, "__contentView", &cv) == 0 &&
+        cv.kind == ART_VAL_OBJECT && cv.v.l) {
+        vm_attach_and_layout_view_tree(vm, cv.v.l, dw, dh, 0);
+    }
+}
+
 int art_vm_activity_on_resume(art_vm_t *vm, art_object_t *activity_obj) {
     if (!vm || !activity_obj) return -1;
     art_vm_lock(vm);
@@ -2803,6 +4236,9 @@ int art_vm_activity_on_resume(art_vm_t *vm, art_object_t *activity_obj) {
     art_value_t ret = art_val_void();
     int rc = art_vm_invoke_resolved(vm, activity_obj->class_desc, "onResume", "()V",
                                     activity_obj, NULL, 0, 0, &ret);
+    if (rc == 0 && !vm->pending_exception) {
+        vm_sync_activity_window(vm, activity_obj);
+    }
     art_vm_unlock(vm);
     return rc;
 }
@@ -2815,6 +4251,11 @@ int art_vm_activity_on_pause(art_vm_t *vm, art_object_t *activity_obj) {
 
 int art_vm_activity_on_destroy(art_vm_t *vm, art_object_t *activity_obj) {
     if (!vm || !activity_obj) return -1;
+    /* Mark shutting_down and wake waiters so onDestroy cannot stall in Condition.await / Unsafe.park */
+    pthread_mutex_lock(&vm->raw_mutex);
+    vm->shutting_down = 1;
+    pthread_cond_broadcast(&vm->wait_cond);
+    pthread_mutex_unlock(&vm->raw_mutex);
     art_value_t ret = art_val_void();
     return art_vm_call_method(vm, activity_obj, "onDestroy", "()V", NULL, 0, &ret);
 }
@@ -2926,14 +4367,32 @@ int art_vm_dispatch_view_draw(art_vm_t *vm, art_object_t *view_obj, void *canvas
     }
     cnv->native_peer = canvas_peer;
     art_obj_set_field(cnv, "__borrowed", art_val_int(1));
+    int cw = (vm->has_bridge && vm->bridge.canvas_get_width)
+             ? vm->bridge.canvas_get_width(vm->bridge.user_data, canvas_peer) : 0;
+    int ch = (vm->has_bridge && vm->bridge.canvas_get_height)
+             ? vm->bridge.canvas_get_height(vm->bridge.user_data, canvas_peer) : 0;
+    if (cw > 0) art_obj_set_field(cnv, "__width", art_val_int(cw));
+    if (ch > 0) art_obj_set_field(cnv, "__height", art_val_int(ch));
+    {
+        static int s_draw_trace_count = 0;
+        if (getenv("ART_TRACE_EXC") && s_draw_trace_count < 25) {
+            s_draw_trace_count++;
+            fprintf(stderr, "[ART_DRAW] cls=%s w=%d h=%d\n", view_obj->class_desc, cw, ch);
+        }
+    }
     art_value_t arg = art_val_obj(cnv);
     art_value_t ret = art_val_void();
-    int rc = 0;
-    if (art_vm_find_dex_method(vm, view_obj->class_desc, "onDraw",
-                               "(Landroid/graphics/Canvas;)V", 1) != NULL) {
-        rc = art_vm_invoke_resolved(vm, view_obj->class_desc, "onDraw",
+    /* Follow Android View.draw(Canvas) entry point:
+     * - If view overrides draw(Canvas) (e.g. Litho ComponentHost LX/0m2;, RCTextView),
+     *   its draw() runs and calls super.draw() -> View.draw -> background + onDraw + dispatchDraw.
+     * - Otherwise walks directly to View.draw(Canvas) in art_libcore.c which draws background,
+     *   calls DEX onDraw(), and calls DEX/ViewGroup dispatchDraw(). */
+    int rc = art_vm_invoke_resolved(vm, view_obj->class_desc, "draw",
                                     "(Landroid/graphics/Canvas;)V",
                                     view_obj, &arg, 1, 0, &ret);
+    if (vm->pending_exception && getenv("ART_TRACE_EXC")) {
+        fprintf(stderr, "[ART_DRAW_EXC] cls=%s exc=%s\n",
+                view_obj->class_desc, vm->pending_exception->class_desc);
     }
     vm->pending_exception = NULL;
     art_vm_unlock(vm);
@@ -2994,6 +4453,13 @@ int art_vm_dispatch_key(art_vm_t *vm, art_object_t *activity_obj, art_object_t *
     art_obj_set_field(ev, "__keyCode", art_val_int(keycode));
     art_obj_set_field(ev, "__unicodeChar", art_val_int(unicode_char));
     art_obj_set_field(ev, "__repeatCount", art_val_int(0));
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t ms = (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+        art_obj_set_field(ev, "__eventTime", art_val_long(ms));
+        art_obj_set_field(ev, "__downTime", art_val_long(ms));
+    }
 
     int handled = 0;
     if (listener_obj) {
@@ -3030,9 +4496,54 @@ int art_vm_dispatch_key(art_vm_t *vm, art_object_t *activity_obj, art_object_t *
     return handled;
 }
 
+static void vm_dispatch_handler_message(art_vm_t *vm, art_object_t *handler_obj,
+                                        art_object_t *msg_obj, int32_t what) {
+    if (!vm || !handler_obj) return;
+    if (!msg_obj) {
+        msg_obj = art_vm_new_object(vm, "Landroid/os/Message;");
+        if (msg_obj) {
+            art_obj_set_field(msg_obj, "what", art_val_int(what));
+            art_obj_set_field(msg_obj, "__target", art_val_obj(handler_obj));
+        }
+    }
+    art_value_t ret = art_val_void();
+    /* Follow Android Handler.dispatchMessage(Message) contract:
+     * 1. If msg.callback != null -> msg.callback.run()
+     * 2. Else if handler.__callback != null -> if (cb.handleMessage(msg)) return
+     * 3. Else -> handler.handleMessage(msg) */
+    if (msg_obj) {
+        art_value_t mcb = art_val_obj(NULL);
+        if (art_obj_get_field(msg_obj, "callback", &mcb) == 0 &&
+            mcb.kind == ART_VAL_OBJECT && mcb.v.l) {
+            (void)art_vm_invoke_resolved(vm, mcb.v.l->class_desc, "run", "()V",
+                                         mcb.v.l, NULL, 0, 0, &ret);
+            return;
+        }
+    }
+    {
+        art_value_t hcb = art_val_obj(NULL);
+        if (art_obj_get_field(handler_obj, "__callback", &hcb) == 0 &&
+            hcb.kind == ART_VAL_OBJECT && hcb.v.l) {
+            art_value_t arg = art_val_obj(msg_obj);
+            art_value_t cb_ret = art_val_int(0);
+            (void)art_vm_invoke_resolved(vm, hcb.v.l->class_desc, "handleMessage",
+                                         "(Landroid/os/Message;)Z",
+                                         hcb.v.l, &arg, 1, 0, &cb_ret);
+            if (cb_ret.v.i != 0) return;
+        }
+    }
+    {
+        art_value_t arg = art_val_obj(msg_obj);
+        (void)art_vm_invoke_resolved(vm, handler_obj->class_desc, "handleMessage",
+                                     "(Landroid/os/Message;)V",
+                                     handler_obj, &arg, 1, 0, &ret);
+    }
+}
+
 int art_vm_tick(art_vm_t *vm) {
     if (!vm || vm->shutting_down) return 0;
     art_vm_lock(vm);
+    art_vm_reap_finished_threads(vm);
     int executed = 0;
     int64_t now = art_vm_now_ms();
 
@@ -3052,7 +4563,7 @@ int art_vm_tick(art_vm_t *vm) {
     }
 
     /* 2. Dispatch due Handler/Looper messages up to budget per tick */
-    int budget = 64;
+    int budget = 128;
     size_t msg_n = vm->looper_msg_count;
     for (size_t i = 0; i < msg_n && executed < budget; i++) {
         if (vm->looper_msgs[i].cancelled || vm->looper_msgs[i].when_ms > now) {
@@ -3061,22 +4572,43 @@ int art_vm_tick(art_vm_t *vm) {
         art_looper_msg_t m = vm->looper_msgs[i];
         vm->looper_msgs[i].cancelled = 1;
         art_value_t ret = art_val_void();
+        art_thread_slot_t *swap_tls = NULL;
+        art_object_t *prev_thread = NULL;
+        if (m.handler_obj) {
+            art_value_t lv = art_val_obj(NULL);
+            if (art_obj_get_field(m.handler_obj, "__looper", &lv) == 0 &&
+                lv.kind == ART_VAL_OBJECT && lv.v.l) {
+                art_value_t tv = art_val_obj(NULL);
+                if (art_obj_get_field(lv.v.l, "__thread", &tv) == 0 &&
+                    tv.kind == ART_VAL_OBJECT && tv.v.l) {
+                    swap_tls = art_vm_tls(vm);
+                    if (swap_tls) {
+                        prev_thread = swap_tls->thread_obj;
+                        swap_tls->thread_obj = tv.v.l;
+                    }
+                }
+            }
+        }
+        if (getenv("ART_TRACE_EXC")) {
+            static int s_tick_log = 0;
+            if (s_tick_log < 40) {
+                s_tick_log++;
+                fprintf(stderr, "[ART_TICK] #%d run=%s h=%s what=%d\n",
+                        s_tick_log,
+                        m.runnable_obj ? m.runnable_obj->class_desc : "-",
+                        m.handler_obj ? m.handler_obj->class_desc : "-",
+                        m.what);
+                fflush(stderr);
+            }
+        }
         if (m.runnable_obj) {
             (void)art_vm_invoke_resolved(vm, m.runnable_obj->class_desc, "run", "()V",
                                          m.runnable_obj, NULL, 0, 0, &ret);
         } else if (m.handler_obj) {
-            art_object_t *msg_obj = m.message_obj;
-            if (!msg_obj) {
-                msg_obj = art_vm_new_object(vm, "Landroid/os/Message;");
-                if (msg_obj) {
-                    art_obj_set_field(msg_obj, "what", art_val_int(m.what));
-                    art_obj_set_field(msg_obj, "__target", art_val_obj(m.handler_obj));
-                }
-            }
-            art_value_t arg = art_val_obj(msg_obj);
-            (void)art_vm_invoke_resolved(vm, m.handler_obj->class_desc, "handleMessage",
-                                         "(Landroid/os/Message;)V",
-                                         m.handler_obj, &arg, 1, 0, &ret);
+            vm_dispatch_handler_message(vm, m.handler_obj, m.message_obj, m.what);
+        }
+        if (swap_tls) {
+            swap_tls->thread_obj = prev_thread;
         }
         vm->pending_exception = NULL;
         executed++;
@@ -3091,6 +4623,11 @@ int art_vm_tick(art_vm_t *vm) {
             }
         }
         vm->looper_msg_count = w;
+    }
+
+    /* 3. Sync newly attached or invalidated Java views (X2C / Litho / custom ViewGroups) */
+    if (vm->main_activity_obj) {
+        vm_sync_activity_window(vm, vm->main_activity_obj);
     }
 
     art_vm_unlock(vm);

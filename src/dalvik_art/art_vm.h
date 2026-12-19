@@ -324,6 +324,10 @@ int art_vm_load_apk(art_vm_t *vm, const apk_archive_t *apk,
                     const char *native_cache_dir,
                     char *errbuf, size_t errbuf_sz);
 
+/* Load AOSP multi-DEX boot classpath archive (classes.dex, classes2.dex, ...). */
+int art_vm_load_boot_classpath(art_vm_t *vm, const char *jar_path);
+size_t art_vm_boot_class_count(const art_vm_t *vm);
+
 size_t art_vm_dex_count(const art_vm_t *vm);
 size_t art_vm_class_count(const art_vm_t *vm);
 int art_vm_has_class(const art_vm_t *vm, const char *class_name);

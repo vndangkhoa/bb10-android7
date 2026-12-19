@@ -989,11 +989,11 @@ int asurface_ensure_buffer(android_view_t *v, int w, int h) {
     }
     if (!v->surface_initialized) {
         if (canvas_init(&v->surface_buf, w, h) != 0) return -1;
-        canvas_clear(&v->surface_buf, 0xFF000000u);
+        canvas_clear(&v->surface_buf, 0x00000000u);
         v->surface_initialized = 1;
     } else {
         if (canvas_resize(&v->surface_buf, w, h) != 0) return -1;
-        canvas_clear(&v->surface_buf, 0xFF000000u);
+        canvas_clear(&v->surface_buf, 0x00000000u);
     }
     if (v->surface_canvas_ctx) {
         acanvas_rebind_surface(v->surface_canvas_ctx, &v->surface_buf);

@@ -95,11 +95,223 @@ static void paint_extract_state(art_object_t *paint_obj, art_paint_state_t *st) 
     if (art_obj_get_field(paint_obj, "__flags", &v) == 0) st->flags = v.v.i;
 }
 
+typedef struct {
+    int32_t start;
+    int32_t end;
+    int is_replacement;
+    float repl_width;
+    float ascent;
+    float descent;
+    art_paint_state_t pst;
+} art_mt_run_t;
+
+typedef struct {
+    art_mt_run_t *runs;
+    size_t count;
+    size_t cap;
+} art_mt_builder_t;
+
+typedef struct {
+    int32_t len;
+    uint16_t *chars;
+    float *widths;
+    float text_size;
+    float ascent;
+    float descent;
+} art_measured_text_t;
+
+typedef struct {
+    int32_t line_count;
+    int32_t cap;
+    int32_t *offsets;
+    float *widths;
+    float *ascents;
+    float *descents;
+    int32_t *flags;
+} art_lb_result_t;
+
+static void art_paint_metrics(art_vm_t *vm, const art_paint_state_t *st, art_font_metrics_t *fm) {
+    if (!fm) return;
+    if (vm && vm->has_bridge && vm->bridge.paint_get_font_metrics) {
+        vm->bridge.paint_get_font_metrics(vm->bridge.user_data, st, fm);
+        return;
+    }
+    float sz = (st && st->text_size > 0.0f) ? st->text_size : 16.0f;
+    fm->top = -sz * 0.95f;
+    fm->ascent = -sz * 0.80f;
+    fm->descent = sz * 0.22f;
+    fm->bottom = sz * 0.28f;
+    fm->leading = 0.0f;
+}
+
+static size_t append_u16_char_utf8(uint16_t u16, const uint16_t *next_u16, int *consumed_pair, char *out) {
+    *consumed_pair = 0;
+    uint32_t cp = u16;
+    if (u16 >= 0xD800U && u16 <= 0xDBFFU && next_u16 &&
+        *next_u16 >= 0xDC00U && *next_u16 <= 0xDFFFU) {
+        cp = 0x10000U + (((uint32_t)(u16 - 0xD800U) << 10) | (uint32_t)(*next_u16 - 0xDC00U));
+        *consumed_pair = 1;
+    }
+    if (cp < 0x80U) {
+        out[0] = (char)cp;
+        return 1;
+    } else if (cp < 0x800U) {
+        out[0] = (char)(0xC0U | (cp >> 6));
+        out[1] = (char)(0x80U | (cp & 0x3FU));
+        return 2;
+    } else if (cp < 0x10000U) {
+        out[0] = (char)(0xE0U | (cp >> 12));
+        out[1] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+        out[2] = (char)(0x80U | (cp & 0x3FU));
+        return 3;
+    }
+    out[0] = (char)(0xF0U | (cp >> 18));
+    out[1] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+    out[2] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+    out[3] = (char)(0x80U | (cp & 0x3FU));
+    return 4;
+}
+
+static char *mt_encode_raw_u16_to_utf8(const uint16_t *u16, int32_t count, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!u16 || count <= 0) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    char *buf = (char *)malloc((size_t)count * 3U + 2U);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    for (int32_t i = 0; i < count; i++) {
+        int pair = 0;
+        const uint16_t *nxt = (i + 1 < count) ? &u16[i + 1] : NULL;
+        pos += append_u16_char_utf8(u16[i], nxt, &pair, buf + pos);
+        if (pair) i++;
+    }
+    buf[pos] = '\0';
+    if (out_len) *out_len = pos;
+    return buf;
+}
+
+static char *mt_encode_u16_arr_to_utf8(const art_object_t *carr, int32_t start, int32_t end, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!carr || carr->kind != ART_OBJ_ARRAY) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    if (start < 0) start = 0;
+    if (end > carr->array_len) end = carr->array_len;
+    if (end <= start) {
+        char *empty = (char *)malloc(1);
+        if (empty) empty[0] = '\0';
+        return empty;
+    }
+    int32_t count = end - start;
+    char *buf = (char *)malloc((size_t)count * 3U + 2U);
+    if (!buf) return NULL;
+    size_t pos = 0;
+    for (int32_t i = 0; i < count; i++) {
+        uint16_t u0 = (uint16_t)carr->array_data[start + i].v.i;
+        uint16_t u1 = (i + 1 < count) ? (uint16_t)carr->array_data[start + i + 1].v.i : 0;
+        int pair = 0;
+        pos += append_u16_char_utf8(u0, (i + 1 < count) ? &u1 : NULL, &pair, buf + pos);
+        if (pair) i++;
+    }
+    buf[pos] = '\0';
+    if (out_len) *out_len = pos;
+    return buf;
+}
+
+static size_t utf8_byte_off_for_u16(const char *s, int32_t u16_target) {
+    if (!s || u16_target <= 0) return 0;
+    const unsigned char *u = (const unsigned char *)s;
+    size_t i = 0;
+    int32_t u16 = 0;
+    while (u[i] && u16 < u16_target) {
+        unsigned char c = u[i];
+        if (c < 0x80U) { i += 1; u16 += 1; }
+        else if ((c & 0xE0U) == 0xC0U) { i += (u[i + 1] ? 2 : 1); u16 += 1; }
+        else if ((c & 0xF0U) == 0xE0U) { i += ((u[i + 1] && u[i + 2]) ? 3 : 1); u16 += 1; }
+        else if ((c & 0xF8U) == 0xF0U) { i += ((u[i + 1] && u[i + 2] && u[i + 3]) ? 4 : 1); u16 += 2; }
+        else { i += 1; u16 += 1; }
+    }
+    return i;
+}
+
+static const char *art_extract_charseq_text(art_vm_t *vm, art_object_t *obj, char **out_owned) {
+    if (out_owned) *out_owned = NULL;
+    if (!obj) return NULL;
+    const char *s = art_obj_get_string(obj);
+    if (s) return s;
+    if (strcmp(obj->class_desc, "Landroid/graphics/text/MeasuredText;") == 0) {
+        art_value_t fv = art_val_obj(NULL);
+        if (art_obj_get_field(obj, "mChars", &fv) == 0 && fv.kind == ART_VAL_OBJECT && fv.v.l) {
+            char *enc = mt_encode_u16_arr_to_utf8(fv.v.l, 0, fv.v.l->array_len, NULL);
+            if (out_owned) *out_owned = enc;
+            return enc;
+        }
+    }
+    if (vm && !vm->pending_exception) {
+        art_value_t sv = art_val_obj(NULL);
+        if (art_vm_invoke_resolved(vm, obj->class_desc, "toString", "()Ljava/lang/String;",
+                                   obj, NULL, 0, 0, &sv) == 0 &&
+            sv.kind == ART_VAL_OBJECT && sv.v.l) {
+            const char *ts = art_obj_get_string(sv.v.l);
+            if (ts) return ts;
+        }
+    }
+    return NULL;
+}
+
+static int lb_result_push(art_lb_result_t *res, int32_t offset, float width,
+                          float ascent, float descent, int32_t flags) {
+    if (!res) return -1;
+    if (res->line_count >= res->cap) {
+        int32_t ncap = res->cap ? res->cap * 2 : 8;
+        int32_t *no = (int32_t *)realloc(res->offsets, (size_t)ncap * sizeof(int32_t));
+        float *nw = (float *)realloc(res->widths, (size_t)ncap * sizeof(float));
+        float *na = (float *)realloc(res->ascents, (size_t)ncap * sizeof(float));
+        float *nd = (float *)realloc(res->descents, (size_t)ncap * sizeof(float));
+        int32_t *nf = (int32_t *)realloc(res->flags, (size_t)ncap * sizeof(int32_t));
+        if (no) res->offsets = no;
+        if (nw) res->widths = nw;
+        if (na) res->ascents = na;
+        if (nd) res->descents = nd;
+        if (nf) res->flags = nf;
+        if (!no || !nw || !na || !nd || !nf) return -1;
+        res->cap = ncap;
+    }
+    int32_t idx = res->line_count++;
+    res->offsets[idx] = offset;
+    res->widths[idx] = width;
+    res->ascents[idx] = ascent;
+    res->descents[idx] = descent;
+    res->flags[idx] = flags;
+    return 0;
+}
+
 static art_object_t *make_enum_singleton(art_vm_t *vm, const char *cls, const char *name, int ordinal) {
+    if (vm && cls && name) {
+        char key[256];
+        snprintf(key, sizeof(key), "%s->%s", cls, name);
+        for (size_t i = 0; i < vm->static_count; i++) {
+            if (strcmp(vm->statics[i].key, key) == 0 &&
+                vm->statics[i].val.kind == ART_VAL_OBJECT && vm->statics[i].val.v.l) {
+                return vm->statics[i].val.v.l;
+            }
+        }
+    }
     art_object_t *e = art_vm_new_object(vm, cls);
     if (e) {
-        art_obj_set_field(e, "__name", art_val_obj(art_vm_new_string(vm, name)));
+        art_value_t ns = art_val_obj(art_vm_new_string(vm, name));
+        art_obj_set_field(e, "__name", ns);
+        art_obj_set_field(e, "__enumName", ns);
         art_obj_set_field(e, "__ordinal", art_val_int(ordinal));
+        art_obj_set_field(e, "__enumOrdinal", art_val_int(ordinal));
+        if (vm && cls && name) {
+            art_vm_set_static_field(vm, cls, name, art_val_obj(e));
+        }
     }
     return e;
 }
@@ -206,10 +418,12 @@ int art_graphics_get_static_field(art_vm_t *vm, const char *class_desc,
 
     if (strcmp(class_desc, "Landroid/graphics/Bitmap$Config;") == 0) {
         int ord = 0;
-        if (strcmp(field_name, "ARGB_8888") == 0) ord = 0;
+        if (strcmp(field_name, "ALPHA_8") == 0) ord = 0;
         else if (strcmp(field_name, "RGB_565") == 0) ord = 1;
-        else if (strcmp(field_name, "ALPHA_8") == 0) ord = 2;
-        else if (strcmp(field_name, "ARGB_4444") == 0) ord = 3;
+        else if (strcmp(field_name, "ARGB_4444") == 0) ord = 2;
+        else if (strcmp(field_name, "ARGB_8888") == 0) ord = 3;
+        else if (strcmp(field_name, "RGBA_F16") == 0) ord = 4;
+        else if (strcmp(field_name, "HARDWARE") == 0) ord = 5;
         else return 0;
         *out = art_val_obj(make_enum_singleton(vm, class_desc, field_name, ord));
         return 1;
@@ -275,9 +489,808 @@ int art_graphics_get_static_field(art_vm_t *vm, const char *class_desc,
         if (strcmp(field_name, "KEYCODE_ENTER") == 0){ *out = art_val_int(66); return 1; }
         if (strcmp(field_name, "KEYCODE_DEL") == 0)  { *out = art_val_int(67); return 1; }
     }
+    if (strcmp(class_desc, "Landroid/graphics/drawable/GradientDrawable$Orientation;") == 0) {
+        int ord = 0;
+        if (strcmp(field_name, "TOP_BOTTOM") == 0) ord = 0;
+        else if (strcmp(field_name, "TR_BL") == 0) ord = 1;
+        else if (strcmp(field_name, "RIGHT_LEFT") == 0) ord = 2;
+        else if (strcmp(field_name, "BR_TL") == 0) ord = 3;
+        else if (strcmp(field_name, "BOTTOM_TOP") == 0) ord = 4;
+        else if (strcmp(field_name, "BL_TR") == 0) ord = 5;
+        else if (strcmp(field_name, "LEFT_RIGHT") == 0) ord = 6;
+        else if (strcmp(field_name, "TL_BR") == 0) ord = 7;
+        else return 0;
+        *out = art_val_obj(make_enum_singleton(vm, class_desc, field_name, ord));
+        return 1;
+    }
+    if (strcmp(class_desc, "Landroid/graphics/drawable/GradientDrawable;") == 0) {
+        if (strcmp(field_name, "RECTANGLE") == 0 || strcmp(field_name, "LINEAR_GRADIENT") == 0) { *out = art_val_int(0); return 1; }
+        if (strcmp(field_name, "OVAL") == 0 || strcmp(field_name, "RADIAL_GRADIENT") == 0) { *out = art_val_int(1); return 1; }
+        if (strcmp(field_name, "LINE") == 0 || strcmp(field_name, "SWEEP_GRADIENT") == 0) { *out = art_val_int(2); return 1; }
+        if (strcmp(field_name, "RING") == 0) { *out = art_val_int(3); return 1; }
+    }
     if (strcmp(class_desc, "Landroid/view/SurfaceHolder;") == 0) {
         if (strcmp(field_name, "SURFACE_TYPE_NORMAL") == 0)       { *out = art_val_int(0); return 1; }
         if (strcmp(field_name, "SURFACE_TYPE_PUSH_BUFFERS") == 0) { *out = art_val_int(3); return 1; }
+    }
+    return 0;
+}
+
+static float drawable_extract_first_radius(art_object_t *arr) {
+    if (!arr || arr->kind != ART_OBJ_ARRAY || arr->array_len <= 0) return 0.0f;
+    for (int32_t i = 0; i < arr->array_len; i++) {
+        float r = arr->array_data[i].v.f;
+        if (r > 0.0f) return r;
+    }
+    return 0.0f;
+}
+
+static uint32_t drawable_modulate_alpha(uint32_t color, art_object_t *dr) {
+    if (!dr) return color;
+    art_value_t av = art_val_int(255);
+    if (art_obj_get_field(dr, "__alpha", &av) == 0 && av.v.i >= 0 && av.v.i < 255) {
+        uint32_t a = (color >> 24) & 0xFFU;
+        a = (a * (uint32_t)av.v.i) / 255U;
+        color = (a << 24) | (color & 0x00FFFFFFU);
+    }
+    return color;
+}
+
+static int drawable_get_bounds_f(art_object_t *dr, float *l, float *t, float *r, float *b) {
+    *l = 0.0f; *t = 0.0f; *r = 0.0f; *b = 0.0f;
+    if (!dr) return 0;
+    art_value_t rcv = art_val_obj(NULL);
+    if (art_obj_get_field(dr, "__bounds", &rcv) == 0 && rcv.v.l) {
+        rectf_get_f(rcv.v.l, l, t, r, b);
+        return (*r > *l && *b > *t);
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int art_graphics_invoke_drawable(art_vm_t *vm,
+                                                                  const char *class_desc,
+                                                                  const char *method_name,
+                                                                  const char *method_sig,
+                                                                  art_object_t *this_obj,
+                                                                  const art_value_t *args,
+                                                                  int arg_count,
+                                                                  art_value_t *out_ret) {
+    (void)method_sig;
+
+    /* Shapes: Shape, RectShape, OvalShape, RoundRectShape */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/shapes/RoundRectShape;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                float cr = drawable_extract_first_radius(args[0].v.l);
+                art_obj_set_field(this_obj, "__cornerRadius", art_val_float(cr));
+            }
+            art_obj_set_field(this_obj, "__rect", art_val_obj(art_vm_new_object(vm, "Landroid/graphics/RectF;")));
+            return 1;
+        }
+    }
+    if (strcmp(class_desc, "Landroid/graphics/drawable/shapes/OvalShape;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/shapes/RectShape;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/shapes/Shape;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            art_value_t rv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__rect", &rv) != 0 || !rv.v.l) {
+                art_obj_set_field(this_obj, "__rect", art_val_obj(art_vm_new_object(vm, "Landroid/graphics/RectF;")));
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "rect") == 0 && this_obj) {
+            art_value_t rv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__rect", &rv) != 0 || !rv.v.l) {
+                rv = art_val_obj(art_vm_new_object(vm, "Landroid/graphics/RectF;"));
+                art_obj_set_field(this_obj, "__rect", rv);
+            }
+            if (out_ret) *out_ret = rv;
+            return 1;
+        }
+        if (strcmp(method_name, "resize") == 0 && this_obj && arg_count >= 2) {
+            float w = args[0].v.f, h = args[1].v.f;
+            if (w < 0.0f) w = 0.0f;
+            if (h < 0.0f) h = 0.0f;
+            art_obj_set_field(this_obj, "__width", art_val_float(w));
+            art_obj_set_field(this_obj, "__height", art_val_float(h));
+            art_value_t rv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__rect", &rv) != 0 || !rv.v.l) {
+                rv = art_val_obj(art_vm_new_object(vm, "Landroid/graphics/RectF;"));
+                art_obj_set_field(this_obj, "__rect", rv);
+            }
+            if (rv.v.l) {
+                art_obj_set_field(rv.v.l, "left", art_val_float(0.0f));
+                art_obj_set_field(rv.v.l, "top", art_val_float(0.0f));
+                art_obj_set_field(rv.v.l, "right", art_val_float(w));
+                art_obj_set_field(rv.v.l, "bottom", art_val_float(h));
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "getWidth") == 0 && this_obj) {
+            art_value_t v = art_val_float(0.0f);
+            art_obj_get_field(this_obj, "__width", &v);
+            if (out_ret) *out_ret = v;
+            return 1;
+        }
+        if (strcmp(method_name, "getHeight") == 0 && this_obj) {
+            art_value_t v = art_val_float(0.0f);
+            art_obj_get_field(this_obj, "__height", &v);
+            if (out_ret) *out_ret = v;
+            return 1;
+        }
+        if (strcmp(method_name, "onResize") == 0) return 1;
+        if (strcmp(method_name, "clone") == 0 && this_obj) {
+            if (out_ret) *out_ret = art_val_obj(this_obj);
+            return 1;
+        }
+    }
+
+    /* GradientDrawable$Orientation */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/GradientDrawable$Orientation;") == 0) {
+        if (strcmp(method_name, "valueOf") == 0 && arg_count >= 1 && args[0].v.l) {
+            const char *nm = art_obj_get_string(args[0].v.l);
+            art_value_t ev = art_val_obj(NULL);
+            if (nm && art_graphics_get_static_field(vm, class_desc, nm, &ev)) {
+                if (out_ret) *out_ret = ev;
+                return 1;
+            }
+            if (out_ret) *out_ret = art_val_obj(make_enum_singleton(vm, class_desc, nm ? nm : "TOP_BOTTOM", 0));
+            return 1;
+        }
+    }
+
+    if (strcmp(method_name, "draw") == 0 && this_obj && getenv("ART_TRACE_EXC")) {
+        static int s_drw_log = 0;
+        if (s_drw_log < 40) {
+            s_drw_log++;
+            float dl = 0, dt = 0, dr = 0, db = 0;
+            int has_b = drawable_get_bounds_f(this_obj, &dl, &dt, &dr, &db);
+            fprintf(stderr, "[ART_DRAWABLE] draw cls=%s target=%s bounds(%d)=%.0f,%.0f,%.0f,%.0f\n",
+                    this_obj->class_desc, class_desc, has_b, dl, dt, dr, db);
+        }
+    }
+
+    /* ShapeDrawable & PaintDrawable */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/ShapeDrawable;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/PaintDrawable;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            art_object_t *p = art_vm_new_object(vm, "Landroid/graphics/Paint;");
+            if (p) {
+                art_obj_set_field(p, "__color", art_val_int((int32_t)0xFF000000U));
+                art_obj_set_field(p, "__style", art_val_int(ART_PAINT_STYLE_FILL));
+            }
+            if (strcmp(class_desc, "Landroid/graphics/drawable/PaintDrawable;") == 0) {
+                if (arg_count >= 1 && args[0].kind == ART_VAL_INT && p) {
+                    art_obj_set_field(p, "__color", args[0]);
+                }
+            } else if (arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                art_obj_set_field(this_obj, "__shape", args[0]);
+            }
+            art_obj_set_field(this_obj, "__paint", art_val_obj(p));
+            return 1;
+        }
+        if (strcmp(method_name, "getPaint") == 0 && this_obj) {
+            art_value_t pv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__paint", &pv) != 0 || !pv.v.l) {
+                art_object_t *p = art_vm_new_object(vm, "Landroid/graphics/Paint;");
+                if (p) {
+                    art_obj_set_field(p, "__color", art_val_int((int32_t)0xFF000000U));
+                    art_obj_set_field(p, "__style", art_val_int(ART_PAINT_STYLE_FILL));
+                }
+                pv = art_val_obj(p);
+                art_obj_set_field(this_obj, "__paint", pv);
+            }
+            if (out_ret) *out_ret = pv;
+            return 1;
+        }
+        if (strcmp(method_name, "setShape") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__shape", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "getShape") == 0 && this_obj) {
+            art_value_t sv = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__shape", &sv);
+            if (out_ret) *out_ret = sv;
+            return 1;
+        }
+        if (strcmp(method_name, "setIntrinsicWidth") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__intrinsicW", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "setIntrinsicHeight") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__intrinsicH", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "setCornerRadius") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__cornerRadius", art_val_float(args[0].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "setCornerRadii") == 0 && this_obj && arg_count >= 1) {
+            float cr = (args[0].kind == ART_VAL_OBJECT) ? drawable_extract_first_radius(args[0].v.l) : 0.0f;
+            art_obj_set_field(this_obj, "__cornerRadius", art_val_float(cr));
+            return 1;
+        }
+        if (strcmp(method_name, "setPadding") == 0 && this_obj) {
+            art_object_t *rc = art_vm_new_object(vm, "Landroid/graphics/Rect;");
+            if (rc && arg_count >= 4) {
+                art_obj_set_field(rc, "left", args[0]);
+                art_obj_set_field(rc, "top", args[1]);
+                art_obj_set_field(rc, "right", args[2]);
+                art_obj_set_field(rc, "bottom", args[3]);
+                art_obj_set_field(this_obj, "__padding", art_val_obj(rc));
+            } else if (arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                art_obj_set_field(this_obj, "__padding", args[0]);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "draw") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
+            void *cnv = args[0].v.l->native_peer;
+            float l, t, r, b;
+            if (cnv && vm->has_bridge && drawable_get_bounds_f(this_obj, &l, &t, &r, &b)) {
+                art_value_t pv = art_val_obj(NULL), sv = art_val_obj(NULL), crv = art_val_float(0.0f);
+                art_obj_get_field(this_obj, "__paint", &pv);
+                art_obj_get_field(this_obj, "__shape", &sv);
+                art_obj_get_field(this_obj, "__cornerRadius", &crv);
+                art_paint_state_t pst;
+                paint_extract_state(pv.v.l, &pst);
+                pst.color = drawable_modulate_alpha(pst.color, this_obj);
+                if (sv.v.l && art_obj_is_instance_of(vm, sv.v.l, "Landroid/graphics/drawable/shapes/OvalShape;")) {
+                    if (vm->bridge.canvas_draw_oval) {
+                        vm->bridge.canvas_draw_oval(vm->bridge.user_data, cnv, l, t, r, b, &pst);
+                    }
+                } else {
+                    float cr = crv.v.f;
+                    if (cr <= 0.0f && sv.v.l) {
+                        art_value_t scr = art_val_float(0.0f);
+                        if (art_obj_get_field(sv.v.l, "__cornerRadius", &scr) == 0) cr = scr.v.f;
+                    }
+                    if (cr > 0.5f && vm->bridge.canvas_draw_round_rect) {
+                        vm->bridge.canvas_draw_round_rect(vm->bridge.user_data, cnv, l, t, r, b, cr, cr, &pst);
+                    } else if (vm->bridge.canvas_draw_rect) {
+                        vm->bridge.canvas_draw_rect(vm->bridge.user_data, cnv, l, t, r, b, &pst);
+                    }
+                }
+            }
+            return 1;
+        }
+    }
+
+    /* ColorDrawable */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/ColorDrawable;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            int32_t col = (arg_count >= 1) ? args[0].v.i : 0;
+            art_obj_set_field(this_obj, "__color", art_val_int(col));
+            return 1;
+        }
+        if (strcmp(method_name, "setColor") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__color", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "getColor") == 0 && this_obj) {
+            art_value_t cv = art_val_int(0);
+            art_obj_get_field(this_obj, "__color", &cv);
+            if (out_ret) *out_ret = cv;
+            return 1;
+        }
+        if (strcmp(method_name, "draw") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
+            void *cnv = args[0].v.l->native_peer;
+            float l, t, r, b;
+            if (cnv && vm->has_bridge && vm->bridge.canvas_draw_rect &&
+                drawable_get_bounds_f(this_obj, &l, &t, &r, &b)) {
+                art_value_t cv = art_val_int(0);
+                art_obj_get_field(this_obj, "__color", &cv);
+                uint32_t col = drawable_modulate_alpha((uint32_t)cv.v.i, this_obj);
+                if ((col >> 24) != 0U) {
+                    art_paint_state_t pst;
+                    paint_extract_state(NULL, &pst);
+                    pst.color = col;
+                    pst.style = ART_PAINT_STYLE_FILL;
+                    vm->bridge.canvas_draw_rect(vm->bridge.user_data, cnv, l, t, r, b, &pst);
+                }
+            }
+            return 1;
+        }
+    }
+
+    /* GradientDrawable */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/GradientDrawable;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (arg_count >= 2 && args[1].kind == ART_VAL_OBJECT && args[1].v.l &&
+                args[1].v.l->kind == ART_OBJ_ARRAY && args[1].v.l->array_len > 0) {
+                art_obj_set_field(this_obj, "__color", args[1].v.l->array_data[0]);
+                art_obj_set_field(this_obj, "__hasColor", art_val_int(1));
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "setColor") == 0 && this_obj && arg_count >= 1) {
+            if (args[0].kind == ART_VAL_INT) {
+                art_obj_set_field(this_obj, "__color", args[0]);
+                art_obj_set_field(this_obj, "__hasColor", art_val_int(1));
+            } else if (args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                art_value_t dc = art_val_int(0);
+                if (art_obj_get_field(args[0].v.l, "__defaultColor", &dc) == 0) {
+                    art_obj_set_field(this_obj, "__color", dc);
+                    art_obj_set_field(this_obj, "__hasColor", art_val_int(1));
+                }
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "setColors") == 0 && this_obj && arg_count >= 1 &&
+            args[0].kind == ART_VAL_OBJECT && args[0].v.l &&
+            args[0].v.l->kind == ART_OBJ_ARRAY && args[0].v.l->array_len > 0) {
+            art_obj_set_field(this_obj, "__color", args[0].v.l->array_data[0]);
+            art_obj_set_field(this_obj, "__hasColor", art_val_int(1));
+            return 1;
+        }
+        if (strcmp(method_name, "setCornerRadius") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__cornerRadius", art_val_float(args[0].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "setCornerRadii") == 0 && this_obj && arg_count >= 1) {
+            float cr = (args[0].kind == ART_VAL_OBJECT) ? drawable_extract_first_radius(args[0].v.l) : 0.0f;
+            art_obj_set_field(this_obj, "__cornerRadius", art_val_float(cr));
+            return 1;
+        }
+        if (strcmp(method_name, "setStroke") == 0 && this_obj && arg_count >= 2) {
+            art_obj_set_field(this_obj, "__strokeWidth", args[0]);
+            if (args[1].kind == ART_VAL_INT) {
+                art_obj_set_field(this_obj, "__strokeColor", args[1]);
+            } else if (args[1].kind == ART_VAL_OBJECT && args[1].v.l) {
+                art_value_t dc = art_val_int(0);
+                if (art_obj_get_field(args[1].v.l, "__defaultColor", &dc) == 0) {
+                    art_obj_set_field(this_obj, "__strokeColor", dc);
+                }
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "setShape") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__gdShape", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "setSize") == 0 && this_obj && arg_count >= 2) {
+            art_obj_set_field(this_obj, "__intrinsicW", args[0]);
+            art_obj_set_field(this_obj, "__intrinsicH", args[1]);
+            return 1;
+        }
+        if (strcmp(method_name, "setPadding") == 0 && this_obj && arg_count >= 4) {
+            art_object_t *rc = art_vm_new_object(vm, "Landroid/graphics/Rect;");
+            if (rc) {
+                art_obj_set_field(rc, "left", args[0]);
+                art_obj_set_field(rc, "top", args[1]);
+                art_obj_set_field(rc, "right", args[2]);
+                art_obj_set_field(rc, "bottom", args[3]);
+                art_obj_set_field(this_obj, "__padding", art_val_obj(rc));
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "setGradientType") == 0 ||
+            strcmp(method_name, "setOrientation") == 0 ||
+            strcmp(method_name, "setUseLevel") == 0 ||
+            strcmp(method_name, "setGradientRadius") == 0) {
+            return 1;
+        }
+        if (strcmp(method_name, "draw") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
+            void *cnv = args[0].v.l->native_peer;
+            float l, t, r, b;
+            if (cnv && vm->has_bridge && drawable_get_bounds_f(this_obj, &l, &t, &r, &b)) {
+                art_value_t cv = art_val_int(0), hcv = art_val_int(0), shv = art_val_int(0);
+                art_value_t crv = art_val_float(0.0f), swv = art_val_int(0), scv = art_val_int(0);
+                art_obj_get_field(this_obj, "__color", &cv);
+                art_obj_get_field(this_obj, "__hasColor", &hcv);
+                art_obj_get_field(this_obj, "__gdShape", &shv);
+                art_obj_get_field(this_obj, "__cornerRadius", &crv);
+                art_obj_get_field(this_obj, "__strokeWidth", &swv);
+                art_obj_get_field(this_obj, "__strokeColor", &scv);
+                uint32_t col = drawable_modulate_alpha((uint32_t)cv.v.i, this_obj);
+                if (hcv.v.i && (col >> 24) != 0U) {
+                    art_paint_state_t pst;
+                    paint_extract_state(NULL, &pst);
+                    pst.color = col;
+                    pst.style = ART_PAINT_STYLE_FILL;
+                    if (shv.v.i == 1 && vm->bridge.canvas_draw_oval) {
+                        vm->bridge.canvas_draw_oval(vm->bridge.user_data, cnv, l, t, r, b, &pst);
+                    } else if (crv.v.f > 0.5f && vm->bridge.canvas_draw_round_rect) {
+                        vm->bridge.canvas_draw_round_rect(vm->bridge.user_data, cnv, l, t, r, b, crv.v.f, crv.v.f, &pst);
+                    } else if (vm->bridge.canvas_draw_rect) {
+                        vm->bridge.canvas_draw_rect(vm->bridge.user_data, cnv, l, t, r, b, &pst);
+                    }
+                }
+                uint32_t scol = drawable_modulate_alpha((uint32_t)scv.v.i, this_obj);
+                if (swv.v.i > 0 && (scol >> 24) != 0U) {
+                    art_paint_state_t pst;
+                    paint_extract_state(NULL, &pst);
+                    pst.color = scol;
+                    pst.style = ART_PAINT_STYLE_STROKE;
+                    pst.stroke_width = (float)swv.v.i;
+                    if (shv.v.i == 1 && vm->bridge.canvas_draw_oval) {
+                        vm->bridge.canvas_draw_oval(vm->bridge.user_data, cnv, l, t, r, b, &pst);
+                    } else if (crv.v.f > 0.5f && vm->bridge.canvas_draw_round_rect) {
+                        vm->bridge.canvas_draw_round_rect(vm->bridge.user_data, cnv, l, t, r, b, crv.v.f, crv.v.f, &pst);
+                    } else if (vm->bridge.canvas_draw_rect) {
+                        vm->bridge.canvas_draw_rect(vm->bridge.user_data, cnv, l, t, r, b, &pst);
+                    }
+                }
+            }
+            return 1;
+        }
+    }
+
+    /* BitmapDrawable & NinePatchDrawable */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/BitmapDrawable;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/NinePatchDrawable;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (arg_count == 1) art_obj_set_field(this_obj, "__bitmap", args[0]);
+            else if (arg_count >= 2) art_obj_set_field(this_obj, "__bitmap", args[1]);
+            if (arg_count >= 4 && args[3].kind == ART_VAL_OBJECT && args[3].v.l) {
+                art_obj_set_field(this_obj, "__padding", args[3]);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "getBitmap") == 0 && this_obj) {
+            art_value_t bv = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__bitmap", &bv);
+            if (out_ret) *out_ret = bv;
+            return 1;
+        }
+        if (strcmp(method_name, "draw") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
+            art_value_t bv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__bitmap", &bv) == 0 && bv.v.l && bv.v.l->native_peer &&
+                args[0].v.l->native_peer && vm->has_bridge && vm->bridge.canvas_draw_bitmap) {
+                float dl = 0, dt = 0, dr = 48, db = 48;
+                if (!drawable_get_bounds_f(this_obj, &dl, &dt, &dr, &db)) {
+                    art_value_t wv = art_val_int(48), hv = art_val_int(48);
+                    art_obj_get_field(bv.v.l, "__width", &wv);
+                    art_obj_get_field(bv.v.l, "__height", &hv);
+                    dr = (float)(wv.v.i > 0 ? wv.v.i : 48);
+                    db = (float)(hv.v.i > 0 ? hv.v.i : 48);
+                }
+                art_paint_state_t pst;
+                paint_extract_state(NULL, &pst);
+                pst.color = drawable_modulate_alpha(pst.color, this_obj);
+                vm->bridge.canvas_draw_bitmap(vm->bridge.user_data, args[0].v.l->native_peer,
+                                              bv.v.l->native_peer, 0, 0, 0, 0, 0,
+                                              dl, dt, dr, db, &pst);
+            }
+            return 1;
+        }
+    }
+
+    /* LayerDrawable, RippleDrawable, InsetDrawable, StateListDrawable, DrawableContainer, ClipDrawable, ScaleDrawable */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/LayerDrawable;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/RippleDrawable;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (strcmp(class_desc, "Landroid/graphics/drawable/RippleDrawable;") == 0) {
+                if (arg_count >= 2 && args[1].kind == ART_VAL_OBJECT && args[1].v.l) {
+                    art_obj_set_field(this_obj, "__drawable", args[1]);
+                }
+            } else if (arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                art_obj_set_field(this_obj, "__layers", args[0]);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "getDrawable") == 0 && this_obj && arg_count >= 1) {
+            art_value_t lv = art_val_obj(NULL);
+            art_object_t *res = NULL;
+            if (art_obj_get_field(this_obj, "__layers", &lv) == 0 && lv.v.l &&
+                lv.v.l->kind == ART_OBJ_ARRAY && args[0].v.i >= 0 && args[0].v.i < lv.v.l->array_len) {
+                res = lv.v.l->array_data[args[0].v.i].v.l;
+            }
+            if (out_ret) *out_ret = art_val_obj(res);
+            return 1;
+        }
+        if (strcmp(method_name, "findDrawableByLayerId") == 0 && this_obj) {
+            art_value_t lv = art_val_obj(NULL);
+            art_object_t *res = NULL;
+            if (art_obj_get_field(this_obj, "__layers", &lv) == 0 && lv.v.l &&
+                lv.v.l->kind == ART_OBJ_ARRAY && lv.v.l->array_len > 0) {
+                res = lv.v.l->array_data[0].v.l;
+            }
+            if (out_ret) *out_ret = art_val_obj(res);
+            return 1;
+        }
+        if (strcmp(method_name, "setId") == 0 || strcmp(method_name, "setLayerInset") == 0) return 1;
+        if (strcmp(method_name, "draw") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
+            art_value_t bv = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__bounds", &bv);
+            art_value_t dv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__drawable", &dv) == 0 && dv.v.l) {
+                art_value_t dummy = art_val_void();
+                if (bv.v.l) art_obj_set_field(dv.v.l, "__bounds", bv);
+                (void)art_vm_invoke_resolved(vm, dv.v.l->class_desc, "draw", "(Landroid/graphics/Canvas;)V",
+                                             dv.v.l, args, 1, 0, &dummy);
+                return 1;
+            }
+            art_value_t lv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__layers", &lv) == 0 && lv.v.l && lv.v.l->kind == ART_OBJ_ARRAY) {
+                for (int32_t i = 0; i < lv.v.l->array_len; i++) {
+                    art_object_t *ld = lv.v.l->array_data[i].v.l;
+                    if (ld) {
+                        art_value_t dummy = art_val_void();
+                        if (bv.v.l) art_obj_set_field(ld, "__bounds", bv);
+                        (void)art_vm_invoke_resolved(vm, ld->class_desc, "draw", "(Landroid/graphics/Canvas;)V",
+                                                     ld, args, 1, 0, &dummy);
+                    }
+                }
+            }
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Landroid/graphics/drawable/InsetDrawable;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/StateListDrawable;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/DrawableContainer;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/ClipDrawable;") == 0 ||
+        strcmp(class_desc, "Landroid/graphics/drawable/ScaleDrawable;") == 0) {
+        if (strcmp(method_name, "<init>") == 0 && this_obj) {
+            if (arg_count >= 1 && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                art_obj_set_field(this_obj, "__drawable", args[0]);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "addState") == 0 && this_obj && arg_count >= 2) {
+            art_value_t cur = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__drawable", &cur) != 0 || !cur.v.l) {
+                art_obj_set_field(this_obj, "__drawable", args[1]);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "setDrawable") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__drawable", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "getDrawable") == 0 && this_obj) {
+            art_value_t dv = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__drawable", &dv);
+            if (out_ret) *out_ret = dv;
+            return 1;
+        }
+        if (strcmp(method_name, "draw") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
+            art_value_t dv = art_val_obj(NULL), bv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__drawable", &dv) == 0 && dv.v.l) {
+                if (art_obj_get_field(this_obj, "__bounds", &bv) == 0 && bv.v.l) {
+                    art_obj_set_field(dv.v.l, "__bounds", bv);
+                }
+                art_value_t dummy = art_val_void();
+                (void)art_vm_invoke_resolved(vm, dv.v.l->class_desc, "draw", "(Landroid/graphics/Canvas;)V",
+                                             dv.v.l, args, 1, 0, &dummy);
+            }
+            return 1;
+        }
+    }
+
+    /* Base Drawable (fallback for all Drawable subclasses) */
+    if (strcmp(class_desc, "Landroid/graphics/drawable/Drawable;") == 0) {
+        if (strcmp(method_name, "<init>") == 0) return 1;
+        if (strcmp(method_name, "setBounds") == 0 && this_obj) {
+            art_object_t *rc = NULL;
+            if (arg_count >= 4) {
+                rc = art_vm_new_object(vm, "Landroid/graphics/Rect;");
+                if (rc) {
+                    art_obj_set_field(rc, "left", args[0]);
+                    art_obj_set_field(rc, "top", args[1]);
+                    art_obj_set_field(rc, "right", args[2]);
+                    art_obj_set_field(rc, "bottom", args[3]);
+                }
+            } else if (arg_count >= 1 && args[0].v.l) {
+                int l, t, r, b;
+                rect_get_i(args[0].v.l, &l, &t, &r, &b);
+                rc = art_vm_new_object(vm, "Landroid/graphics/Rect;");
+                if (rc) {
+                    art_obj_set_field(rc, "left", art_val_int(l));
+                    art_obj_set_field(rc, "top", art_val_int(t));
+                    art_obj_set_field(rc, "right", art_val_int(r));
+                    art_obj_set_field(rc, "bottom", art_val_int(b));
+                }
+            }
+            if (rc) {
+                art_obj_set_field(this_obj, "__bounds", art_val_obj(rc));
+                if (art_vm_find_dex_method(vm, this_obj->class_desc, "onBoundsChange",
+                                           "(Landroid/graphics/Rect;)V", 1) != NULL) {
+                    art_value_t ba = art_val_obj(rc);
+                    art_value_t dummy = art_val_void();
+                    (void)art_vm_invoke_resolved(vm, this_obj->class_desc, "onBoundsChange",
+                                                 "(Landroid/graphics/Rect;)V",
+                                                 this_obj, &ba, 1, 0, &dummy);
+                }
+            }
+            return 1;
+        }
+        if ((strcmp(method_name, "getBounds") == 0 ||
+             strcmp(method_name, "getDirtyBounds") == 0 ||
+             strcmp(method_name, "copyBounds") == 0) && this_obj) {
+            art_value_t rv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__bounds", &rv) != 0 || !rv.v.l) {
+                rv = art_val_obj(art_vm_new_object(vm, "Landroid/graphics/Rect;"));
+                art_obj_set_field(this_obj, "__bounds", rv);
+            }
+            if (strcmp(method_name, "copyBounds") == 0 && arg_count >= 1 && args[0].v.l) {
+                int l, t, r, b;
+                rect_get_i(rv.v.l, &l, &t, &r, &b);
+                art_obj_set_field(args[0].v.l, "left", art_val_int(l));
+                art_obj_set_field(args[0].v.l, "top", art_val_int(t));
+                art_obj_set_field(args[0].v.l, "right", art_val_int(r));
+                art_obj_set_field(args[0].v.l, "bottom", art_val_int(b));
+                return 1;
+            }
+            if (out_ret) *out_ret = rv;
+            return 1;
+        }
+        if (strcmp(method_name, "setAlpha") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__alpha", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "getAlpha") == 0 && this_obj) {
+            art_value_t av = art_val_int(255);
+            art_obj_get_field(this_obj, "__alpha", &av);
+            if (out_ret) *out_ret = av;
+            return 1;
+        }
+        if (strcmp(method_name, "setColorFilter") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__colorFilter", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "clearColorFilter") == 0 && this_obj) {
+            art_obj_set_field(this_obj, "__colorFilter", art_val_obj(NULL));
+            return 1;
+        }
+        if (strcmp(method_name, "getColorFilter") == 0 && this_obj) {
+            art_value_t cf = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__colorFilter", &cf);
+            if (out_ret) *out_ret = cf;
+            return 1;
+        }
+        if (strcmp(method_name, "setCallback") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__callback", args[0]);
+            return 1;
+        }
+        if (strcmp(method_name, "getCallback") == 0 && this_obj) {
+            art_value_t cb = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__callback", &cb);
+            if (out_ret) *out_ret = cb;
+            return 1;
+        }
+        if (strcmp(method_name, "invalidateSelf") == 0 && this_obj) {
+            art_value_t cb = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__callback", &cb) == 0 && cb.v.l) {
+                art_value_t da = art_val_obj(this_obj);
+                art_value_t dummy = art_val_void();
+                (void)art_vm_invoke_resolved(vm, cb.v.l->class_desc, "invalidateDrawable",
+                                             "(Landroid/graphics/drawable/Drawable;)V",
+                                             cb.v.l, &da, 1, 0, &dummy);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "scheduleSelf") == 0 && this_obj && arg_count >= 2) {
+            if (args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                int64_t delay = args[1].v.j - art_vm_now_ms();
+                art_vm_post_message(vm, NULL, args[0].v.l, NULL, 0, delay > 0 ? delay : 0);
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "unscheduleSelf") == 0) return 1;
+        if (strcmp(method_name, "mutate") == 0 || strcmp(method_name, "getCurrent") == 0) {
+            if (out_ret) *out_ret = art_val_obj(this_obj);
+            return 1;
+        }
+        if ((strcmp(method_name, "getIntrinsicWidth") == 0 ||
+             strcmp(method_name, "getIntrinsicHeight") == 0) && this_obj) {
+            int is_w = (strcmp(method_name, "getIntrinsicWidth") == 0);
+            art_value_t iv = art_val_int(-1);
+            if (art_obj_get_field(this_obj, is_w ? "__intrinsicW" : "__intrinsicH", &iv) == 0) {
+                if (out_ret) *out_ret = iv;
+                return 1;
+            }
+            art_value_t bv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__bitmap", &bv) == 0 && bv.v.l) {
+                art_value_t dv = art_val_int(48);
+                art_obj_get_field(bv.v.l, is_w ? "__width" : "__height", &dv);
+                if (out_ret) *out_ret = dv;
+                return 1;
+            }
+            if (out_ret) *out_ret = art_val_int(-1);
+            return 1;
+        }
+        if (strcmp(method_name, "getMinimumWidth") == 0 || strcmp(method_name, "getMinimumHeight") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "getPadding") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
+            art_value_t pv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__padding", &pv) == 0 && pv.v.l) {
+                int l, t, r, b;
+                rect_get_i(pv.v.l, &l, &t, &r, &b);
+                art_obj_set_field(args[0].v.l, "left", art_val_int(l));
+                art_obj_set_field(args[0].v.l, "top", art_val_int(t));
+                art_obj_set_field(args[0].v.l, "right", art_val_int(r));
+                art_obj_set_field(args[0].v.l, "bottom", art_val_int(b));
+                if (out_ret) *out_ret = art_val_int((l | t | r | b) != 0 ? 1 : 0);
+                return 1;
+            }
+            art_obj_set_field(args[0].v.l, "left", art_val_int(0));
+            art_obj_set_field(args[0].v.l, "top", art_val_int(0));
+            art_obj_set_field(args[0].v.l, "right", art_val_int(0));
+            art_obj_set_field(args[0].v.l, "bottom", art_val_int(0));
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "getState") == 0 && this_obj) {
+            art_value_t sv = art_val_obj(NULL);
+            if (art_obj_get_field(this_obj, "__state", &sv) != 0 || !sv.v.l) {
+                sv = art_val_obj(art_vm_new_array(vm, "[I", 0));
+                art_obj_set_field(this_obj, "__state", sv);
+            }
+            if (out_ret) *out_ret = sv;
+            return 1;
+        }
+        if (strcmp(method_name, "setState") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__state", args[0]);
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "setLevel") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__level", args[0]);
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "getLevel") == 0 && this_obj) {
+            art_value_t lv = art_val_int(0);
+            art_obj_get_field(this_obj, "__level", &lv);
+            if (out_ret) *out_ret = lv;
+            return 1;
+        }
+        if (strcmp(method_name, "isVisible") == 0) {
+            if (out_ret) *out_ret = art_val_int(1);
+            return 1;
+        }
+        if (strcmp(method_name, "getOpacity") == 0) {
+            if (out_ret) *out_ret = art_val_int(-3); /* PixelFormat.TRANSLUCENT */
+            return 1;
+        }
+        if (strcmp(method_name, "resolveOpacity") == 0 && arg_count >= 2) {
+            int32_t op = (args[0].v.i == args[1].v.i) ? args[0].v.i : -3;
+            if (out_ret) *out_ret = art_val_int(op);
+            return 1;
+        }
+        if (strcmp(method_name, "isStateful") == 0 ||
+            strcmp(method_name, "setVisible") == 0 ||
+            strcmp(method_name, "canApplyTheme") == 0 ||
+            strcmp(method_name, "isAutoMirrored") == 0 ||
+            strcmp(method_name, "isFilterBitmap") == 0 ||
+            strcmp(method_name, "isProjected") == 0 ||
+            strcmp(method_name, "hasFocusStateSpecified") == 0 ||
+            strcmp(method_name, "onStateChange") == 0 ||
+            strcmp(method_name, "onLevelChange") == 0 ||
+            strcmp(method_name, "onLayoutDirectionChanged") == 0 ||
+            strcmp(method_name, "getChangingConfigurations") == 0 ||
+            strcmp(method_name, "getLayoutDirection") == 0) {
+            if (out_ret) *out_ret = art_val_int(0);
+            return 1;
+        }
+        if (strcmp(method_name, "getConstantState") == 0 ||
+            strcmp(method_name, "getTransparentRegion") == 0) {
+            if (out_ret) *out_ret = art_val_obj(NULL);
+            return 1;
+        }
+        if (strcmp(method_name, "setTint") == 0 ||
+            strcmp(method_name, "setTintList") == 0 ||
+            strcmp(method_name, "setTintMode") == 0 ||
+            strcmp(method_name, "setTintBlendMode") == 0 ||
+            strcmp(method_name, "setAutoMirrored") == 0 ||
+            strcmp(method_name, "setFilterBitmap") == 0 ||
+            strcmp(method_name, "setDither") == 0 ||
+            strcmp(method_name, "setHotspot") == 0 ||
+            strcmp(method_name, "setHotspotBounds") == 0 ||
+            strcmp(method_name, "getHotspotBounds") == 0 ||
+            strcmp(method_name, "setChangingConfigurations") == 0 ||
+            strcmp(method_name, "setLayoutDirection") == 0 ||
+            strcmp(method_name, "jumpToCurrentState") == 0 ||
+            strcmp(method_name, "applyTheme") == 0 ||
+            strcmp(method_name, "getOutline") == 0 ||
+            strcmp(method_name, "onBoundsChange") == 0 ||
+            strcmp(method_name, "inflate") == 0 ||
+            strcmp(method_name, "draw") == 0) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -446,6 +1459,21 @@ int art_graphics_invoke(art_vm_t *vm,
             art_obj_set_field(this_obj, "__style", art_val_int(st.style));
             art_obj_set_field(this_obj, "__align", art_val_int(st.text_align));
             art_obj_set_field(this_obj, "__flags", art_val_int(st.flags));
+            const char *cp_fields[] = {
+                "__typeface", "__letterSpacing", "__wordSpacing",
+                "__textScaleX", "__textSkewX", "__startHyphenEdit", "__endHyphenEdit",
+                "bgColor", "baselineShift", "linkColor", "density"
+            };
+            for (size_t fi = 0; fi < sizeof(cp_fields) / sizeof(cp_fields[0]); fi++) {
+                art_value_t fv;
+                if (art_obj_get_field(args[0].v.l, cp_fields[fi], &fv) == 0) {
+                    art_obj_set_field(this_obj, cp_fields[fi], fv);
+                }
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "getNativeInstance") == 0 && this_obj) {
+            if (out_ret) *out_ret = art_val_long((int64_t)(uintptr_t)this_obj);
             return 1;
         }
         if (strcmp(method_name, "setColor") == 0 && this_obj && arg_count >= 1) {
@@ -726,6 +1754,234 @@ int art_graphics_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_int(n);
             return 1;
         }
+        if (strcmp(method_name, "getTypeface") == 0 && this_obj) {
+            art_value_t tf = art_val_obj(NULL);
+            art_obj_get_field(this_obj, "__typeface", &tf);
+            if (out_ret) *out_ret = tf;
+            return 1;
+        }
+        if (strcmp(method_name, "getFlags") == 0 && this_obj) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            if (out_ret) *out_ret = art_val_int(st.flags);
+            return 1;
+        }
+        if (strcmp(method_name, "setFlags") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__flags", art_val_int(args[0].v.i));
+            return 1;
+        }
+        if (strcmp(method_name, "isAntiAlias") == 0 && this_obj) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            if (out_ret) *out_ret = art_val_int((st.flags & ART_PAINT_FLAG_AA) ? 1 : 0);
+            return 1;
+        }
+        if (strcmp(method_name, "isFakeBoldText") == 0 && this_obj) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            if (out_ret) *out_ret = art_val_int((st.flags & ART_PAINT_FLAG_FAKE_BOLD) ? 1 : 0);
+            return 1;
+        }
+        if (strcmp(method_name, "isUnderlineText") == 0 && this_obj) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            if (out_ret) *out_ret = art_val_int((st.flags & ART_PAINT_FLAG_UNDERLINE) ? 1 : 0);
+            return 1;
+        }
+        if (strcmp(method_name, "isStrikeThruText") == 0 && this_obj) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            if (out_ret) *out_ret = art_val_int((st.flags & ART_PAINT_FLAG_STRIKE_THRU) ? 1 : 0);
+            return 1;
+        }
+        if (strcmp(method_name, "setStrikeThruText") == 0 && this_obj && arg_count >= 1) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            if (args[0].v.i) st.flags |= ART_PAINT_FLAG_STRIKE_THRU; else st.flags &= ~ART_PAINT_FLAG_STRIKE_THRU;
+            art_obj_set_field(this_obj, "__flags", art_val_int(st.flags));
+            return 1;
+        }
+        if (strcmp(method_name, "getStartHyphenEdit") == 0 && this_obj) {
+            art_value_t hv = art_val_int(0);
+            art_obj_get_field(this_obj, "__startHyphenEdit", &hv);
+            if (out_ret) *out_ret = hv;
+            return 1;
+        }
+        if (strcmp(method_name, "setStartHyphenEdit") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__startHyphenEdit", art_val_int(args[0].v.i));
+            return 1;
+        }
+        if (strcmp(method_name, "getEndHyphenEdit") == 0 && this_obj) {
+            art_value_t hv = art_val_int(0);
+            art_obj_get_field(this_obj, "__endHyphenEdit", &hv);
+            if (out_ret) *out_ret = hv;
+            return 1;
+        }
+        if (strcmp(method_name, "setEndHyphenEdit") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__endHyphenEdit", art_val_int(args[0].v.i));
+            return 1;
+        }
+        if (strcmp(method_name, "getLetterSpacing") == 0 && this_obj) {
+            art_value_t lv = art_val_float(0.0f);
+            art_obj_get_field(this_obj, "__letterSpacing", &lv);
+            if (out_ret) *out_ret = lv;
+            return 1;
+        }
+        if (strcmp(method_name, "setLetterSpacing") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__letterSpacing", art_val_float(args[0].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "getWordSpacing") == 0 && this_obj) {
+            art_value_t wv = art_val_float(0.0f);
+            art_obj_get_field(this_obj, "__wordSpacing", &wv);
+            if (out_ret) *out_ret = wv;
+            return 1;
+        }
+        if (strcmp(method_name, "setWordSpacing") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__wordSpacing", art_val_float(args[0].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "getTextScaleX") == 0 && this_obj) {
+            art_value_t sv = art_val_float(1.0f);
+            art_obj_get_field(this_obj, "__textScaleX", &sv);
+            if (out_ret) *out_ret = sv;
+            return 1;
+        }
+        if (strcmp(method_name, "setTextScaleX") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__textScaleX", art_val_float(args[0].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "getTextSkewX") == 0 && this_obj) {
+            art_value_t kv = art_val_float(0.0f);
+            art_obj_get_field(this_obj, "__textSkewX", &kv);
+            if (out_ret) *out_ret = kv;
+            return 1;
+        }
+        if (strcmp(method_name, "setTextSkewX") == 0 && this_obj && arg_count >= 1) {
+            art_obj_set_field(this_obj, "__textSkewX", art_val_float(args[0].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "getFontFeatureSettings") == 0) {
+            if (out_ret) *out_ret = art_val_obj(NULL);
+            return 1;
+        }
+        if (strcmp(method_name, "setFontFeatureSettings") == 0) {
+            return 1;
+        }
+        if (strcmp(method_name, "getFontSpacing") == 0) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            art_font_metrics_t fm;
+            art_paint_metrics(vm, &st, &fm);
+            if (out_ret) *out_ret = art_val_float(fm.descent - fm.ascent + fm.leading);
+            return 1;
+        }
+        if (strcmp(method_name, "getRunAdvance") == 0 && arg_count >= 7) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            int32_t start = args[1].v.i;
+            int32_t end = args[2].v.i;
+            int32_t off = args[6].v.i;
+            if (start < 0) start = 0;
+            if (end < start) end = start;
+            if (off < start) off = start;
+            if (off > end) off = end;
+            float w = 0.0f;
+            if (off > start && args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                if (args[0].v.l->kind == ART_OBJ_ARRAY) {
+                    size_t ulen = 0;
+                    char *utf8 = mt_encode_u16_arr_to_utf8(args[0].v.l, start, off, &ulen);
+                    if (utf8 && ulen > 0 && vm->has_bridge && vm->bridge.paint_measure_text) {
+                        w = vm->bridge.paint_measure_text(vm->bridge.user_data, &st, utf8, ulen);
+                    } else {
+                        w = (float)(off - start) * st.text_size * 0.55f;
+                    }
+                    free(utf8);
+                } else {
+                    char *owned = NULL;
+                    const char *s = art_extract_charseq_text(vm, args[0].v.l, &owned);
+                    if (s) {
+                        size_t b0 = utf8_byte_off_for_u16(s, start);
+                        size_t b1 = utf8_byte_off_for_u16(s, off);
+                        if (b1 > b0) {
+                            if (vm->has_bridge && vm->bridge.paint_measure_text) {
+                                w = vm->bridge.paint_measure_text(vm->bridge.user_data, &st, s + b0, b1 - b0);
+                            } else {
+                                w = (float)(off - start) * st.text_size * 0.55f;
+                            }
+                        }
+                    }
+                    free(owned);
+                }
+            }
+            if (out_ret) *out_ret = art_val_float(w);
+            return 1;
+        }
+        if (strcmp(method_name, "getTextRunAdvances") == 0 && arg_count >= 8) {
+            art_paint_state_t st;
+            paint_extract_state(this_obj, &st);
+            float total = 0.0f;
+            art_object_t *adv_arr = (args[6].kind == ART_VAL_OBJECT) ? args[6].v.l : NULL;
+            int32_t adv_idx = args[7].v.i;
+            if (args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                if (args[0].v.l->kind == ART_OBJ_ARRAY) {
+                    int32_t start = args[1].v.i, count = args[2].v.i;
+                    if (start < 0) start = 0;
+                    if (count < 0) count = 0;
+                    if (start + count > args[0].v.l->array_len) count = args[0].v.l->array_len - start;
+                    size_t ulen = 0;
+                    char *utf8 = mt_encode_u16_arr_to_utf8(args[0].v.l, start, start + count, &ulen);
+                    float *wf = (count > 0) ? (float *)calloc((size_t)count, sizeof(float)) : NULL;
+                    int got = 0;
+                    if (wf && utf8 && ulen > 0 && vm->has_bridge && vm->bridge.paint_get_text_widths) {
+                        got = vm->bridge.paint_get_text_widths(vm->bridge.user_data, &st, utf8, ulen, wf, count);
+                    }
+                    for (int32_t i = 0; i < count; i++) {
+                        uint16_t ch = (uint16_t)args[0].v.l->array_data[start + i].v.i;
+                        float cw = (i < got) ? wf[i] : ((ch == '\n' || ch == '\r') ? 0.0f : st.text_size * 0.55f);
+                        total += cw;
+                        if (adv_arr && adv_arr->kind == ART_OBJ_ARRAY && adv_idx + i >= 0 && adv_idx + i < adv_arr->array_len) {
+                            adv_arr->array_data[adv_idx + i] = art_val_float(cw);
+                        }
+                    }
+                    free(wf);
+                    free(utf8);
+                } else {
+                    int32_t start = args[1].v.i, end = args[2].v.i;
+                    if (start < 0) start = 0;
+                    if (end < start) end = start;
+                    int32_t count = end - start;
+                    char *owned = NULL;
+                    const char *s = art_extract_charseq_text(vm, args[0].v.l, &owned);
+                    if (s && count > 0) {
+                        size_t b0 = utf8_byte_off_for_u16(s, start);
+                        size_t b1 = utf8_byte_off_for_u16(s, end);
+                        float *wf = (float *)calloc((size_t)count, sizeof(float));
+                        int got = 0;
+                        if (wf && b1 > b0 && vm->has_bridge && vm->bridge.paint_get_text_widths) {
+                            got = vm->bridge.paint_get_text_widths(vm->bridge.user_data, &st, s + b0, b1 - b0, wf, count);
+                        }
+                        for (int32_t i = 0; i < count; i++) {
+                            float cw = (i < got) ? wf[i] : st.text_size * 0.55f;
+                            total += cw;
+                            if (adv_arr && adv_arr->kind == ART_OBJ_ARRAY && adv_idx + i >= 0 && adv_idx + i < adv_arr->array_len) {
+                                adv_arr->array_data[adv_idx + i] = art_val_float(cw);
+                            }
+                        }
+                        free(wf);
+                    }
+                    free(owned);
+                }
+            }
+            if (out_ret) *out_ret = art_val_float(total);
+            return 1;
+        }
+        if (strcmp(method_name, "getTextRunCursor") == 0 && arg_count >= 5) {
+            int32_t off = args[4].v.i;
+            if (off < 0) off = 0;
+            if (out_ret) *out_ret = art_val_int(off);
+            return 1;
+        }
     }
 
     if (strcmp(class_desc, "Landroid/graphics/Typeface;") == 0) {
@@ -748,6 +2004,307 @@ int art_graphics_invoke(art_vm_t *vm,
             art_value_t sv = art_val_int(0);
             art_obj_get_field(this_obj, "__style", &sv);
             if (out_ret) *out_ret = art_val_int((sv.v.i & 1) ? 1 : 0);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Landroid/graphics/text/MeasuredText$Builder;") == 0) {
+        if (strcmp(method_name, "nInitBuilder") == 0) {
+            art_mt_builder_t *b = (art_mt_builder_t *)calloc(1, sizeof(art_mt_builder_t));
+            if (out_ret) *out_ret = art_val_long((int64_t)(uintptr_t)b);
+            return 1;
+        }
+        if (strcmp(method_name, "nAddStyleRun") == 0 && arg_count >= 4) {
+            art_mt_builder_t *b = (art_mt_builder_t *)(uintptr_t)args[0].v.j;
+            art_object_t *paint_obj = (art_object_t *)(uintptr_t)args[1].v.j;
+            if (b) {
+                if (b->count >= b->cap) {
+                    size_t ncap = b->cap ? b->cap * 2 : 8;
+                    art_mt_run_t *nr = (art_mt_run_t *)realloc(b->runs, ncap * sizeof(art_mt_run_t));
+                    if (nr) { b->runs = nr; b->cap = ncap; }
+                }
+                if (b->count < b->cap) {
+                    art_mt_run_t *r = &b->runs[b->count++];
+                    memset(r, 0, sizeof(*r));
+                    r->start = args[2].v.i;
+                    r->end = args[3].v.i;
+                    r->is_replacement = 0;
+                    paint_extract_state(paint_obj, &r->pst);
+                    art_font_metrics_t fm;
+                    art_paint_metrics(vm, &r->pst, &fm);
+                    r->ascent = fm.ascent;
+                    r->descent = fm.descent;
+                }
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "nAddReplacementRun") == 0 && arg_count >= 5) {
+            art_mt_builder_t *b = (art_mt_builder_t *)(uintptr_t)args[0].v.j;
+            art_object_t *paint_obj = (art_object_t *)(uintptr_t)args[1].v.j;
+            if (b) {
+                if (b->count >= b->cap) {
+                    size_t ncap = b->cap ? b->cap * 2 : 8;
+                    art_mt_run_t *nr = (art_mt_run_t *)realloc(b->runs, ncap * sizeof(art_mt_run_t));
+                    if (nr) { b->runs = nr; b->cap = ncap; }
+                }
+                if (b->count < b->cap) {
+                    art_mt_run_t *r = &b->runs[b->count++];
+                    memset(r, 0, sizeof(*r));
+                    r->start = args[2].v.i;
+                    r->end = args[3].v.i;
+                    r->is_replacement = 1;
+                    r->repl_width = args[4].v.f;
+                    paint_extract_state(paint_obj, &r->pst);
+                    art_font_metrics_t fm;
+                    art_paint_metrics(vm, &r->pst, &fm);
+                    r->ascent = fm.ascent;
+                    r->descent = fm.descent;
+                }
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "nBuildMeasuredText") == 0 && arg_count >= 3) {
+            art_mt_builder_t *b = (art_mt_builder_t *)(uintptr_t)args[0].v.j;
+            art_object_t *carr = (args[2].kind == ART_VAL_OBJECT) ? args[2].v.l : NULL;
+            int32_t len = (carr && carr->kind == ART_OBJ_ARRAY) ? carr->array_len : 0;
+            art_measured_text_t *mt = (art_measured_text_t *)calloc(1, sizeof(art_measured_text_t));
+            if (mt) {
+                mt->len = len;
+                mt->text_size = 16.0f;
+                mt->ascent = -12.8f;
+                mt->descent = 3.52f;
+                if (len > 0) {
+                    mt->chars = (uint16_t *)calloc((size_t)len, sizeof(uint16_t));
+                    mt->widths = (float *)calloc((size_t)len, sizeof(float));
+                    if (mt->chars && mt->widths) {
+                        for (int32_t i = 0; i < len; i++) {
+                            mt->chars[i] = (uint16_t)carr->array_data[i].v.i;
+                            mt->widths[i] = (mt->chars[i] == '\n' || mt->chars[i] == '\r') ? 0.0f : (16.0f * 0.55f);
+                        }
+                        if (b) {
+                            int first_run = 1;
+                            for (size_t ri = 0; ri < b->count; ri++) {
+                                art_mt_run_t *r = &b->runs[ri];
+                                int32_t rs = r->start < 0 ? 0 : r->start;
+                                int32_t re = r->end > len ? len : r->end;
+                                if (re <= rs) continue;
+                                if (first_run) {
+                                    mt->text_size = r->pst.text_size;
+                                    mt->ascent = r->ascent;
+                                    mt->descent = r->descent;
+                                    first_run = 0;
+                                } else {
+                                    if (r->ascent < mt->ascent) mt->ascent = r->ascent;
+                                    if (r->descent > mt->descent) mt->descent = r->descent;
+                                }
+                                if (r->is_replacement) {
+                                    mt->widths[rs] = r->repl_width;
+                                    for (int32_t k = rs + 1; k < re; k++) mt->widths[k] = 0.0f;
+                                } else {
+                                    int32_t span = re - rs;
+                                    size_t ulen = 0;
+                                    char *utf8 = mt_encode_raw_u16_to_utf8(mt->chars + rs, span, &ulen);
+                                    float *wf = (float *)calloc((size_t)span, sizeof(float));
+                                    int got = 0;
+                                    if (wf && utf8 && ulen > 0 && vm->has_bridge && vm->bridge.paint_get_text_widths) {
+                                        got = vm->bridge.paint_get_text_widths(vm->bridge.user_data, &r->pst, utf8, ulen, wf, span);
+                                    }
+                                    for (int32_t k = 0; k < span; k++) {
+                                        uint16_t ch = mt->chars[rs + k];
+                                        if (k < got) {
+                                            mt->widths[rs + k] = wf[k];
+                                        } else if (ch == '\n' || ch == '\r') {
+                                            mt->widths[rs + k] = 0.0f;
+                                        } else if (ch == ' ') {
+                                            mt->widths[rs + k] = r->pst.text_size * 0.30f;
+                                        } else {
+                                            mt->widths[rs + k] = r->pst.text_size * 0.55f;
+                                        }
+                                    }
+                                    free(wf);
+                                    free(utf8);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (out_ret) *out_ret = art_val_long((int64_t)(uintptr_t)mt);
+            return 1;
+        }
+        if (strcmp(method_name, "nFreeBuilder") == 0 && arg_count >= 1) {
+            art_mt_builder_t *b = (art_mt_builder_t *)(uintptr_t)args[0].v.j;
+            if (b) {
+                free(b->runs);
+                free(b);
+            }
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Landroid/graphics/text/MeasuredText;") == 0) {
+        if (strcmp(method_name, "nGetReleaseFunc") == 0) {
+            if (out_ret) *out_ret = art_val_long(1LL);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetWidth") == 0 && arg_count >= 3) {
+            art_measured_text_t *mt = (art_measured_text_t *)(uintptr_t)args[0].v.j;
+            float w = 0.0f;
+            if (mt && mt->widths) {
+                int32_t s = args[1].v.i < 0 ? 0 : args[1].v.i;
+                int32_t e = args[2].v.i > mt->len ? mt->len : args[2].v.i;
+                for (int32_t i = s; i < e; i++) w += mt->widths[i];
+            }
+            if (out_ret) *out_ret = art_val_float(w);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetCharWidthAt") == 0 && arg_count >= 2) {
+            art_measured_text_t *mt = (art_measured_text_t *)(uintptr_t)args[0].v.j;
+            int32_t off = args[1].v.i;
+            float w = (mt && mt->widths && off >= 0 && off < mt->len) ? mt->widths[off] : 0.0f;
+            if (out_ret) *out_ret = art_val_float(w);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetBounds") == 0 && arg_count >= 5) {
+            art_measured_text_t *mt = (art_measured_text_t *)(uintptr_t)args[0].v.j;
+            art_object_t *rect = (args[4].kind == ART_VAL_OBJECT) ? args[4].v.l : NULL;
+            float w = 0.0f;
+            int32_t top = -13, bot = 4;
+            if (mt) {
+                if (mt->widths) {
+                    int32_t s = args[2].v.i < 0 ? 0 : args[2].v.i;
+                    int32_t e = args[3].v.i > mt->len ? mt->len : args[3].v.i;
+                    for (int32_t i = s; i < e; i++) w += mt->widths[i];
+                }
+                top = (int32_t)floorf(mt->ascent);
+                bot = (int32_t)ceilf(mt->descent);
+            }
+            if (rect) {
+                art_obj_set_field(rect, "left", art_val_int(0));
+                art_obj_set_field(rect, "top", art_val_int(top));
+                art_obj_set_field(rect, "right", art_val_int((int32_t)ceilf(w)));
+                art_obj_set_field(rect, "bottom", art_val_int(bot));
+            }
+            return 1;
+        }
+        if (strcmp(method_name, "nGetMemoryUsage") == 0 && arg_count >= 1) {
+            art_measured_text_t *mt = (art_measured_text_t *)(uintptr_t)args[0].v.j;
+            int32_t mem = mt ? (mt->len * (int32_t)sizeof(float)) : 0;
+            if (out_ret) *out_ret = art_val_int(mem);
+            return 1;
+        }
+    }
+
+    if (strcmp(class_desc, "Landroid/graphics/text/LineBreaker;") == 0) {
+        if (strcmp(method_name, "nGetReleaseFunc") == 0) {
+            if (out_ret) *out_ret = art_val_long(1LL);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetReleaseResultFunc") == 0) {
+            if (out_ret) *out_ret = art_val_long(2LL);
+            return 1;
+        }
+        if (strcmp(method_name, "nInit") == 0) {
+            if (out_ret) *out_ret = art_val_long(0x1001LL);
+            return 1;
+        }
+        if (strcmp(method_name, "nComputeLineBreaks") == 0 && arg_count >= 7) {
+            art_object_t *carr = (args[1].kind == ART_VAL_OBJECT) ? args[1].v.l : NULL;
+            art_measured_text_t *mt = (art_measured_text_t *)(uintptr_t)args[2].v.j;
+            int32_t len = args[3].v.i;
+            float firstW = args[4].v.f;
+            int32_t firstCount = args[5].v.i;
+            float restW = args[6].v.f;
+            art_lb_result_t *res = (art_lb_result_t *)calloc(1, sizeof(art_lb_result_t));
+            float asc = mt ? mt->ascent : -12.8f;
+            float dsc = mt ? mt->descent : 3.52f;
+            if (res && len > 0) {
+                int32_t pos = 0;
+                while (pos < len) {
+                    float limit = (res->line_count < firstCount) ? firstW : restW;
+                    if (limit <= 0.0f) limit = 1e9f;
+                    float w = 0.0f;
+                    int32_t last_break_idx = -1;
+                    float last_break_w = 0.0f;
+                    int broke = 0;
+                    for (int32_t i = pos; i < len; i++) {
+                        uint16_t ch = ' ';
+                        if (carr && carr->kind == ART_OBJ_ARRAY && i < carr->array_len) {
+                            ch = (uint16_t)carr->array_data[i].v.i;
+                        } else if (mt && mt->chars && i < mt->len) {
+                            ch = mt->chars[i];
+                        }
+                        if (ch == '\n') {
+                            lb_result_push(res, i + 1, w, asc, dsc, 0);
+                            pos = i + 1;
+                            broke = 1;
+                            break;
+                        }
+                        float cw = (mt && mt->widths && i < mt->len) ? mt->widths[i] : 8.8f;
+                        if (w + cw > limit && i > pos) {
+                            if (last_break_idx > pos) {
+                                lb_result_push(res, last_break_idx, last_break_w, asc, dsc, 0);
+                                pos = last_break_idx;
+                            } else {
+                                lb_result_push(res, i, w, asc, dsc, 0);
+                                pos = i;
+                            }
+                            broke = 1;
+                            break;
+                        }
+                        w += cw;
+                        if (ch == ' ' || ch == '\t' || ch == '-') {
+                            last_break_idx = i + 1;
+                            last_break_w = (ch == '-') ? w : (w - cw);
+                        }
+                    }
+                    if (!broke) {
+                        lb_result_push(res, len, w, asc, dsc, 0);
+                        pos = len;
+                    }
+                }
+            }
+            if (out_ret) *out_ret = art_val_long((int64_t)(uintptr_t)res);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetLineCount") == 0 && arg_count >= 1) {
+            art_lb_result_t *res = (art_lb_result_t *)(uintptr_t)args[0].v.j;
+            if (out_ret) *out_ret = art_val_int(res ? res->line_count : 0);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetLineBreakOffset") == 0 && arg_count >= 2) {
+            art_lb_result_t *res = (art_lb_result_t *)(uintptr_t)args[0].v.j;
+            int32_t idx = args[1].v.i;
+            int32_t v = (res && res->offsets && idx >= 0 && idx < res->line_count) ? res->offsets[idx] : 0;
+            if (out_ret) *out_ret = art_val_int(v);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetLineWidth") == 0 && arg_count >= 2) {
+            art_lb_result_t *res = (art_lb_result_t *)(uintptr_t)args[0].v.j;
+            int32_t idx = args[1].v.i;
+            float v = (res && res->widths && idx >= 0 && idx < res->line_count) ? res->widths[idx] : 0.0f;
+            if (out_ret) *out_ret = art_val_float(v);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetLineAscent") == 0 && arg_count >= 2) {
+            art_lb_result_t *res = (art_lb_result_t *)(uintptr_t)args[0].v.j;
+            int32_t idx = args[1].v.i;
+            float v = (res && res->ascents && idx >= 0 && idx < res->line_count) ? res->ascents[idx] : -12.8f;
+            if (out_ret) *out_ret = art_val_float(v);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetLineDescent") == 0 && arg_count >= 2) {
+            art_lb_result_t *res = (art_lb_result_t *)(uintptr_t)args[0].v.j;
+            int32_t idx = args[1].v.i;
+            float v = (res && res->descents && idx >= 0 && idx < res->line_count) ? res->descents[idx] : 3.52f;
+            if (out_ret) *out_ret = art_val_float(v);
+            return 1;
+        }
+        if (strcmp(method_name, "nGetLineFlag") == 0 && arg_count >= 2) {
+            art_lb_result_t *res = (art_lb_result_t *)(uintptr_t)args[0].v.j;
+            int32_t idx = args[1].v.i;
+            int32_t v = (res && res->flags && idx >= 0 && idx < res->line_count) ? res->flags[idx] : 0;
+            if (out_ret) *out_ret = art_val_int(v);
             return 1;
         }
     }
@@ -988,6 +2545,10 @@ int art_graphics_invoke(art_vm_t *vm,
                 if (art_obj_get_field(opts, "inSampleSize", &sv) == 0 && sv.v.i > 0) sample = sv.v.i;
                 if (art_obj_get_field(opts, "inJustDecodeBounds", &jv) == 0) just_bounds = jv.v.i;
             }
+            if (getenv("ART_TRACE_EXC")) {
+                fprintf(stderr, "[ART_BMP] decodeByteArray len=%d off=%d jb=%d arr_len=%d\n",
+                        len, off, just_bounds, ba->array_len);
+            }
             art_object_t *res_bmp = NULL;
             if (off >= 0 && len > 0 && off + len <= ba->array_len) {
                 uint8_t *raw = (uint8_t *)malloc((size_t)len);
@@ -1024,6 +2585,9 @@ int art_graphics_invoke(art_vm_t *vm,
             }
             size_t len = 0;
             uint8_t *raw = art_stream_read_all(vm, args[0].v.l, &len);
+            if (getenv("ART_TRACE_EXC")) {
+                fprintf(stderr, "[ART_BMP] decodeStream len=%zu jb=%d\n", len, just_bounds);
+            }
             art_object_t *res_bmp = NULL;
             if (raw && len > 0) {
                 void *bp = (vm->has_bridge && vm->bridge.bitmap_decode_bytes)
@@ -1226,6 +2790,20 @@ int art_graphics_invoke(art_vm_t *vm,
             }
             return 1;
         }
+        if (strncmp(method_name, "draw", 4) == 0 && getenv("ART_TRACE_EXC")) {
+            static int s_cnv_draw_log = 0;
+            if (s_cnv_draw_log < 40) {
+                s_cnv_draw_log++;
+                if (strcmp(method_name, "drawBitmap") == 0 && arg_count >= 8) {
+                    art_object_t *a0 = (args[0].kind == ART_VAL_OBJECT) ? args[0].v.l : NULL;
+                    fprintf(stderr, "[ART_CANVAS] drawBitmap argc=%d cnv=%p arr=%p kind=%d w=%d h=%d\n",
+                            arg_count, cnv, (void *)a0, a0 ? (int)a0->kind : -1,
+                            args[5].v.i, args[6].v.i);
+                } else {
+                    fprintf(stderr, "[ART_CANVAS] %s argc=%d cnv=%p\n", method_name, arg_count, cnv);
+                }
+            }
+        }
         if (strcmp(method_name, "drawColor") == 0 && arg_count >= 1) {
             if (vm->has_bridge && vm->bridge.canvas_draw_color && cnv) {
                 vm->bridge.canvas_draw_color(vm->bridge.user_data, cnv, (uint32_t)args[0].v.i, 0);
@@ -1341,7 +2919,7 @@ int art_graphics_invoke(art_vm_t *vm,
             float x = 0, y = 0;
             art_object_t *po = NULL;
             if (arg_count == 4) {
-                txt = art_obj_get_string(args[0].v.l);
+                txt = art_extract_charseq_text(vm, args[0].v.l, &tmp_buf);
                 if (txt) len = strlen(txt);
                 x = args[1].v.f; y = args[2].v.f; po = args[3].v.l;
             } else if (arg_count >= 6) {
@@ -1350,28 +2928,50 @@ int art_graphics_invoke(art_vm_t *vm,
                     int idx = args[1].v.i, cnt = args[2].v.i;
                     if (idx < 0) idx = 0;
                     if (cnt < 0) cnt = 0;
-                    if (idx + cnt > args[0].v.l->array_len) cnt = args[0].v.l->array_len - idx;
-                    tmp_buf = (char *)malloc((size_t)cnt + 1);
-                    if (tmp_buf) {
-                        for (int i = 0; i < cnt; i++) {
-                            int ch = args[0].v.l->array_data[idx + i].v.i;
-                            tmp_buf[i] = (ch >= 32 && ch < 127) ? (char)ch : '?';
-                        }
-                        tmp_buf[cnt] = '\0';
-                        txt = tmp_buf;
-                        len = (size_t)cnt;
-                    }
+                    tmp_buf = mt_encode_u16_arr_to_utf8(args[0].v.l, idx, idx + cnt, &len);
+                    txt = tmp_buf;
                 } else {
-                    const char *s = art_obj_get_string(args[0].v.l);
+                    const char *s = art_extract_charseq_text(vm, args[0].v.l, &tmp_buf);
                     if (s) {
-                        size_t slen = strlen(s);
-                        size_t si = args[1].v.i > 0 ? (size_t)args[1].v.i : 0;
-                        size_t ei = args[2].v.i >= 0 ? (size_t)args[2].v.i : slen;
-                        if (si > slen) si = slen;
-                        if (ei > slen) ei = slen;
-                        if (ei < si) ei = si;
-                        txt = s + si;
-                        len = ei - si;
+                        size_t b0 = utf8_byte_off_for_u16(s, args[1].v.i > 0 ? args[1].v.i : 0);
+                        size_t b1 = (args[2].v.i >= 0) ? utf8_byte_off_for_u16(s, args[2].v.i) : strlen(s);
+                        if (b1 < b0) b1 = b0;
+                        txt = s + b0;
+                        len = b1 - b0;
+                    }
+                }
+            }
+            if (txt && len > 0 && vm->has_bridge && vm->bridge.canvas_draw_text && cnv) {
+                art_paint_state_t pst;
+                paint_extract_state(po, &pst);
+                vm->bridge.canvas_draw_text(vm->bridge.user_data, cnv, txt, len, x, y, &pst);
+            }
+            free(tmp_buf);
+            return 1;
+        }
+        if (strcmp(method_name, "drawTextRun") == 0 && arg_count >= 9) {
+            const char *txt = NULL;
+            char *tmp_buf = NULL;
+            size_t len = 0;
+            float x = args[5].v.f, y = args[6].v.f;
+            art_object_t *po = args[8].v.l;
+            if (args[0].kind == ART_VAL_OBJECT && args[0].v.l) {
+                if (args[0].v.l->kind == ART_OBJ_ARRAY) {
+                    int32_t idx = args[1].v.i, cnt = args[2].v.i;
+                    if (idx < 0) idx = 0;
+                    if (cnt < 0) cnt = 0;
+                    tmp_buf = mt_encode_u16_arr_to_utf8(args[0].v.l, idx, idx + cnt, &len);
+                    txt = tmp_buf;
+                } else {
+                    const char *s = art_extract_charseq_text(vm, args[0].v.l, &tmp_buf);
+                    if (s) {
+                        int32_t st_i = args[1].v.i > 0 ? args[1].v.i : 0;
+                        int32_t en_i = args[2].v.i >= st_i ? args[2].v.i : st_i;
+                        size_t b0 = utf8_byte_off_for_u16(s, st_i);
+                        size_t b1 = utf8_byte_off_for_u16(s, en_i);
+                        if (b1 < b0) b1 = b0;
+                        txt = s + b0;
+                        len = b1 - b0;
                     }
                 }
             }
@@ -1642,6 +3242,130 @@ int art_graphics_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_int((l >= r || t >= b) ? 1 : 0);
             return 1;
         }
+        if (strcmp(method_name, "setEmpty") == 0 && this_obj) {
+            art_obj_set_field(this_obj, "left", art_val_int(0));
+            art_obj_set_field(this_obj, "top", art_val_int(0));
+            art_obj_set_field(this_obj, "right", art_val_int(0));
+            art_obj_set_field(this_obj, "bottom", art_val_int(0));
+            return 1;
+        }
+        if (strcmp(method_name, "offset") == 0 && this_obj && arg_count >= 2) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            art_obj_set_field(this_obj, "left", art_val_int(l + args[0].v.i));
+            art_obj_set_field(this_obj, "top", art_val_int(t + args[1].v.i));
+            art_obj_set_field(this_obj, "right", art_val_int(r + args[0].v.i));
+            art_obj_set_field(this_obj, "bottom", art_val_int(b + args[1].v.i));
+            return 1;
+        }
+        if (strcmp(method_name, "offsetTo") == 0 && this_obj && arg_count >= 2) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            int w = r - l, h = b - t;
+            art_obj_set_field(this_obj, "left", art_val_int(args[0].v.i));
+            art_obj_set_field(this_obj, "top", art_val_int(args[1].v.i));
+            art_obj_set_field(this_obj, "right", art_val_int(args[0].v.i + w));
+            art_obj_set_field(this_obj, "bottom", art_val_int(args[1].v.i + h));
+            return 1;
+        }
+        if (strcmp(method_name, "inset") == 0 && this_obj && arg_count >= 2) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            art_obj_set_field(this_obj, "left", art_val_int(l + args[0].v.i));
+            art_obj_set_field(this_obj, "top", art_val_int(t + args[1].v.i));
+            art_obj_set_field(this_obj, "right", art_val_int(r - args[0].v.i));
+            art_obj_set_field(this_obj, "bottom", art_val_int(b - args[1].v.i));
+            return 1;
+        }
+        if (strcmp(method_name, "centerX") == 0 && this_obj) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            if (out_ret) *out_ret = art_val_int((l + r) >> 1);
+            return 1;
+        }
+        if (strcmp(method_name, "centerY") == 0 && this_obj) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            if (out_ret) *out_ret = art_val_int((t + b) >> 1);
+            return 1;
+        }
+        if (strcmp(method_name, "exactCenterX") == 0 && this_obj) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            if (out_ret) *out_ret = art_val_float(0.5f * (float)(l + r));
+            return 1;
+        }
+        if (strcmp(method_name, "exactCenterY") == 0 && this_obj) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            if (out_ret) *out_ret = art_val_float(0.5f * (float)(t + b));
+            return 1;
+        }
+        if (strcmp(method_name, "intersect") == 0 && this_obj && arg_count >= 1) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            int l2 = 0, t2 = 0, r2 = 0, b2 = 0;
+            if (arg_count >= 4) { l2 = args[0].v.i; t2 = args[1].v.i; r2 = args[2].v.i; b2 = args[3].v.i; }
+            else if (args[0].v.l) rect_get_i(args[0].v.l, &l2, &t2, &r2, &b2);
+            int ok = (l < r2 && l2 < r && t < b2 && t2 < b);
+            if (ok) {
+                art_obj_set_field(this_obj, "left", art_val_int(l > l2 ? l : l2));
+                art_obj_set_field(this_obj, "top", art_val_int(t > t2 ? t : t2));
+                art_obj_set_field(this_obj, "right", art_val_int(r < r2 ? r : r2));
+                art_obj_set_field(this_obj, "bottom", art_val_int(b < b2 ? b : b2));
+            }
+            if (out_ret) *out_ret = art_val_int(ok);
+            return 1;
+        }
+        if (strcmp(method_name, "intersects") == 0) {
+            int l = 0, t = 0, r = 0, b = 0, l2 = 0, t2 = 0, r2 = 0, b2 = 0;
+            if (this_obj && arg_count >= 4) {
+                rect_get_i(this_obj, &l, &t, &r, &b);
+                l2 = args[0].v.i; t2 = args[1].v.i; r2 = args[2].v.i; b2 = args[3].v.i;
+            } else if (arg_count >= 2 && args[0].v.l && args[1].v.l) {
+                rect_get_i(args[0].v.l, &l, &t, &r, &b);
+                rect_get_i(args[1].v.l, &l2, &t2, &r2, &b2);
+            }
+            if (out_ret) *out_ret = art_val_int((l < r2 && l2 < r && t < b2 && t2 < b) ? 1 : 0);
+            return 1;
+        }
+        if (strcmp(method_name, "union") == 0 && this_obj && arg_count >= 1) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            int l2 = 0, t2 = 0, r2 = 0, b2 = 0;
+            if (arg_count >= 4) { l2 = args[0].v.i; t2 = args[1].v.i; r2 = args[2].v.i; b2 = args[3].v.i; }
+            else if (arg_count >= 2 && args[0].kind == ART_VAL_INT) { l2 = r2 = args[0].v.i; t2 = b2 = args[1].v.i; }
+            else if (args[0].v.l) rect_get_i(args[0].v.l, &l2, &t2, &r2, &b2);
+            if (l >= r || t >= b) { l = l2; t = t2; r = r2; b = b2; }
+            else if (l2 < r2 && t2 < b2) {
+                if (l2 < l) l = l2;
+                if (t2 < t) t = t2;
+                if (r2 > r) r = r2;
+                if (b2 > b) b = b2;
+            }
+            art_obj_set_field(this_obj, "left", art_val_int(l));
+            art_obj_set_field(this_obj, "top", art_val_int(t));
+            art_obj_set_field(this_obj, "right", art_val_int(r));
+            art_obj_set_field(this_obj, "bottom", art_val_int(b));
+            return 1;
+        }
+        if (strcmp(method_name, "contains") == 0 && this_obj && arg_count >= 1) {
+            int l, t, r, b; rect_get_i(this_obj, &l, &t, &r, &b);
+            int ok = 0;
+            if (arg_count >= 4) {
+                ok = (l < r && t < b && l <= args[0].v.i && t <= args[1].v.i && r >= args[2].v.i && b >= args[3].v.i);
+            } else if (arg_count >= 2) {
+                ok = (l < r && t < b && args[0].v.i >= l && args[0].v.i < r && args[1].v.i >= t && args[1].v.i < b);
+            } else if (args[0].v.l) {
+                int l2, t2, r2, b2; rect_get_i(args[0].v.l, &l2, &t2, &r2, &b2);
+                ok = (l < r && t < b && l <= l2 && t <= t2 && r >= r2 && b >= b2);
+            }
+            if (out_ret) *out_ret = art_val_int(ok);
+            return 1;
+        }
+        if (strcmp(method_name, "equals") == 0 && this_obj && arg_count >= 1) {
+            int eq = 0;
+            if (args[0].kind == ART_VAL_OBJECT && args[0].v.l &&
+                strcmp(args[0].v.l->class_desc, "Landroid/graphics/Rect;") == 0) {
+                int l1, t1, r1, b1, l2, t2, r2, b2;
+                rect_get_i(this_obj, &l1, &t1, &r1, &b1);
+                rect_get_i(args[0].v.l, &l2, &t2, &r2, &b2);
+                eq = (l1 == l2 && t1 == t2 && r1 == r2 && b1 == b2);
+            }
+            if (out_ret) *out_ret = art_val_int(eq);
+            return 1;
+        }
     }
 
     if (strcmp(class_desc, "Landroid/graphics/RectF;") == 0) {
@@ -1671,67 +3395,49 @@ int art_graphics_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_float(b - t);
             return 1;
         }
+        if (strcmp(method_name, "isEmpty") == 0 && this_obj) {
+            float l, t, r, b; rectf_get_f(this_obj, &l, &t, &r, &b);
+            if (out_ret) *out_ret = art_val_int((l >= r || t >= b) ? 1 : 0);
+            return 1;
+        }
+        if (strcmp(method_name, "setEmpty") == 0 && this_obj) {
+            art_obj_set_field(this_obj, "left", art_val_float(0.0f));
+            art_obj_set_field(this_obj, "top", art_val_float(0.0f));
+            art_obj_set_field(this_obj, "right", art_val_float(0.0f));
+            art_obj_set_field(this_obj, "bottom", art_val_float(0.0f));
+            return 1;
+        }
+        if (strcmp(method_name, "offset") == 0 && this_obj && arg_count >= 2) {
+            float l, t, r, b; rectf_get_f(this_obj, &l, &t, &r, &b);
+            art_obj_set_field(this_obj, "left", art_val_float(l + args[0].v.f));
+            art_obj_set_field(this_obj, "top", art_val_float(t + args[1].v.f));
+            art_obj_set_field(this_obj, "right", art_val_float(r + args[0].v.f));
+            art_obj_set_field(this_obj, "bottom", art_val_float(b + args[1].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "inset") == 0 && this_obj && arg_count >= 2) {
+            float l, t, r, b; rectf_get_f(this_obj, &l, &t, &r, &b);
+            art_obj_set_field(this_obj, "left", art_val_float(l + args[0].v.f));
+            art_obj_set_field(this_obj, "top", art_val_float(t + args[1].v.f));
+            art_obj_set_field(this_obj, "right", art_val_float(r - args[0].v.f));
+            art_obj_set_field(this_obj, "bottom", art_val_float(b - args[1].v.f));
+            return 1;
+        }
+        if (strcmp(method_name, "centerX") == 0 && this_obj) {
+            float l, t, r, b; rectf_get_f(this_obj, &l, &t, &r, &b);
+            if (out_ret) *out_ret = art_val_float(0.5f * (l + r));
+            return 1;
+        }
+        if (strcmp(method_name, "centerY") == 0 && this_obj) {
+            float l, t, r, b; rectf_get_f(this_obj, &l, &t, &r, &b);
+            if (out_ret) *out_ret = art_val_float(0.5f * (t + b));
+            return 1;
+        }
     }
 
-    if (strcmp(class_desc, "Landroid/graphics/drawable/BitmapDrawable;") == 0 ||
-        strcmp(class_desc, "Landroid/graphics/drawable/Drawable;") == 0) {
-        if (strcmp(method_name, "<init>") == 0 && this_obj) {
-            if (arg_count == 1) art_obj_set_field(this_obj, "__bitmap", args[0]);
-            else if (arg_count >= 2) art_obj_set_field(this_obj, "__bitmap", args[1]);
-            return 1;
-        }
-        if (strcmp(method_name, "getBitmap") == 0 && this_obj) {
-            art_value_t bv = art_val_obj(NULL);
-            art_obj_get_field(this_obj, "__bitmap", &bv);
-            if (out_ret) *out_ret = bv;
-            return 1;
-        }
-        if ((strcmp(method_name, "getIntrinsicWidth") == 0 || strcmp(method_name, "getIntrinsicHeight") == 0) && this_obj) {
-            art_value_t bv = art_val_obj(NULL);
-            int dim = 48;
-            if (art_obj_get_field(this_obj, "__bitmap", &bv) == 0 && bv.v.l) {
-                art_value_t dv = art_val_int(48);
-                art_obj_get_field(bv.v.l, strcmp(method_name, "getIntrinsicWidth") == 0 ? "__width" : "__height", &dv);
-                dim = dv.v.i;
-            }
-            if (out_ret) *out_ret = art_val_int(dim);
-            return 1;
-        }
-        if (strcmp(method_name, "setBounds") == 0 && this_obj) {
-            art_object_t *rc = art_vm_new_object(vm, "Landroid/graphics/Rect;");
-            if (arg_count >= 4) {
-                art_obj_set_field(rc, "left", args[0]);
-                art_obj_set_field(rc, "top", args[1]);
-                art_obj_set_field(rc, "right", args[2]);
-                art_obj_set_field(rc, "bottom", args[3]);
-            } else if (arg_count >= 1 && args[0].v.l) {
-                rc = args[0].v.l;
-            }
-            art_obj_set_field(this_obj, "__bounds", art_val_obj(rc));
-            return 1;
-        }
-        if (strcmp(method_name, "getBounds") == 0 && this_obj) {
-            art_value_t rv = art_val_obj(NULL);
-            if (art_obj_get_field(this_obj, "__bounds", &rv) != 0 || !rv.v.l) {
-                rv = art_val_obj(art_vm_new_object(vm, "Landroid/graphics/Rect;"));
-            }
-            if (out_ret) *out_ret = rv;
-            return 1;
-        }
-        if (strcmp(method_name, "draw") == 0 && this_obj && arg_count >= 1 && args[0].v.l) {
-            art_value_t bv = art_val_obj(NULL), rcv = art_val_obj(NULL);
-            if (art_obj_get_field(this_obj, "__bitmap", &bv) == 0 && bv.v.l && bv.v.l->native_peer &&
-                args[0].v.l->native_peer && vm->has_bridge && vm->bridge.canvas_draw_bitmap) {
-                float dl = 0, dt = 0, dr = 48, db = 48;
-                if (art_obj_get_field(this_obj, "__bounds", &rcv) == 0 && rcv.v.l) {
-                    rectf_get_f(rcv.v.l, &dl, &dt, &dr, &db);
-                }
-                art_paint_state_t pst;
-                paint_extract_state(NULL, &pst);
-                vm->bridge.canvas_draw_bitmap(vm->bridge.user_data, args[0].v.l->native_peer,
-                                              bv.v.l->native_peer, 0, 0, 0, 0, 0,
-                                              dl, dt, dr, db, &pst);
-            }
+    if (strncmp(class_desc, "Landroid/graphics/drawable/", 27) == 0) {
+        if (art_graphics_invoke_drawable(vm, class_desc, method_name, method_sig,
+                                         this_obj, args, arg_count, out_ret)) {
             return 1;
         }
     }
@@ -1819,6 +3525,27 @@ int art_graphics_invoke(art_vm_t *vm,
             if (out_ret) *out_ret = art_val_obj(is);
             return 1;
         }
+        if (strcmp(method_name, "openRawResourceFd") == 0 && arg_count >= 1) {
+            uint32_t res_id = (uint32_t)args[0].v.i;
+            uint8_t *buf = NULL;
+            size_t sz = 0;
+            const char *entry = NULL;
+            if (vm->owned_apk && vm->owned_res) {
+                entry = apk_resources_get_string(vm->owned_res, res_id);
+                if (entry && *entry) {
+                    (void)apk_read_entry(vm->owned_apk, entry, &buf, &sz);
+                }
+            }
+            free(buf);
+            art_object_t *afd = art_vm_new_object(vm, "Landroid/content/res/AssetFileDescriptor;");
+            if (afd) {
+                art_obj_set_field(afd, "__resId", art_val_int((int32_t)res_id));
+                art_obj_set_field(afd, "__len", art_val_long((int64_t)sz));
+                art_obj_set_field(afd, "__startOffset", art_val_long(0LL));
+            }
+            if (out_ret) *out_ret = art_val_obj(afd);
+            return 1;
+        }
         if (strcmp(method_name, "getIdentifier") == 0 && arg_count >= 2) {
             const char *name = art_obj_get_string(args[0].v.l);
             const char *type = art_obj_get_string(args[1].v.l);
@@ -1852,6 +3579,66 @@ int art_graphics_invoke(art_vm_t *vm,
             return 1;
         }
         if (strcmp(method_name, "updateConfiguration") == 0) return 1;
+    }
+
+    if (strcmp(class_desc, "Landroid/content/res/AssetFileDescriptor;") == 0) {
+        if ((strcmp(method_name, "getLength") == 0 || strcmp(method_name, "getDeclaredLength") == 0) && this_obj) {
+            art_value_t lv = art_val_long(0LL);
+            art_obj_get_field(this_obj, "__len", &lv);
+            if (out_ret) *out_ret = lv;
+            return 1;
+        }
+        if (strcmp(method_name, "getStartOffset") == 0 && this_obj) {
+            art_value_t sv = art_val_long(0LL);
+            art_obj_get_field(this_obj, "__startOffset", &sv);
+            if (out_ret) *out_ret = sv;
+            return 1;
+        }
+        if (strcmp(method_name, "createInputStream") == 0 && this_obj) {
+            art_value_t rv = art_val_int(0);
+            art_obj_get_field(this_obj, "__resId", &rv);
+            uint8_t *buf = NULL;
+            size_t sz = 0;
+            if (vm->owned_apk && vm->owned_res && rv.v.i != 0) {
+                const char *entry = apk_resources_get_string(vm->owned_res, (uint32_t)rv.v.i);
+                if (entry && *entry) {
+                    (void)apk_read_entry(vm->owned_apk, entry, &buf, &sz);
+                }
+            }
+            art_object_t *is = art_vm_new_byte_array_input_stream(vm, buf, sz);
+            free(buf);
+            if (out_ret) *out_ret = art_val_obj(is);
+            return 1;
+        }
+        if (strcmp(method_name, "getFileDescriptor") == 0) {
+            if (out_ret) *out_ret = art_val_obj(art_vm_new_object(vm, "Ljava/io/FileDescriptor;"));
+            return 1;
+        }
+        if (strcmp(method_name, "close") == 0) return 1;
+    }
+
+    if (strcmp(class_desc, "Landroid/graphics/Bitmap$Config;") == 0) {
+        if (strcmp(method_name, "values") == 0) {
+            static const char *const k_cfgs[] = {
+                "ALPHA_8", "RGB_565", "ARGB_4444", "ARGB_8888", "RGBA_F16", "HARDWARE"
+            };
+            art_object_t *arr = art_vm_new_array(vm, "[Landroid/graphics/Bitmap$Config;", 6);
+            for (int i = 0; i < 6; i++) {
+                art_array_set(arr, i, art_val_obj(make_enum_singleton(vm, class_desc, k_cfgs[i], i)));
+            }
+            if (out_ret) *out_ret = art_val_obj(arr);
+            return 1;
+        }
+        if (strcmp(method_name, "valueOf") == 0 && arg_count >= 1 && args[0].v.l) {
+            const char *nm = art_obj_get_string(args[0].v.l);
+            art_value_t ev = art_val_obj(NULL);
+            if (nm && art_graphics_get_static_field(vm, class_desc, nm, &ev)) {
+                if (out_ret) *out_ret = ev;
+                return 1;
+            }
+            if (out_ret) *out_ret = art_val_obj(make_enum_singleton(vm, class_desc, "ARGB_8888", 3));
+            return 1;
+        }
     }
 
     /* === 10. View$MeasureSpec === */

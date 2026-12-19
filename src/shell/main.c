@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200112L
+#endif
+
 #include "../bionic_loader/bionic_loader.h"
 #include "../framework/android_runtime.h"
 
@@ -14,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static FILE *g_log_fp = NULL;
 static android_runtime_t *g_rt = NULL;
@@ -281,6 +286,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (access("data/trace_exc.txt", R_OK) == 0) {
+        setenv("ART_TRACE_EXC", "1", 1);
+        (void)remove("data/trace_exc.txt");
+    }
+
     open_log_file();
     bionic_set_log_sink(guest_android_log_sink);
 
@@ -317,6 +327,12 @@ int main(int argc, char **argv) {
     int format = SCREEN_FORMAT_RGBA8888;
     screen_set_window_property_iv(screen_win, SCREEN_PROPERTY_USAGE, &usage);
     screen_set_window_property_iv(screen_win, SCREEN_PROPERTY_FORMAT, &format);
+#if defined(SCREEN_PROPERTY_IDLE_MODE) && defined(SCREEN_IDLE_MODE_KEEP_AWAKE)
+    {
+        int idle_mode = SCREEN_IDLE_MODE_KEEP_AWAKE;
+        screen_set_window_property_iv(screen_win, SCREEN_PROPERTY_IDLE_MODE, &idle_mode);
+    }
+#endif
 
     if (screen_create_window_buffers(screen_win, 2) != 0) {
         log_line("[Host] FATAL: screen_create_window_buffers failed");
@@ -434,6 +450,24 @@ int main(int argc, char **argv) {
     } else if (launch_apk_arg) {
         log_line("[Host] Auto-launching APK from CLI: %s", launch_apk_arg);
         (void)android_runtime_launch_apk(rt, launch_apk_arg);
+    } else {
+        FILE *afp = fopen("data/autolaunch.txt", "r");
+        if (afp) {
+            char line[256] = {0};
+            if (fgets(line, sizeof(line), afp)) {
+                size_t len = strlen(line);
+                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
+                                   line[len - 1] == ' ' || line[len - 1] == '\t')) {
+                    line[--len] = '\0';
+                }
+                if (len > 0) {
+                    log_line("[Host] Auto-launching from data/autolaunch.txt: %s", line);
+                    (void)android_runtime_launch_package(rt, line);
+                }
+            }
+            fclose(afp);
+            (void)remove("data/autolaunch.txt");
+        }
     }
 
     screen_request_events(screen_ctx);

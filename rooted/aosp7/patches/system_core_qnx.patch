@@ -1,0 +1,429 @@
+diff --git a/include/utils/Trace.h b/include/utils/Trace.h
+index 6ba68f6..b758d19 100644
+--- a/include/utils/Trace.h
++++ b/include/utils/Trace.h
+@@ -61,9 +61,25 @@ private:
+ 
+ #else // !__ANDROID__
+ 
++#include <stdint.h>
++#include <cutils/compiler.h>
++#include <cutils/trace.h>
++
+ #define ATRACE_NAME(...)
+ #define ATRACE_CALL()
+ 
++#ifndef ATRACE_ENABLED
++#define ATRACE_ENABLED() 0
++#endif
++
++namespace android {
++class ScopedTrace {
++public:
++    inline ScopedTrace(uint64_t, const char*) {}
++    inline ~ScopedTrace() {}
++};
++} // namespace android
++
+ #endif // __ANDROID__
+ 
+ #endif // ANDROID_TRACE_H
+diff --git a/libcutils/ashmem-dev.c b/libcutils/ashmem-dev.c
+index 4a07d66..23a8a53 100644
+--- a/libcutils/ashmem-dev.c
++++ b/libcutils/ashmem-dev.c
+@@ -24,8 +24,12 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
++#include <stdio.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
++#ifdef __QNXNTO__
++#include <sys/mman.h>
++#endif
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -133,6 +137,67 @@ static int __ashmem_is_ashmem(int fd)
+     return -1;
+ }
+ 
++#ifdef __QNXNTO__
++
++int ashmem_create_region(const char *name, size_t size)
++{
++    (void)name;
++    static volatile unsigned int __qnx_ashmem_seq = 0;
++    unsigned int seq = __sync_add_and_fetch(&__qnx_ashmem_seq, 1);
++    char shm_name[128];
++    snprintf(shm_name, sizeof(shm_name), "/aosp7_ashmem_%ld_%u", (long)getpid(), seq);
++
++    int fd = shm_open(shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
++    if (fd >= 0) {
++        shm_unlink(shm_name);
++    } else {
++        char tmpl[128];
++        snprintf(tmpl, sizeof(tmpl), "/tmp/aosp7-ashmem-%ld-%u-XXXXXX", (long)getpid(), seq);
++        fd = mkstemp(tmpl);
++        if (fd < 0) {
++            return -1;
++        }
++        unlink(tmpl);
++    }
++
++    if (TEMP_FAILURE_RETRY(ftruncate(fd, (off_t)size)) == -1) {
++        int save_errno = errno;
++        close(fd);
++        errno = save_errno;
++        return -1;
++    }
++    return fd;
++}
++
++int ashmem_set_prot_region(int fd, int prot)
++{
++    (void)fd; (void)prot;
++    return 0;
++}
++
++int ashmem_pin_region(int fd, size_t offset, size_t len)
++{
++    (void)fd; (void)offset; (void)len;
++    return ASHMEM_NOT_PURGED;
++}
++
++int ashmem_unpin_region(int fd, size_t offset, size_t len)
++{
++    (void)fd; (void)offset; (void)len;
++    return ASHMEM_IS_UNPINNED;
++}
++
++int ashmem_get_size_region(int fd)
++{
++    struct stat st;
++    if (TEMP_FAILURE_RETRY(fstat(fd, &st)) < 0) {
++        return -1;
++    }
++    return (int)st.st_size;
++}
++
++#else
++
+ /*
+  * ashmem_create_region - creates a new ashmem region and returns the file
+  * descriptor, or <0 on error
+@@ -216,3 +281,5 @@ int ashmem_get_size_region(int fd)
+ 
+     return TEMP_FAILURE_RETRY(ioctl(fd, ASHMEM_GET_SIZE, NULL));
+ }
++
++#endif /* !__QNXNTO__ */
+diff --git a/libcutils/properties.c b/libcutils/properties.c
+index 4e46e02..12e9a7c 100644
+--- a/libcutils/properties.c
++++ b/libcutils/properties.c
+@@ -29,6 +29,10 @@
+ #include <stdbool.h>
+ #include <inttypes.h>
+ #include <log/log.h>
++#ifdef __QNXNTO__
++#include <pthread.h>
++#include <stdio.h>
++#endif
+ 
+ int8_t property_get_bool(const char *key, int8_t default_value) {
+     if (!key) {
+@@ -112,14 +116,158 @@ int property_set(const char *key, const char *value)
+     return __system_property_set(key, value);
+ }
+ 
++#ifdef __QNXNTO__
++typedef struct {
++    char key[PROP_NAME_MAX];
++    char value[PROPERTY_VALUE_MAX];
++} qnx_prop_entry_t;
++
++static const qnx_prop_entry_t kQnxDefaultProps[] = {
++    {"ro.build.version.sdk", "25"},
++    {"ro.build.version.release", "7.1.2"},
++    {"ro.build.version.codename", "REL"},
++    {"ro.build.version.all_codenames", "REL"},
++    {"ro.build.version.incremental", "N2G48H"},
++    {"ro.build.version.security_patch", "2017-10-05"},
++    {"ro.build.version.preview_sdk", "0"},
++    {"ro.build.version.base_os", ""},
++    {"ro.build.id", "N2G48H"},
++    {"ro.build.display.id", "N2G48H"},
++    {"ro.build.type", "user"},
++    {"ro.build.tags", "release-keys"},
++    {"ro.build.fingerprint", "blackberry/passport/passport:7.1.2/N2G48H/eng:user/release-keys"},
++    {"ro.build.characteristics", "default"},
++    {"ro.product.cpu.abi", "armeabi-v7a"},
++    {"ro.product.cpu.abi2", "armeabi"},
++    {"ro.product.cpu.abilist", "armeabi-v7a,armeabi"},
++    {"ro.product.cpu.abilist32", "armeabi-v7a,armeabi"},
++    {"ro.product.cpu.abilist64", ""},
++    {"ro.product.model", "Passport"},
++    {"ro.product.brand", "BlackBerry"},
++    {"ro.product.name", "passport"},
++    {"ro.product.device", "passport"},
++    {"ro.product.manufacturer", "BlackBerry"},
++    {"ro.zygote", "zygote32"},
++    {"ro.dalvik.vm.native.bridge", "0"},
++    {"ro.opengles.version", "196608"},
++    {"ro.sf.lcd_density", "480"},
++    {"persist.sys.dalvik.vm.lib.2", "libart.so"},
++};
++
++#define QNX_MAX_FILE_PROPS 256
++static qnx_prop_entry_t g_qnx_file_props[QNX_MAX_FILE_PROPS];
++static size_t g_qnx_file_prop_count = 0;
++static pthread_once_t g_qnx_props_once = PTHREAD_ONCE_INIT;
++
++static void qnx_load_build_prop_once(void) {
++    const char *root = getenv("ANDROID_ROOT");
++    if (!root || !root[0]) {
++        return;
++    }
++    char path[512];
++    int n = snprintf(path, sizeof(path), "%s/build.prop", root);
++    if (n <= 0 || (size_t)n >= sizeof(path)) {
++        return;
++    }
++    FILE *fp = fopen(path, "r");
++    if (!fp) {
++        return;
++    }
++    char line[512];
++    while (fgets(line, sizeof(line), fp) != NULL && g_qnx_file_prop_count < QNX_MAX_FILE_PROPS) {
++        size_t len = strlen(line);
++        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) {
++            line[--len] = '\0';
++        }
++        char *p = line;
++        while (*p == ' ' || *p == '\t') {
++            p++;
++        }
++        if (*p == '\0' || *p == '#') {
++            continue;
++        }
++        char *eq = strchr(p, '=');
++        if (!eq || eq == p) {
++            continue;
++        }
++        *eq = '\0';
++        const char *val = eq + 1;
++        char *kend = eq;
++        while (kend > p && (kend[-1] == ' ' || kend[-1] == '\t')) {
++            *--kend = '\0';
++        }
++        if (strlen(p) >= PROP_NAME_MAX) {
++            continue;
++        }
++        /* Update existing key if duplicated in build.prop. */
++        size_t idx = g_qnx_file_prop_count;
++        for (size_t i = 0; i < g_qnx_file_prop_count; i++) {
++            if (strcmp(g_qnx_file_props[i].key, p) == 0) {
++                idx = i;
++                break;
++            }
++        }
++        if (idx == g_qnx_file_prop_count) {
++            g_qnx_file_prop_count++;
++        }
++        snprintf(g_qnx_file_props[idx].key, PROP_NAME_MAX, "%s", p);
++        snprintf(g_qnx_file_props[idx].value, PROPERTY_VALUE_MAX, "%s", val);
++    }
++    fclose(fp);
++}
++
++static const char *qnx_lookup_prop(const char *key) {
++    pthread_once(&g_qnx_props_once, qnx_load_build_prop_once);
++    for (size_t i = 0; i < g_qnx_file_prop_count; i++) {
++        if (strcmp(g_qnx_file_props[i].key, key) == 0) {
++            return g_qnx_file_props[i].value;
++        }
++    }
++    size_t count = sizeof(kQnxDefaultProps) / sizeof(kQnxDefaultProps[0]);
++    for (size_t i = 0; i < count; i++) {
++        if (strcmp(kQnxDefaultProps[i].key, key) == 0) {
++            return kQnxDefaultProps[i].value;
++        }
++    }
++    return NULL;
++}
++
++static int qnx_copy_prop_val(char *value, const char *src) {
++    int len = (int)strlen(src);
++    if (len >= PROPERTY_VALUE_MAX) {
++        len = PROPERTY_VALUE_MAX - 1;
++    }
++    memcpy(value, src, (size_t)len);
++    value[len] = '\0';
++    return len;
++}
++#endif
++
+ int property_get(const char *key, char *value, const char *default_value)
+ {
+-    int len;
++    int len = 0;
++
++#ifdef __QNXNTO__
++    if (key && strncmp(key, "ro.", 3) == 0) {
++        const char *qval = qnx_lookup_prop(key);
++        if (qval != NULL) {
++            return qnx_copy_prop_val(value, qval);
++        }
++    }
++#endif
+ 
+-    len = __system_property_get(key, value);
++    len = key ? __system_property_get(key, value) : 0;
+     if(len > 0) {
+         return len;
+     }
++#ifdef __QNXNTO__
++    if (key) {
++        const char *qval = qnx_lookup_prop(key);
++        if (qval != NULL && qval[0] != '\0') {
++            return qnx_copy_prop_val(value, qval);
++        }
++    }
++#endif
+     if(default_value) {
+         len = strlen(default_value);
+         if (len >= PROPERTY_VALUE_MAX) {
+@@ -127,6 +275,8 @@ int property_get(const char *key, char *value, const char *default_value)
+         }
+         memcpy(value, default_value, len);
+         value[len] = '\0';
++    } else if (value) {
++        value[0] = '\0';
+     }
+     return len;
+ }
+diff --git a/libnativebridge/native_bridge.cc b/libnativebridge/native_bridge.cc
+index 32a65ea..552bb74 100644
+--- a/libnativebridge/native_bridge.cc
++++ b/libnativebridge/native_bridge.cc
+@@ -197,7 +197,9 @@ bool LoadNativeBridge(const char* nb_library_filename,
+     } else {
+       // Try to open the library.
+       void* handle = dlopen(nb_library_filename, RTLD_LAZY);
+-      if (handle != nullptr) {
++      if (handle == nullptr) {
++        ALOGE("Failed to dlopen native bridge %s: %s", nb_library_filename, dlerror());
++      } else {
+         callbacks = reinterpret_cast<NativeBridgeCallbacks*>(dlsym(handle,
+                                                                    kNativeBridgeInterfaceSymbol));
+         if (callbacks != nullptr) {
+@@ -277,7 +279,7 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
+   // Failure is not fatal and will keep the native bridge in kPreInitialized.
+   state = NativeBridgeState::kPreInitialized;
+ 
+-#ifndef __APPLE__
++#if !defined(__APPLE__) && !defined(__QNXNTO__)
+   if (instruction_set == nullptr) {
+     return true;
+   }
+@@ -314,9 +316,9 @@ bool PreInitializeNativeBridge(const char* app_data_dir_in, const char* instruct
+                                nullptr)) == -1) {   // "Data."
+     ALOGW("Failed to bind-mount %s as /proc/cpuinfo: %s", cpuinfo_path, strerror(errno));
+   }
+-#else  // __APPLE__
+-  UNUSED(instruction_set);
+-  ALOGW("Mac OS does not support bind-mounting. Host simulation of native bridge impossible.");
++#else  // __APPLE__ || __QNXNTO__
++  (void)instruction_set;
++  ALOGW("Mount namespace / bind-mount not used on this platform.");
+ #endif
+ 
+   return true;
+diff --git a/libutils/Looper.cpp b/libutils/Looper.cpp
+index 952c992..c13e84d 100644
+--- a/libutils/Looper.cpp
++++ b/libutils/Looper.cpp
+@@ -23,6 +23,17 @@
+ #include <inttypes.h>
+ #include <string.h>
+ #include <sys/eventfd.h>
++#include <fcntl.h>
++#include <unistd.h>
++
++static int sWakeWriteFd[4096];
++static struct WakePipeMapInit {
++    WakePipeMapInit() {
++        for (size_t i = 0; i < sizeof(sWakeWriteFd) / sizeof(sWakeWriteFd[0]); ++i) {
++            sWakeWriteFd[i] = -1;
++        }
++    }
++} gWakePipeMapInit;
+ #include <unistd.h>
+ 
+ 
+@@ -75,6 +86,19 @@ Looper::Looper(bool allowNonCallbacks) :
+         mPolling(false), mEpollFd(-1), mEpollRebuildRequired(false),
+         mNextRequestSeq(0), mResponseIndex(0), mNextMessageUptime(LLONG_MAX) {
+     mWakeEventFd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++    if (mWakeEventFd < 0) {
++        int pfd[2] = {-1, -1};
++        if (pipe(pfd) == 0) {
++            fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL, 0) | O_NONBLOCK);
++            fcntl(pfd[1], F_SETFL, fcntl(pfd[1], F_GETFL, 0) | O_NONBLOCK);
++            fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
++            fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
++            mWakeEventFd = pfd[0];
++            if (mWakeEventFd >= 0 && mWakeEventFd < 4096) {
++                sWakeWriteFd[mWakeEventFd] = pfd[1];
++            }
++        }
++    }
+     LOG_ALWAYS_FATAL_IF(mWakeEventFd < 0, "Could not make wake event fd: %s",
+                         strerror(errno));
+ 
+@@ -83,6 +107,11 @@ Looper::Looper(bool allowNonCallbacks) :
+ }
+ 
+ Looper::~Looper() {
++    int wfd = (mWakeEventFd >= 0 && mWakeEventFd < 4096) ? sWakeWriteFd[mWakeEventFd] : -1;
++    if (wfd >= 0) {
++        sWakeWriteFd[mWakeEventFd] = -1;
++        close(wfd);
++    }
+     close(mWakeEventFd);
+     if (mEpollFd >= 0) {
+         close(mEpollFd);
+@@ -409,9 +438,12 @@ void Looper::wake() {
+     ALOGD("%p ~ wake", this);
+ #endif
+ 
++    int wfd = (mWakeEventFd >= 0 && mWakeEventFd < 4096 && sWakeWriteFd[mWakeEventFd] >= 0)
++            ? sWakeWriteFd[mWakeEventFd] : mWakeEventFd;
+     uint64_t inc = 1;
+-    ssize_t nWrite = TEMP_FAILURE_RETRY(write(mWakeEventFd, &inc, sizeof(uint64_t)));
+-    if (nWrite != sizeof(uint64_t)) {
++    ssize_t expected = (wfd != mWakeEventFd) ? 1 : (ssize_t)sizeof(uint64_t);
++    ssize_t nWrite = TEMP_FAILURE_RETRY(write(wfd, &inc, (size_t)expected));
++    if (nWrite != expected) {
+         if (errno != EAGAIN) {
+             ALOGW("Could not write wake signal: %s", strerror(errno));
+         }
+@@ -423,8 +455,14 @@ void Looper::awoken() {
+     ALOGD("%p ~ awoken", this);
+ #endif
+ 
+-    uint64_t counter;
+-    TEMP_FAILURE_RETRY(read(mWakeEventFd, &counter, sizeof(uint64_t)));
++    if (mWakeEventFd >= 0 && mWakeEventFd < 4096 && sWakeWriteFd[mWakeEventFd] >= 0) {
++        char buf[64];
++        while (TEMP_FAILURE_RETRY(read(mWakeEventFd, buf, sizeof(buf))) > 0) {
++        }
++    } else {
++        uint64_t counter;
++        TEMP_FAILURE_RETRY(read(mWakeEventFd, &counter, sizeof(uint64_t)));
++    }
+ }
+ 
+ void Looper::pushResponse(int events, const Request& request) {

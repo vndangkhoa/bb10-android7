@@ -1,0 +1,1471 @@
+diff --git a/cmds/app_process/app_main.cpp b/cmds/app_process/app_main.cpp
+index 2e023825..9a035af9 100644
+--- a/cmds/app_process/app_main.cpp
++++ b/cmds/app_process/app_main.cpp
+@@ -78,6 +78,20 @@ public:
+ 
+     virtual void onStarted()
+     {
++#ifdef __QNXNTO__
++        const char* noBinder = getenv("AOSP7_NO_BINDER_POOL");
++        bool startBinder = (noBinder == nullptr || noBinder[0] == '\0' || strcmp(noBinder, "0") == 0);
++        if (startBinder) {
++            sp<ProcessState> proc = ProcessState::self();
++            ALOGV("App process: starting thread pool.\n");
++            proc->startThreadPool();
++        }
++        AndroidRuntime* ar = AndroidRuntime::getRuntime();
++        ar->callMain(mClassName, mClass, mArgs);
++        if (startBinder) {
++            IPCThreadState::self()->stopProcess();
++        }
++#else
+         sp<ProcessState> proc = ProcessState::self();
+         ALOGV("App process: starting thread pool.\n");
+         proc->startThreadPool();
+@@ -86,6 +100,7 @@ public:
+         ar->callMain(mClassName, mClass, mArgs);
+ 
+         IPCThreadState::self()->stopProcess();
++#endif
+     }
+ 
+     virtual void onZygoteInit()
+@@ -185,6 +200,7 @@ static const char ZYGOTE_NICE_NAME[] = "zygote";
+ 
+ int main(int argc, char* const argv[])
+ {
++#ifdef PR_SET_NO_NEW_PRIVS
+     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+         // Older kernels don't understand PR_SET_NO_NEW_PRIVS and return
+         // EINVAL. Don't die on such kernels.
+@@ -193,6 +209,7 @@ int main(int argc, char* const argv[])
+             return 12;
+         }
+     }
++#endif
+ 
+     AppRuntime runtime(argv[0], computeArgBlockSize(argc, argv));
+     // Process command line arguments
+diff --git a/core/java/android/app/ActivityManager.java b/core/java/android/app/ActivityManager.java
+index a1b34e67..8e1522ee 100644
+--- a/core/java/android/app/ActivityManager.java
++++ b/core/java/android/app/ActivityManager.java
+@@ -892,7 +892,8 @@ public class ActivityManager {
+         // vm heap size, and assume it is in megabytes and thus ends with "m".
+         String vmHeapSize = SystemProperties.get("dalvik.vm.heapgrowthlimit", "");
+         if (vmHeapSize != null && !"".equals(vmHeapSize)) {
+-            return Integer.parseInt(vmHeapSize.substring(0, vmHeapSize.length()-1));
++            int mb = Integer.parseInt(vmHeapSize.substring(0, vmHeapSize.length()-1));
++            return Math.min(mb, 96);
+         }
+         return staticGetLargeMemoryClass();
+     }
+@@ -919,7 +920,8 @@ public class ActivityManager {
+         // Really brain dead right now -- just take this from the configured
+         // vm heap size, and assume it is in megabytes and thus ends with "m".
+         String vmHeapSize = SystemProperties.get("dalvik.vm.heapsize", "16m");
+-        return Integer.parseInt(vmHeapSize.substring(0, vmHeapSize.length() - 1));
++        int mb = Integer.parseInt(vmHeapSize.substring(0, vmHeapSize.length() - 1));
++        return Math.min(mb, 128);
+     }
+ 
+     /**
+diff --git a/core/java/android/content/res/Resources.java b/core/java/android/content/res/Resources.java
+index ad113075..b5eb4ef6 100644
+--- a/core/java/android/content/res/Resources.java
++++ b/core/java/android/content/res/Resources.java
+@@ -590,7 +590,17 @@ public class Resources {
+      * @see #getDimensionPixelOffset
+      * @see #getDimensionPixelSize
+      */
++    private static boolean isBb10ZeroSystemBarDimen(int id) {
++        return id == com.android.internal.R.dimen.status_bar_height
++                || id == com.android.internal.R.dimen.navigation_bar_height
++                || id == com.android.internal.R.dimen.navigation_bar_height_landscape
++                || id == com.android.internal.R.dimen.navigation_bar_width;
++    }
++
+     public float getDimension(@DimenRes int id) throws NotFoundException {
++        if (isBb10ZeroSystemBarDimen(id)) {
++            return 0f;
++        }
+         final TypedValue value = obtainTempTypedValue();
+         try {
+             final ResourcesImpl impl = mResourcesImpl;
+@@ -625,6 +635,9 @@ public class Resources {
+      * @see #getDimensionPixelSize
+      */
+     public int getDimensionPixelOffset(@DimenRes int id) throws NotFoundException {
++        if (isBb10ZeroSystemBarDimen(id)) {
++            return 0;
++        }
+         final TypedValue value = obtainTempTypedValue();
+         try {
+             final ResourcesImpl impl = mResourcesImpl;
+@@ -661,6 +674,9 @@ public class Resources {
+      * @see #getDimensionPixelOffset
+      */
+     public int getDimensionPixelSize(@DimenRes int id) throws NotFoundException {
++        if (isBb10ZeroSystemBarDimen(id)) {
++            return 0;
++        }
+         final TypedValue value = obtainTempTypedValue();
+         try {
+             final ResourcesImpl impl = mResourcesImpl;
+diff --git a/core/java/android/hardware/location/ContextHubInfo.java b/core/java/android/hardware/location/ContextHubInfo.java
+index aaf6c57b..cdc297d3 100644
+--- a/core/java/android/hardware/location/ContextHubInfo.java
++++ b/core/java/android/hardware/location/ContextHubInfo.java
+@@ -25,7 +25,7 @@ import java.util.Arrays;
+  * @hide
+  */
+ @SystemApi
+-public class ContextHubInfo {
++public class ContextHubInfo implements android.os.Parcelable {
+     private int mId;
+     private String mName;
+     private String mVendor;
+diff --git a/core/java/android/hardware/location/ContextHubMessage.java b/core/java/android/hardware/location/ContextHubMessage.java
+index bca2ae6d..60eca7a2 100644
+--- a/core/java/android/hardware/location/ContextHubMessage.java
++++ b/core/java/android/hardware/location/ContextHubMessage.java
+@@ -27,7 +27,7 @@ import java.util.Arrays;
+  * @hide
+  */
+ @SystemApi
+-public class ContextHubMessage {
++public class ContextHubMessage implements android.os.Parcelable {
+     private int mType;
+     private int mVersion;
+     private byte[]mData;
+diff --git a/core/java/android/hardware/location/NanoApp.java b/core/java/android/hardware/location/NanoApp.java
+index 03ac4a2a..9ac41146 100644
+--- a/core/java/android/hardware/location/NanoApp.java
++++ b/core/java/android/hardware/location/NanoApp.java
+@@ -31,7 +31,7 @@ import android.util.Log;
+  * @hide
+  */
+ @SystemApi
+-public class NanoApp {
++public class NanoApp implements android.os.Parcelable {
+     private final String TAG = "NanoApp";
+ 
+     private final String UNKNOWN = "Unknown";
+diff --git a/core/java/android/hardware/location/NanoAppFilter.java b/core/java/android/hardware/location/NanoAppFilter.java
+index bf35a3d6..6421be90 100644
+--- a/core/java/android/hardware/location/NanoAppFilter.java
++++ b/core/java/android/hardware/location/NanoAppFilter.java
+@@ -26,7 +26,7 @@ import android.util.Log;
+  * @hide
+  */
+ @SystemApi
+-public class NanoAppFilter {
++public class NanoAppFilter implements android.os.Parcelable {
+ 
+     private static final String TAG = "NanoAppFilter";
+ 
+diff --git a/core/java/android/hardware/location/NanoAppInstanceInfo.java b/core/java/android/hardware/location/NanoAppInstanceInfo.java
+index ac6d83f6..a0e1309d 100644
+--- a/core/java/android/hardware/location/NanoAppInstanceInfo.java
++++ b/core/java/android/hardware/location/NanoAppInstanceInfo.java
+@@ -29,7 +29,7 @@ import libcore.util.EmptyArray;
+  * @hide
+  */
+ @SystemApi
+-public class NanoAppInstanceInfo {
++public class NanoAppInstanceInfo implements android.os.Parcelable {
+     private String mPublisher;
+     private String mName;
+ 
+diff --git a/core/java/android/view/Surface.java b/core/java/android/view/Surface.java
+index 22e68a3b..0cd1c04d 100644
+--- a/core/java/android/view/Surface.java
++++ b/core/java/android/view/Surface.java
+@@ -18,6 +18,7 @@ package android.view;
+ 
+ import android.annotation.IntDef;
+ import android.content.res.CompatibilityInfo.Translator;
++import android.graphics.Bitmap;
+ import android.graphics.Canvas;
+ import android.graphics.Matrix;
+ import android.graphics.Rect;
+@@ -28,6 +29,9 @@ import android.util.Log;
+ 
+ import java.lang.annotation.Retention;
+ import java.lang.annotation.RetentionPolicy;
++import java.lang.ref.WeakReference;
++import java.nio.ByteBuffer;
++import java.util.WeakHashMap;
+ 
+ import dalvik.system.CloseGuard;
+ 
+@@ -110,6 +114,156 @@ public class Surface implements Parcelable {
+     private HwuiContext mHwuiContext;
+ 
+     private boolean mIsSingleBuffered;
++    private boolean mBb10Software;
++    private SurfaceTexture mBb10St;
++
++    /** @hide */
++    public static volatile int sBb10VideoFrameGen = 0;
++    /** @hide */
++    public static volatile View sBb10LastVideoView = null;
++
++    private static final Object sBb10Lock = new Object();
++    private static final WeakHashMap<SurfaceTexture, WeakReference<View>> sBb10StOwners = new WeakHashMap<>();
++    private static final WeakHashMap<Surface, WeakReference<View>> sBb10SurfOwners = new WeakHashMap<>();
++    private static final WeakHashMap<SurfaceTexture, Bitmap> sBb10StFrames = new WeakHashMap<>();
++    private static final WeakHashMap<Surface, Bitmap> sBb10SurfFrames = new WeakHashMap<>();
++    private static final WeakHashMap<Surface, Bitmap> sBb10SurfFramesBack = new WeakHashMap<>();
++
++    /** @hide */
++    public static void bb10RegisterSurfaceTextureOwner(SurfaceTexture st, View owner) {
++        if (st == null || owner == null) return;
++        synchronized (sBb10Lock) {
++            WeakReference<View> existing = sBb10StOwners.get(st);
++            if (existing != null && existing.get() == owner) return;
++            sBb10StOwners.put(st, new WeakReference<View>(owner));
++        }
++    }
++
++    /** @hide */
++    public static void bb10RegisterSurfaceOwner(Surface s, View owner) {
++        if (s == null || owner == null) return;
++        synchronized (sBb10Lock) {
++            WeakReference<View> existing = sBb10SurfOwners.get(s);
++            if (existing != null && existing.get() == owner) return;
++            sBb10SurfOwners.put(s, new WeakReference<View>(owner));
++        }
++    }
++
++    /** @hide */
++    public static void bb10UnregisterSurfaceTextureOwner(SurfaceTexture st, View owner) {
++        synchronized (sBb10Lock) {
++            if (st != null) {
++                WeakReference<View> ref = sBb10StOwners.get(st);
++                View cur = ref != null ? ref.get() : null;
++                if (cur == null || cur == owner) {
++                    sBb10StOwners.remove(st);
++                    sBb10StFrames.remove(st);
++                }
++            }
++            if (owner != null && sBb10LastVideoView == owner) {
++                sBb10LastVideoView = null;
++            }
++        }
++    }
++
++    /** @hide */
++    public static void bb10UnregisterSurfaceOwner(Surface s, View owner) {
++        synchronized (sBb10Lock) {
++            if (s != null) {
++                WeakReference<View> ref = sBb10SurfOwners.get(s);
++                View cur = ref != null ? ref.get() : null;
++                if (cur == null || cur == owner) {
++                    sBb10SurfOwners.remove(s);
++                    sBb10SurfFrames.remove(s);
++                    sBb10SurfFramesBack.remove(s);
++                }
++            }
++            if (owner != null && sBb10LastVideoView == owner) {
++                sBb10LastVideoView = null;
++            }
++        }
++    }
++
++    /** @hide */
++    public void bb10MarkSoftware() {
++        synchronized (mLock) {
++            mBb10Software = true;
++        }
++    }
++
++    /** @hide */
++    public boolean isBb10Software() {
++        synchronized (mLock) {
++            return mBb10Software;
++        }
++    }
++
++    /** @hide */
++    public static Bitmap bb10GetFrameBitmap(SurfaceTexture st) {
++        if (st == null) return null;
++        synchronized (sBb10Lock) {
++            return sBb10StFrames.get(st);
++        }
++    }
++
++    /** @hide */
++    public static Bitmap bb10GetFrameBitmap(Surface s) {
++        if (s == null) return null;
++        synchronized (sBb10Lock) {
++            return sBb10SurfFrames.get(s);
++        }
++    }
++
++    /** @hide */
++    public static void bb10OnVideoFrame(Surface s, ByteBuffer rgba, int w, int h) {
++        if (s == null || rgba == null || w <= 0 || h <= 0) return;
++        View owner = null;
++        synchronized (sBb10Lock) {
++            Bitmap front = sBb10SurfFrames.get(s);
++            if (front == null && s.mBb10St != null) {
++                front = sBb10StFrames.get(s.mBb10St);
++            }
++            Bitmap back = sBb10SurfFramesBack.get(s);
++            if (back == null || back.isRecycled() || back == front
++                    || back.getWidth() != w || back.getHeight() != h) {
++                back = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
++                back.setHasAlpha(false);
++            }
++            rgba.rewind();
++            back.copyPixelsFromBuffer(rgba);
++            sBb10SurfFrames.put(s, back);
++            if (front != null && !front.isRecycled()) {
++                sBb10SurfFramesBack.put(s, front);
++            }
++            if (s.mBb10St != null) {
++                sBb10StFrames.put(s.mBb10St, back);
++            }
++            WeakReference<View> ownerRef = sBb10SurfOwners.get(s);
++            owner = ownerRef != null ? ownerRef.get() : null;
++            if (owner == null && s.mBb10St != null) {
++                WeakReference<View> stRef = sBb10StOwners.get(s.mBb10St);
++                owner = stRef != null ? stRef.get() : null;
++            }
++            if (!sBb10LoggedFirstFrame || (owner == null && !sBb10LoggedNullOwner)) {
++                sBb10LoggedFirstFrame = true;
++                if (owner == null) sBb10LoggedNullOwner = true;
++                Log.i(TAG, "BB10_SURF_FRAME surf=" + s + " st=" + (s.mBb10St != null)
++                        + " owner=" + (owner != null ? owner.getClass().getSimpleName() : "null")
++                        + " size=" + w + "x" + h);
++            }
++        }
++        if (owner != null && owner.isAttachedToWindow()) {
++            sBb10LastVideoView = owner;
++        } else {
++            View last = sBb10LastVideoView;
++            if (last != null && !last.isAttachedToWindow()) {
++                sBb10LastVideoView = null;
++            }
++        }
++        sBb10VideoFrameGen++;
++    }
++    private static boolean sBb10LoggedFirstFrame = false;
++    private static boolean sBb10LoggedNullOwner = false;
+ 
+     /** @hide */
+     @Retention(RetentionPolicy.SOURCE)
+@@ -174,9 +328,23 @@ public class Surface implements Parcelable {
+             throw new IllegalArgumentException("surfaceTexture must not be null");
+         }
+         mIsSingleBuffered = surfaceTexture.isSingleBuffered();
++        mBb10St = surfaceTexture;
+         synchronized (mLock) {
+             mName = surfaceTexture.toString();
+-            setNativeObjectLocked(nativeCreateFromSurfaceTexture(surfaceTexture));
++            long nat = 0;
++            try {
++                nat = nativeCreateFromSurfaceTexture(surfaceTexture);
++            } catch (Throwable ignored) {}
++            if (nat == 0) {
++                mBb10Software = true;
++            }
++            setNativeObjectLocked(nat);
++        }
++        synchronized (sBb10Lock) {
++            WeakReference<View> ownerRef = sBb10StOwners.get(surfaceTexture);
++            if (ownerRef != null && ownerRef.get() != null) {
++                sBb10SurfOwners.put(this, ownerRef);
++            }
+         }
+     }
+ 
+@@ -206,6 +374,7 @@ public class Surface implements Parcelable {
+      */
+     public void release() {
+         synchronized (mLock) {
++            mBb10Software = false;
+             if (mNativeObject != 0) {
+                 nativeRelease(mNativeObject);
+                 setNativeObjectLocked(0);
+@@ -215,6 +384,15 @@ public class Surface implements Parcelable {
+                 mHwuiContext = null;
+             }
+         }
++        synchronized (sBb10Lock) {
++            WeakReference<View> ref = sBb10SurfOwners.remove(this);
++            sBb10SurfFrames.remove(this);
++            sBb10SurfFramesBack.remove(this);
++            View owner = ref != null ? ref.get() : null;
++            if (owner != null && sBb10LastVideoView == owner) {
++                sBb10LastVideoView = null;
++            }
++        }
+     }
+ 
+     /**
+@@ -235,6 +413,7 @@ public class Surface implements Parcelable {
+      */
+     public boolean isValid() {
+         synchronized (mLock) {
++            if (mBb10Software) return true;
+             if (mNativeObject == 0) return false;
+             return nativeIsValid(mNativeObject);
+         }
+@@ -521,7 +700,7 @@ public class Surface implements Parcelable {
+     }
+ 
+     private void checkNotReleasedLocked() {
+-        if (mNativeObject == 0) {
++        if (mNativeObject == 0 && !mBb10Software) {
+             throw new IllegalStateException("Surface has already been released.");
+         }
+     }
+@@ -554,6 +733,7 @@ public class Surface implements Parcelable {
+     void forceScopedDisconnect() {
+         synchronized (mLock) {
+             checkNotReleasedLocked();
++            if (mNativeObject == 0) return;
+             int err = nativeForceScopedDisconnect(mNativeObject);
+             if (err != 0) {
+                 throw new RuntimeException("Failed to disconnect Surface instance (bad object?)");
+diff --git a/core/java/android/view/SurfaceView.java b/core/java/android/view/SurfaceView.java
+index 4b9a5708..72175336 100644
+--- a/core/java/android/view/SurfaceView.java
++++ b/core/java/android/view/SurfaceView.java
+@@ -21,7 +21,9 @@ import com.android.internal.view.BaseIWindow;
+ import android.content.Context;
+ import android.content.res.Configuration;
+ import android.content.res.CompatibilityInfo.Translator;
++import android.graphics.Bitmap;
+ import android.graphics.Canvas;
++import android.graphics.Paint;
+ import android.graphics.PixelFormat;
+ import android.graphics.PorterDuff;
+ import android.graphics.Rect;
+@@ -287,6 +289,7 @@ public class SurfaceView extends View {
+         }
+         mSession = null;
+         mLayout.token = null;
++        Surface.bb10UnregisterSurfaceOwner(mSurface, this);
+ 
+         super.onDetachedFromWindow();
+     }
+@@ -339,11 +342,20 @@ public class SurfaceView extends View {
+ 
+     @Override
+     public void draw(Canvas canvas) {
+-        if (mWindowType != WindowManager.LayoutParams.TYPE_APPLICATION_PANEL) {
+-            // draw() is not called when SKIP_DRAW is set
+-            if ((mPrivateFlags & PFLAG_SKIP_DRAW) == 0) {
+-                // punch a whole in the view-hierarchy below us
+-                canvas.drawColor(0, PorterDuff.Mode.CLEAR);
++        Bitmap bmp = Surface.bb10GetFrameBitmap(mSurface);
++        if (bmp != null && !bmp.isRecycled() && getWidth() > 0 && getHeight() > 0) {
++            if (mBb10DstRect == null) mBb10DstRect = new Rect();
++            if (mBb10Paint == null) {
++                mBb10Paint = new Paint();
++                mBb10Paint.setFilterBitmap(true);
++                mBb10Paint.setDither(false);
++            }
++            mBb10DstRect.set(0, 0, getWidth(), getHeight());
++            canvas.drawBitmap(bmp, null, mBb10DstRect, mBb10Paint);
++            if (!mBb10LoggedDraw) {
++                mBb10LoggedDraw = true;
++                Log.i(TAG, "BB10_SV_DRAW w=" + getWidth() + " h=" + getHeight()
++                        + " bmp=" + bmp.getWidth() + "x" + bmp.getHeight());
+             }
+         }
+         super.draw(canvas);
+@@ -351,15 +363,32 @@ public class SurfaceView extends View {
+ 
+     @Override
+     protected void dispatchDraw(Canvas canvas) {
+-        if (mWindowType != WindowManager.LayoutParams.TYPE_APPLICATION_PANEL) {
+-            // if SKIP_DRAW is cleared, draw() has already punched a hole
+-            if ((mPrivateFlags & PFLAG_SKIP_DRAW) == PFLAG_SKIP_DRAW) {
+-                // punch a whole in the view-hierarchy below us
+-                canvas.drawColor(0, PorterDuff.Mode.CLEAR);
++        if ((mPrivateFlags & PFLAG_SKIP_DRAW) == PFLAG_SKIP_DRAW) {
++            Bitmap bmp = Surface.bb10GetFrameBitmap(mSurface);
++            if (bmp != null && !bmp.isRecycled() && getWidth() > 0 && getHeight() > 0) {
++                if (mBb10DstRect == null) mBb10DstRect = new Rect();
++                if (mBb10Paint == null) {
++                    mBb10Paint = new Paint();
++                    mBb10Paint.setFilterBitmap(true);
++                    mBb10Paint.setDither(false);
++                } else {
++                    mBb10Paint.setFilterBitmap(true);
++                }
++                mBb10DstRect.set(0, 0, getWidth(), getHeight());
++                canvas.drawBitmap(bmp, null, mBb10DstRect, mBb10Paint);
++                if (!mBb10LoggedDraw) {
++                    mBb10LoggedDraw = true;
++                    Log.i(TAG, "BB10_SV_DRAW w=" + getWidth() + " h=" + getHeight()
++                            + " bmp=" + bmp.getWidth() + "x" + bmp.getHeight());
++                }
+             }
+         }
+         super.dispatchDraw(canvas);
+     }
++    private Rect mBb10DstRect;
++    private Paint mBb10Paint;
++    private boolean mBb10LoggedSoft = false;
++    private boolean mBb10LoggedDraw = false;
+ 
+     /**
+      * Control whether the surface view's surface is placed on top of another
+@@ -604,9 +633,21 @@ public class SurfaceView extends View {
+                         }
+                     }
+ 
+-                    mSurface.transferFrom(mNewSurface);
++                    if (!mSurface.isBb10Software()) {
++                        mSurface.transferFrom(mNewSurface);
++                    }
++                    if (!mSurface.isValid() && myWidth > 0 && myHeight > 0) {
++                        mSurface.bb10MarkSoftware();
++                        Surface.bb10RegisterSurfaceOwner(mSurface, this);
++                        if (!mBb10LoggedSoft) {
++                            mBb10LoggedSoft = true;
++                            Log.i(TAG, "BB10_SV_SOFT w=" + myWidth + " h=" + myHeight);
++                        }
++                    } else if (mSurface.isBb10Software()) {
++                        Surface.bb10RegisterSurfaceOwner(mSurface, this);
++                    }
+                     if (visible && mSurface.isValid()) {
+-                        if (!mSurfaceCreated && (surfaceChanged || visibleChanged)) {
++                        if (!mSurfaceCreated && (surfaceChanged || visibleChanged || (mSurface.isBb10Software() && myWidth > 0 && myHeight > 0))) {
+                             mSurfaceCreated = true;
+                             mIsCreating = true;
+                             if (DEBUG) Log.i(TAG, System.identityHashCode(this) + " "
+diff --git a/core/java/android/view/TextureView.java b/core/java/android/view/TextureView.java
+index 645ab5cd..325d6621 100644
+--- a/core/java/android/view/TextureView.java
++++ b/core/java/android/view/TextureView.java
+@@ -250,9 +250,10 @@ public class TextureView extends View {
+             }
+ 
+             synchronized (mNativeWindowLock) {
+-                nDestroyNativeWindow();
++                try { nDestroyNativeWindow(); } catch (Throwable ignored) {}
+             }
+ 
++            Surface.bb10UnregisterSurfaceTextureOwner(mSurface, this);
+             if (shouldRelease) {
+                 mSurface.release();
+             }
+@@ -344,8 +345,49 @@ public class TextureView extends View {
+                 mLayer.setLayerPaint(mLayerPaint); // ensure layer paint is up to date
+                 displayListCanvas.drawHardwareLayer(layer);
+             }
++        } else {
++            int w = getWidth();
++            int h = getHeight();
++            if (mSurface == null && w > 0 && h > 0) {
++                mSurface = new SurfaceTexture(false);
++                Surface.bb10RegisterSurfaceTextureOwner(mSurface, this);
++                Log.i(LOG_TAG, "BB10_TV_AVAIL w=" + w + " h=" + h + " listener=" + (mListener != null));
++                if (mListener != null) {
++                    mListener.onSurfaceTextureAvailable(mSurface, w, h);
++                }
++            } else if (mSurface != null) {
++                Surface.bb10RegisterSurfaceTextureOwner(mSurface, this);
++            }
++            if (mSurface != null && w > 0 && h > 0) {
++                Bitmap bmp = Surface.bb10GetFrameBitmap(mSurface);
++                if (bmp != null && !bmp.isRecycled()) {
++                    canvas.save();
++                    if (!mMatrix.isIdentity()) {
++                        canvas.concat(mMatrix);
++                    }
++                    if (mBb10DstRect == null) mBb10DstRect = new Rect();
++                    mBb10DstRect.set(0, 0, w, h);
++                    canvas.drawBitmap(bmp, null, mBb10DstRect, mLayerPaint);
++                    canvas.restore();
++                    if (!mBb10LoggedDraw) {
++                        mBb10LoggedDraw = true;
++                        Log.i(LOG_TAG, "BB10_TV_DRAW w=" + w + " h=" + h
++                                + " bmp=" + bmp.getWidth() + "x" + bmp.getHeight());
++                    }
++                    int gen = Surface.sBb10VideoFrameGen;
++                    if (mBb10LastFrameGen != gen) {
++                        mBb10LastFrameGen = gen;
++                        if (mListener != null) {
++                            mListener.onSurfaceTextureUpdated(mSurface);
++                        }
++                    }
++                }
++            }
+         }
+     }
++    private Rect mBb10DstRect;
++    private int mBb10LastFrameGen = -1;
++    private boolean mBb10LoggedDraw = false;
+ 
+     /**
+      * Subclasses of TextureView cannot do their own rendering
+@@ -607,6 +649,12 @@ public class TextureView extends View {
+ 
+             if (mLayer != null) {
+                 mLayer.copyInto(bitmap);
++            } else {
++                Bitmap frame = Surface.bb10GetFrameBitmap(mSurface);
++                if (frame != null && !frame.isRecycled()) {
++                    Canvas c = new Canvas(bitmap);
++                    c.drawBitmap(frame, null, new Rect(0, 0, bitmap.getWidth(), bitmap.getHeight()), null);
++                }
+             }
+         }
+         return bitmap;
+@@ -745,11 +793,12 @@ public class TextureView extends View {
+                     "released SurfaceTexture");
+         }
+         if (mSurface != null) {
+-            nDestroyNativeWindow();
++            try { nDestroyNativeWindow(); } catch (Throwable ignored) {}
+             mSurface.release();
+         }
+         mSurface = surfaceTexture;
+-        nCreateNativeWindow(mSurface);
++        Surface.bb10RegisterSurfaceTextureOwner(mSurface, this);
++        try { nCreateNativeWindow(mSurface); } catch (Throwable ignored) {}
+ 
+         /*
+          * If the view is visible and we already made a layer, update the
+diff --git a/core/java/com/android/internal/util/Predicates.java b/core/java/com/android/internal/util/Predicates.java
+index f5051e42..17fbafb9 100644
+--- a/core/java/com/android/internal/util/Predicates.java
++++ b/core/java/com/android/internal/util/Predicates.java
+@@ -33,7 +33,7 @@ public class Predicates {
+      * will be "short-circuited" as soon as the answer is determined.
+      */
+     public static <T> Predicate<T> and(Predicate<? super T>... components) {
+-        return and(Arrays.asList(components));
++        return and(Arrays.<Predicate<? super T>>asList(components));
+     }
+ 
+     /**
+@@ -54,7 +54,7 @@ public class Predicates {
+      * will be "short-circuited" as soon as the answer is determined.
+      */
+     public static <T> Predicate<T> or(Predicate<? super T>... components) {
+-        return or(Arrays.asList(components));
++        return or(Arrays.<Predicate<? super T>>asList(components));
+     }
+ 
+     /**
+diff --git a/core/jni/AndroidRuntime.cpp b/core/jni/AndroidRuntime.cpp
+index 174d382c..9a109317 100644
+--- a/core/jni/AndroidRuntime.cpp
++++ b/core/jni/AndroidRuntime.cpp
+@@ -47,6 +47,9 @@
+ 
+ #include <string>
+ #include <vector>
++#ifdef __QNXNTO__
++#include <dlfcn.h>
++#endif
+ 
+ 
+ using namespace android;
+@@ -686,7 +689,11 @@ int AndroidRuntime::startVm(JavaVM** pJavaVM, JNIEnv** pEnv, bool zygote)
+      * values should be specified in a product property override.
+      */
+     parseRuntimeOption("dalvik.vm.heapstartsize", heapstartsizeOptsBuf, "-Xms", "4m");
++#ifdef __QNXNTO__
++    parseRuntimeOption("dalvik.vm.heapsize", heapsizeOptsBuf, "-Xmx", "32m");
++#else
+     parseRuntimeOption("dalvik.vm.heapsize", heapsizeOptsBuf, "-Xmx", "16m");
++#endif
+ 
+     parseRuntimeOption("dalvik.vm.heapgrowthlimit", heapgrowthlimitOptsBuf, "-XX:HeapGrowthLimit=");
+     parseRuntimeOption("dalvik.vm.heapminfree", heapminfreeOptsBuf, "-XX:HeapMinFree=");
+@@ -761,6 +768,20 @@ int AndroidRuntime::startVm(JavaVM** pJavaVM, JNIEnv** pEnv, bool zygote)
+                             "--compiler-filter=", "-Ximage-compiler-option");
+     }
+ 
++#ifdef __QNXNTO__
++    {
++        const char* ar = getenv("ANDROID_ROOT");
++        std::string preloadedPath = std::string(ar ? ar : "/system") + "/etc/preloaded-classes";
++        if (hasFile(preloadedPath.c_str())) {
++            static char qnxPreloadedOpt[PATH_MAX + 32];
++            snprintf(qnxPreloadedOpt, sizeof(qnxPreloadedOpt), "--image-classes=%s", preloadedPath.c_str());
++            addOption("-Ximage-compiler-option");
++            addOption(qnxPreloadedOpt);
++        } else {
++            ALOGW("preloaded-classes not found at %s (continuing on QNX)\n", preloadedPath.c_str());
++        }
++    }
++#else
+     // Make sure there is a preloaded-classes file.
+     if (!hasFile("/system/etc/preloaded-classes")) {
+         ALOGE("Missing preloaded-classes file, /system/etc/preloaded-classes not found: %s\n",
+@@ -769,6 +790,7 @@ int AndroidRuntime::startVm(JavaVM** pJavaVM, JNIEnv** pEnv, bool zygote)
+     }
+     addOption("-Ximage-compiler-option");
+     addOption("--image-classes=/system/etc/preloaded-classes");
++#endif
+ 
+     // If there is a compiled-classes file, push it.
+     if (hasFile("/system/etc/compiled-classes")) {
+@@ -890,8 +912,12 @@ int AndroidRuntime::startVm(JavaVM** pJavaVM, JNIEnv** pEnv, bool zygote)
+ #endif  // defined(__LP64__)
+     property_get(cpu_abilist_property_name, propBuf, "");
+     if (propBuf[0] == '\0') {
++#ifdef __QNXNTO__
++        strlcpy(propBuf, "armeabi-v7a,armeabi", sizeof(propBuf));
++#else
+         ALOGE("%s is not expected to be empty", cpu_abilist_property_name);
+         return -1;
++#endif
+     }
+     snprintf(cpuAbiListBuf, sizeof(cpuAbiListBuf), "--cpu-abilist=%s", propBuf);
+     addOption(cpuAbiListBuf);
+@@ -974,6 +1000,57 @@ jstring AndroidRuntime::NewStringLatin1(JNIEnv* env, const char* bytes) {
+  */
+ void AndroidRuntime::start(const char* className, const Vector<String8>& options, bool zygote)
+ {
++#ifdef __QNXNTO__
++    const char* dex2oat_args = getenv("AOSP7_DEX2OAT_ARGS");
++    if (dex2oat_args != nullptr && dex2oat_args[0] != '\0') {
++        void* handle = dlopen("libdex2oat.so", RTLD_NOW);
++        if (!handle) {
++            fprintf(stderr, "DEX2OAT_HOOK dlopen failed: %s\n", dlerror());
++            _exit(127);
++        }
++        using MainFn = int (*)(int, char**);
++        auto fn = reinterpret_cast<MainFn>(dlsym(handle, "bb10_dex2oat_main"));
++        if (!fn) {
++            fprintf(stderr, "DEX2OAT_HOOK dlsym failed: %s\n", dlerror());
++            _exit(126);
++        }
++        {
++            auto dumpLib = [](const char* tag, const void* addr) {
++                Dl_info di;
++                if (addr != nullptr && dladdr(const_cast<void*>(addr), &di) != 0) {
++                    fprintf(stderr, "DEX2OAT_HOOK lib=%s file=%s base=%p\n", tag,
++                            di.dli_fname ? di.dli_fname : "?", di.dli_fbase);
++                } else {
++                    fprintf(stderr, "DEX2OAT_HOOK lib=%s unresolved\n", tag);
++                }
++            };
++            dumpLib("libdex2oat", reinterpret_cast<const void*>(fn));
++            dumpLib("libart-compiler", dlsym(handle, "jit_load"));
++            dumpLib("libart", dlsym(RTLD_DEFAULT, "JNI_CreateJavaVM"));
++            dumpLib("libandroid_runtime", reinterpret_cast<const void*>(&register_android_os_Process));
++            fflush(stderr);
++        }
++        std::vector<std::string> storage;
++        storage.push_back("dex2oat");
++        const char* p = dex2oat_args;
++        while (*p) {
++            const char* nl = strchr(p, '\n');
++            if (!nl) {
++                if (*p) storage.emplace_back(p);
++                break;
++            }
++            if (nl > p) storage.emplace_back(p, nl - p);
++            p = nl + 1;
++        }
++        std::vector<char*> argv;
++        for (auto& s : storage) argv.push_back(&s[0]);
++        argv.push_back(nullptr);
++        int rc = fn(static_cast<int>(storage.size()), argv.data());
++        fflush(stdout);
++        fflush(stderr);
++        _exit(rc);
++    }
++#endif
+     ALOGD(">>>>>> START %s uid %d <<<<<<\n",
+             className != NULL ? className : "(unknown)", getuid());
+ 
+diff --git a/core/jni/android_app_ApplicationLoaders.cpp b/core/jni/android_app_ApplicationLoaders.cpp
+index 3e7c039e..14c951ff 100644
+--- a/core/jni/android_app_ApplicationLoaders.cpp
++++ b/core/jni/android_app_ApplicationLoaders.cpp
+@@ -24,6 +24,12 @@
+ 
+ static void setupVulkanLayerPath_native(JNIEnv* env, jobject clazz,
+         jobject classLoader, jstring librarySearchPath) {
++#ifdef __QNXNTO__
++    (void)env;
++    (void)clazz;
++    (void)classLoader;
++    (void)librarySearchPath;
++#else
+     android_namespace_t* ns = android::FindNamespaceByClassLoader(env, classLoader);
+     ScopedUtfChars layerPathChars(env, librarySearchPath);
+ 
+@@ -35,6 +41,7 @@ static void setupVulkanLayerPath_native(JNIEnv* env, jobject clazz,
+         ALOGD("ignored Vulkan layer search path %s for namespace %p",
+                 layerPathChars.c_str(), ns);
+     }
++#endif
+ }
+ 
+ static const JNINativeMethod g_methods[] = {
+diff --git a/core/jni/android_util_Process.cpp b/core/jni/android_util_Process.cpp
+index 2ac4f9d3..f18f8bb3 100644
+--- a/core/jni/android_util_Process.cpp
++++ b/core/jni/android_util_Process.cpp
+@@ -241,7 +241,11 @@ void android_os_Process_setProcessGroup(JNIEnv* env, jobject clazz, int pid, jin
+         t_pri = getpriority(PRIO_PROCESS, t_pid);
+ 
+         if (t_pri <= ANDROID_PRIORITY_AUDIO) {
++#ifdef SCHED_RESET_ON_FORK
+             int scheduler = sched_getscheduler(t_pid) & ~SCHED_RESET_ON_FORK;
++#else
++            int scheduler = sched_getscheduler(t_pid);
++#endif
+             if ((scheduler == SCHED_FIFO) || (scheduler == SCHED_RR)) {
+                 // This task wants to stay in its current audio group so it can keep its budget
+                 // don't update its cpuset or cgroup
+@@ -376,6 +380,17 @@ static void get_cpuset_cores_for_policy(SchedPolicy policy, cpu_set_t *cpu_set)
+  * cpuset corresponding to the SchedPolicy and store
+  * them in the passed in cpu_set_t
+  */
++#ifdef __QNXNTO__
++jintArray android_os_Process_getExclusiveCores(JNIEnv* env, jobject clazz) {
++    (void)clazz;
++    jintArray cpus = env->NewIntArray(0);
++    if (cpus == NULL) {
++        jniThrowException(env, "java/lang/OutOfMemoryError", NULL);
++        return NULL;
++    }
++    return cpus;
++}
++#else
+ void get_exclusive_cpuset_cores(SchedPolicy policy, cpu_set_t *cpu_set) {
+ #ifdef ENABLE_CPUSETS
+     int i;
+@@ -424,6 +439,7 @@ jintArray android_os_Process_getExclusiveCores(JNIEnv* env, jobject clazz) {
+     env->ReleaseIntArrayElements(cpus, cpu_elements, 0);
+     return cpus;
+ }
++#endif
+ 
+ static void android_os_Process_setCanSelfBackground(JNIEnv* env, jobject clazz, jboolean bgOk) {
+     // Establishes the calling thread as illegal to put into the background.
+@@ -493,7 +509,13 @@ void android_os_Process_setThreadPriority(JNIEnv* env, jobject clazz,
+     }
+ #endif
+ 
++#ifdef __QNXNTO__
++    (void)pid;
++    (void)pri;
++    int rc = 0;
++#else
+     int rc = androidSetThreadPriority(pid, pri);
++#endif
+     if (rc != 0) {
+         if (rc == INVALID_OPERATION) {
+             signalExceptionForPriorityError(env, errno, pid);
+@@ -515,6 +537,10 @@ void android_os_Process_setCallingThreadPriority(JNIEnv* env, jobject clazz,
+ jint android_os_Process_getThreadPriority(JNIEnv* env, jobject clazz,
+                                               jint pid)
+ {
++#ifdef __QNXNTO__
++    (void)pid;
++    return 0;
++#else
+     errno = 0;
+     jint pri = getpriority(PRIO_PROCESS, pid);
+     if (errno != 0) {
+@@ -522,6 +548,7 @@ jint android_os_Process_getThreadPriority(JNIEnv* env, jobject clazz,
+     }
+     //ALOGI("Returning priority of %" PRId32 ": %" PRId32 "\n", pid, pri);
+     return pri;
++#endif
+ }
+ 
+ jboolean android_os_Process_setSwappiness(JNIEnv *env, jobject clazz,
+diff --git a/core/jni/com_android_internal_os_Zygote.cpp b/core/jni/com_android_internal_os_Zygote.cpp
+index f94c8615..30747a42 100644
+--- a/core/jni/com_android_internal_os_Zygote.cpp
++++ b/core/jni/com_android_internal_os_Zygote.cpp
+@@ -16,9 +16,11 @@
+ 
+ #define LOG_TAG "Zygote"
+ 
++#ifndef __QNXNTO__
+ // sys/mount.h has to come before linux/fs.h due to redefinition of MS_RDONLY, MS_BIND, etc
+ #include <sys/mount.h>
+ #include <linux/fs.h>
++#endif
+ 
+ #include <list>
+ #include <sstream>
+@@ -27,13 +29,17 @@
+ #include <fcntl.h>
+ #include <grp.h>
+ #include <inttypes.h>
++#ifndef __QNXNTO__
+ #include <mntent.h>
++#endif
+ #include <paths.h>
+ #include <signal.h>
+ #include <stdlib.h>
++#ifndef __QNXNTO__
+ #include <sys/capability.h>
+ #include <sys/personality.h>
+ #include <sys/prctl.h>
++#endif
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -46,7 +52,9 @@
+ #include <cutils/sched_policy.h>
+ #include <private/android_filesystem_config.h>
+ #include <utils/String8.h>
++#ifndef __QNXNTO__
+ #include <selinux/android.h>
++#endif
+ #include <processgroup/processgroup.h>
+ 
+ #include "core_jni_helpers.h"
+@@ -54,7 +62,14 @@
+ #include "ScopedLocalRef.h"
+ #include "ScopedPrimitiveArray.h"
+ #include "ScopedUtfChars.h"
++#ifndef __QNXNTO__
+ #include "fd_utils-inl.h"
++#else
++#define CAP_NET_BIND_SERVICE 10
++#define CAP_NET_RAW          13
++#define CAP_BLOCK_SUSPEND    36
++#define CAP_WAKE_ALARM       35
++#endif
+ 
+ #include "nativebridge/native_bridge.h"
+ 
+@@ -217,6 +232,7 @@ static void SetRLimits(JNIEnv* env, jobjectArray javaRlimits) {
+ // The debug malloc library needs to know whether it's the zygote or a child.
+ extern "C" int gMallocLeakZygoteChild;
+ 
++#ifndef __QNXNTO__
+ static void EnableKeepCapabilities(JNIEnv* env) {
+   int rc = prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0);
+   if (rc == -1) {
+@@ -265,7 +281,13 @@ static void SetSchedulerPolicy(JNIEnv* env) {
+   }
+ }
+ 
++#endif
++
+ static int UnmountTree(const char* path) {
++#ifdef __QNXNTO__
++    (void)path;
++    return 0;
++#else
+     size_t path_len = strlen(path);
+ 
+     FILE* fp = setmntent("/proc/mounts", "r");
+@@ -291,12 +313,19 @@ static int UnmountTree(const char* path) {
+         }
+     }
+     return 0;
++#endif
+ }
+ 
+ // Create a private mount namespace and bind mount appropriate emulated
+ // storage for the given user.
+ static bool MountEmulatedStorage(uid_t uid, jint mount_mode,
+         bool force_mount_namespace) {
++#ifdef __QNXNTO__
++    (void)uid;
++    (void)mount_mode;
++    (void)force_mount_namespace;
++    return true;
++#else
+     // See storage config details at http://source.android.com/tech/storage/
+ 
+     // Create a second private mount namespace for our process
+@@ -335,10 +364,11 @@ static bool MountEmulatedStorage(uid_t uid, jint mount_mode,
+     }
+ 
+     return true;
++#endif
+ }
+ 
+ static bool NeedsNoRandomizeWorkaround() {
+-#if !defined(__arm__)
++#if !defined(__arm__) || defined(__QNXNTO__)
+     return false;
+ #else
+     int major;
+@@ -437,8 +467,10 @@ static void SetForkLoad(bool boost) {
+ }
+ #endif
+ 
++#ifndef __QNXNTO__
+ // The list of open zygote file descriptors.
+ static FileDescriptorTable* gOpenFdTable = NULL;
++#endif
+ 
+ // Utility routine to fork zygote and specialize the child process.
+ static pid_t ForkAndSpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArray javaGids,
+@@ -472,6 +504,7 @@ static pid_t ForkAndSpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArra
+   // file descriptors.
+   __android_log_close();
+ 
++#ifndef __QNXNTO__
+   // If this is the first fork for this zygote, create the open FD table.
+   // If it isn't, we just need to check whether the list of open files has
+   // changed (and it shouldn't in the normal case).
+@@ -483,6 +516,7 @@ static pid_t ForkAndSpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArra
+   } else if (!gOpenFdTable->Restat()) {
+     RuntimeAbort(env, __LINE__, "Unable to restat file descriptor table.");
+   }
++#endif
+ 
+   pid_t pid = fork();
+ 
+@@ -493,23 +527,27 @@ static pid_t ForkAndSpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArra
+     // Clean up any descriptors which must be closed immediately
+     DetachDescriptors(env, fdsToClose);
+ 
++#ifndef __QNXNTO__
+     // Re-open all remaining open file descriptors so that they aren't shared
+     // with the zygote across a fork.
+     if (!gOpenFdTable->ReopenOrDetach()) {
+       RuntimeAbort(env, __LINE__, "Unable to reopen whitelisted descriptors.");
+     }
++#endif
+ 
+     if (sigprocmask(SIG_UNBLOCK, &sigchld, nullptr) == -1) {
+       ALOGE("sigprocmask(SIG_SETMASK, { SIGCHLD }) failed: %s", strerror(errno));
+       RuntimeAbort(env, __LINE__, "Call to sigprocmask(SIG_UNBLOCK, { SIGCHLD }) failed.");
+     }
+ 
++#ifndef __QNXNTO__
+     // Keep capabilities across UID change, unless we're staying root.
+     if (uid != 0) {
+       EnableKeepCapabilities(env);
+     }
+ 
+     DropCapabilitiesBoundingSet(env);
++#endif
+ 
+     bool use_native_bridge = !is_system_server && (instructionSet != NULL)
+         && android::NativeBridgeAvailable();
+@@ -560,6 +598,7 @@ static pid_t ForkAndSpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArra
+       android::PreInitializeNativeBridge(data_dir.c_str(), isa_string.c_str());
+     }
+ 
++#ifndef __QNXNTO__
+     int rc = setresgid(gid, gid, gid);
+     if (rc == -1) {
+       ALOGE("setresgid(%d) failed: %s", gid, strerror(errno));
+@@ -609,6 +648,28 @@ static pid_t ForkAndSpecializeCommon(JNIEnv* env, uid_t uid, gid_t gid, jintArra
+             is_system_server, se_info_c_str, se_name_c_str);
+       RuntimeAbort(env, __LINE__, "selinux_android_setcontext failed");
+     }
++#else
++    (void)permittedCapabilities;
++    (void)effectiveCapabilities;
++    if (setgid(gid) == -1) {
++      ALOGW("setgid(%d) failed: %s", gid, strerror(errno));
++    }
++    if (setuid(uid) == -1) {
++      ALOGW("setuid(%d) failed: %s", uid, strerror(errno));
++    }
++    const char* se_info_c_str = NULL;
++    ScopedUtfChars* se_info = NULL;
++    const char* se_name_c_str = NULL;
++    ScopedUtfChars* se_name = NULL;
++    if (java_se_name != NULL) {
++        se_name = new ScopedUtfChars(env, java_se_name);
++        se_name_c_str = se_name->c_str();
++    }
++    if (java_se_info != NULL) {
++        se_info = new ScopedUtfChars(env, java_se_info);
++        se_info_c_str = se_info->c_str();
++    }
++#endif
+ 
+     // Make it easier to debug audit logs by setting the main thread's name to the
+     // nice name rather than "app_process".
+diff --git a/graphics/java/android/graphics/FontListParser.java b/graphics/java/android/graphics/FontListParser.java
+index 7871aa81..55bd0892 100644
+--- a/graphics/java/android/graphics/FontListParser.java
++++ b/graphics/java/android/graphics/FontListParser.java
+@@ -160,8 +160,15 @@ public class FontListParser {
+                 skip(parser);
+             }
+         }
+-        String fullFilename = "/system/fonts/" +
+-                FILENAME_WHITESPACE_PATTERN.matcher(filename).replaceAll("");
++        String cleanName = FILENAME_WHITESPACE_PATTERN.matcher(filename).replaceAll("");
++        String fullFilename = "/system/fonts/" + cleanName;
++        String androidRoot = System.getenv("ANDROID_ROOT");
++        if (androidRoot != null && !androidRoot.isEmpty()) {
++            java.io.File altFont = new java.io.File(androidRoot + "/fonts/" + cleanName);
++            if (altFont.exists()) {
++                fullFilename = altFont.getPath();
++            }
++        }
+         return new Font(fullFilename, index, axes, weight, isItalic);
+     }
+ 
+diff --git a/graphics/java/android/graphics/SurfaceTexture.java b/graphics/java/android/graphics/SurfaceTexture.java
+index c3861083..e2c4a51c 100644
+--- a/graphics/java/android/graphics/SurfaceTexture.java
++++ b/graphics/java/android/graphics/SurfaceTexture.java
+@@ -78,6 +78,7 @@ public class SurfaceTexture {
+     private long mFrameAvailableListener;
+ 
+     private boolean mIsSingleBuffered;
++    private boolean mBb10Released;
+ 
+     /**
+      * Callback interface for being notified that a new stream frame is available.
+@@ -133,7 +134,9 @@ public class SurfaceTexture {
+     public SurfaceTexture(int texName, boolean singleBufferMode) {
+         mCreatorLooper = Looper.myLooper();
+         mIsSingleBuffered = singleBufferMode;
+-        nativeInit(false, texName, singleBufferMode, new WeakReference<SurfaceTexture>(this));
++        try {
++            nativeInit(false, texName, singleBufferMode, new WeakReference<SurfaceTexture>(this));
++        } catch (Throwable ignored) {}
+     }
+ 
+     /**
+@@ -161,7 +164,9 @@ public class SurfaceTexture {
+     public SurfaceTexture(boolean singleBufferMode) {
+         mCreatorLooper = Looper.myLooper();
+         mIsSingleBuffered = singleBufferMode;
+-        nativeInit(true, 0, singleBufferMode, new WeakReference<SurfaceTexture>(this));
++        try {
++            nativeInit(true, 0, singleBufferMode, new WeakReference<SurfaceTexture>(this));
++        } catch (Throwable ignored) {}
+     }
+ 
+     /**
+@@ -232,7 +237,9 @@ public class SurfaceTexture {
+      * updateTexImage() is called.
+      */
+     public void setDefaultBufferSize(int width, int height) {
+-        nativeSetDefaultBufferSize(width, height);
++        if (mSurfaceTexture != 0 || mProducer != 0) {
++            try { nativeSetDefaultBufferSize(width, height); } catch (Throwable ignored) {}
++        }
+     }
+ 
+     /**
+@@ -241,7 +248,9 @@ public class SurfaceTexture {
+      * It will implicitly bind its texture to the GL_TEXTURE_EXTERNAL_OES texture target.
+      */
+     public void updateTexImage() {
+-        nativeUpdateTexImage();
++        if (mSurfaceTexture != 0) {
++            try { nativeUpdateTexImage(); } catch (Throwable ignored) {}
++        }
+     }
+ 
+     /**
+@@ -250,7 +259,9 @@ public class SurfaceTexture {
+      * For more information see {@link #SurfaceTexture(int, boolean)}.
+      */
+     public void releaseTexImage() {
+-        nativeReleaseTexImage();
++        if (mSurfaceTexture != 0) {
++            try { nativeReleaseTexImage(); } catch (Throwable ignored) {}
++        }
+     }
+ 
+     /**
+@@ -348,7 +359,10 @@ public class SurfaceTexture {
+      * time.
+      */
+     public void release() {
+-        nativeRelease();
++        mBb10Released = true;
++        if (mSurfaceTexture != 0 || mProducer != 0) {
++            try { nativeRelease(); } catch (Throwable ignored) {}
++        }
+     }
+ 
+     /**
+@@ -356,13 +370,17 @@ public class SurfaceTexture {
+      * @hide
+      */
+     public boolean isReleased() {
+-        return nativeIsReleased();
++        if (mBb10Released) return true;
++        if (mSurfaceTexture == 0 && mProducer == 0) return false;
++        try { return nativeIsReleased(); } catch (Throwable ignored) { return false; }
+     }
+ 
+     @Override
+     protected void finalize() throws Throwable {
+         try {
+-            nativeFinalize();
++            if (mSurfaceTexture != 0 || mProducer != 0) {
++                try { nativeFinalize(); } catch (Throwable ignored) {}
++            }
+         } finally {
+             super.finalize();
+         }
+diff --git a/graphics/java/android/graphics/Typeface.java b/graphics/java/android/graphics/Typeface.java
+index 2886f0dd..1c10082e 100644
+--- a/graphics/java/android/graphics/Typeface.java
++++ b/graphics/java/android/graphics/Typeface.java
+@@ -404,6 +404,13 @@ public class Typeface {
+     }
+ 
+     private static File getSystemFontConfigLocation() {
++        String androidRoot = System.getenv("ANDROID_ROOT");
++        if (androidRoot != null && !androidRoot.isEmpty()) {
++            File etcDir = new File(androidRoot, "etc");
++            if (new File(etcDir, "fonts.xml").exists()) {
++                return etcDir;
++            }
++        }
+         return new File("/system/etc/");
+     }
+ 
+diff --git a/libs/hwui/RenderNode.h b/libs/hwui/RenderNode.h
+index 47fef6da..f9735a23 100644
+--- a/libs/hwui/RenderNode.h
++++ b/libs/hwui/RenderNode.h
+@@ -146,7 +146,7 @@ public:
+ 
+     void setName(const char* name) {
+         if (name) {
+-            char* lastPeriod = strrchr(name, '.');
++            const char* lastPeriod = strrchr(name, '.');
+             if (lastPeriod) {
+                 mName.setTo(lastPeriod + 1);
+             } else {
+diff --git a/libs/hwui/hwui/Canvas.cpp b/libs/hwui/hwui/Canvas.cpp
+index 7bfa15a2..40855f23 100644
+--- a/libs/hwui/hwui/Canvas.cpp
++++ b/libs/hwui/hwui/Canvas.cpp
+@@ -16,8 +16,10 @@
+ 
+ #include "Canvas.h"
+ 
++#ifndef __QNXNTO__
+ #include "DisplayListCanvas.h"
+ #include "RecordingCanvas.h"
++#endif
+ #include "MinikinUtils.h"
+ #include "Paint.h"
+ #include "Typeface.h"
+@@ -27,7 +29,11 @@
+ namespace android {
+ 
+ Canvas* Canvas::create_recording_canvas(int width, int height) {
+-#if HWUI_NEW_OPS
++#ifdef __QNXNTO__
++    (void)width;
++    (void)height;
++    return nullptr;
++#elif HWUI_NEW_OPS
+     return new uirenderer::RecordingCanvas(width, height);
+ #else
+     return new uirenderer::DisplayListCanvas(width, height);
+diff --git a/libs/hwui/hwui/Typeface.cpp b/libs/hwui/hwui/Typeface.cpp
+index c5839885..19bffa83 100644
+--- a/libs/hwui/hwui/Typeface.cpp
++++ b/libs/hwui/hwui/Typeface.cpp
+@@ -30,6 +30,10 @@
+ #include <minikin/FontFamily.h>
+ #include <minikin/Layout.h>
+ #include <utils/Log.h>
++#ifdef __QNXNTO__
++#include <stdlib.h>
++#include <string>
++#endif
+ 
+ namespace android {
+ 
+@@ -61,6 +65,34 @@ static FontCollection *makeFontCollection() {
+     };
+ 
+     FontFamily *family = new FontFamily();
++#ifdef __QNXNTO__
++    const char *envRoot = getenv("ANDROID_ROOT");
++    std::string customRoboto = (envRoot && envRoot[0]) ? (std::string(envRoot) + "/fonts/Roboto-Regular.ttf") : "";
++    std::string customDroid = (envRoot && envRoot[0]) ? (std::string(envRoot) + "/fonts/DroidSans.ttf") : "";
++    const char *candidates[] = {
++        customRoboto.empty() ? nullptr : customRoboto.c_str(),
++        customDroid.empty() ? nullptr : customDroid.c_str(),
++        "/system/fonts/Roboto-Regular.ttf",
++        "/system/fonts/DroidSans.ttf",
++    };
++    SkTypeface *skFace = NULL;
++    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
++        if (candidates[i]) {
++            skFace = SkTypeface::CreateFromFile(candidates[i]);
++            if (skFace != NULL) {
++                ALOGD("makeFontCollection adding %s", candidates[i]);
++                break;
++            }
++        }
++    }
++    if (skFace != NULL) {
++        MinikinFont *font = new MinikinFontSkia(skFace, NULL, 0, 0);
++        family->addFont(font);
++        font->Unref();
++    } else {
++        ALOGE("failed to create default font");
++    }
++#else
+     for (size_t i = 0; i < sizeof(fns)/sizeof(fns[0]); i++) {
+         const char *fn = fns[i];
+         ALOGD("makeFontCollection adding %s", fn);
+@@ -76,6 +108,7 @@ static FontCollection *makeFontCollection() {
+             ALOGE("failed to create font %s", fn);
+         }
+     }
++#endif
+     typefaces.push_back(family);
+ 
+     FontCollection *result = new FontCollection(typefaces);
+diff --git a/media/java/android/media/MediaPlayer.java b/media/java/android/media/MediaPlayer.java
+index e5f7527c..a987bbaf 100644
+--- a/media/java/android/media/MediaPlayer.java
++++ b/media/java/android/media/MediaPlayer.java
+@@ -2192,19 +2192,27 @@ public class MediaPlayer extends PlayerBase
+             handler.post(new Runnable() {
+                 @Override
+                 public void run() {
+-                    Context context = ActivityThread.currentApplication();
+-                    mSubtitleController = new SubtitleController(context, mTimeProvider, MediaPlayer.this);
+-                    mSubtitleController.setAnchor(new Anchor() {
+-                        @Override
+-                        public void setSubtitleWidget(RenderingWidget subtitleWidget) {
+-                        }
+-
+-                        @Override
+-                        public Looper getSubtitleLooper() {
+-                            return Looper.getMainLooper();
++                    try {
++                        Context context = ActivityThread.currentApplication();
++                        if (context == null) {
++                            return;
+                         }
+-                    });
+-                    thread.getLooper().quitSafely();
++                        mSubtitleController = new SubtitleController(context, mTimeProvider, MediaPlayer.this);
++                        mSubtitleController.setAnchor(new Anchor() {
++                            @Override
++                            public void setSubtitleWidget(RenderingWidget subtitleWidget) {
++                            }
++
++                            @Override
++                            public Looper getSubtitleLooper() {
++                                return Looper.getMainLooper();
++                            }
++                        });
++                    } catch (Throwable t) {
++                        Log.w(TAG, "setSubtitleAnchor failed", t);
++                    } finally {
++                        thread.getLooper().quitSafely();
++                    }
+                 }
+             });
+             try {
+diff --git a/media/java/android/media/SubtitleController.java b/media/java/android/media/SubtitleController.java
+index fd72b39b..1f1d6814 100644
+--- a/media/java/android/media/SubtitleController.java
++++ b/media/java/android/media/SubtitleController.java
+@@ -101,14 +101,17 @@ public class SubtitleController {
+         mRenderers = new Vector<Renderer>();
+         mShowing = false;
+         mTracks = new Vector<SubtitleTrack>();
+-        mCaptioningManager =
+-            (CaptioningManager)context.getSystemService(Context.CAPTIONING_SERVICE);
++        mCaptioningManager = (context != null)
++            ? (CaptioningManager) context.getSystemService(Context.CAPTIONING_SERVICE)
++            : null;
+     }
+ 
+     @Override
+     protected void finalize() throws Throwable {
+-        mCaptioningManager.removeCaptioningChangeListener(
+-                mCaptioningChangeListener);
++        if (mCaptioningManager != null) {
++            mCaptioningManager.removeCaptioningChangeListener(
++                    mCaptioningChangeListener);
++        }
+         super.finalize();
+     }
+ 
+@@ -212,12 +215,14 @@ public class SubtitleController {
+         SubtitleTrack bestTrack = null;
+         int bestScore = -1;
+ 
+-        Locale selectedLocale = mCaptioningManager.getLocale();
++        Locale selectedLocale = (mCaptioningManager != null)
++                ? mCaptioningManager.getLocale() : null;
+         Locale locale = selectedLocale;
+         if (locale == null) {
+             locale = Locale.getDefault();
+         }
+-        boolean selectForced = !mCaptioningManager.isEnabled();
++        boolean selectForced = (mCaptioningManager == null)
++                || !mCaptioningManager.isEnabled();
+ 
+         synchronized(mTracks) {
+             for (SubtitleTrack track: mTracks) {
+@@ -271,7 +276,7 @@ public class SubtitleController {
+             // If track selection is explicit, but visibility
+             // is not, it falls back to the captioning setting
+             if (!mVisibilityIsExplicit) {
+-                if (mCaptioningManager.isEnabled() ||
++                if ((mCaptioningManager != null && mCaptioningManager.isEnabled()) ||
+                     (mSelectedTrack != null &&
+                      mSelectedTrack.getFormat().getInteger(
+                             MediaFormat.KEY_IS_FORCED_SUBTITLE, 0) != 0)) {
+@@ -307,8 +312,10 @@ public class SubtitleController {
+         mTracks.clear();
+         mTrackIsExplicit = false;
+         mVisibilityIsExplicit = false;
+-        mCaptioningManager.removeCaptioningChangeListener(
+-                mCaptioningChangeListener);
++        if (mCaptioningManager != null) {
++            mCaptioningManager.removeCaptioningChangeListener(
++                    mCaptioningChangeListener);
++        }
+     }
+ 
+     /**
+@@ -325,7 +332,7 @@ public class SubtitleController {
+                     SubtitleTrack track = renderer.createTrack(format);
+                     if (track != null) {
+                         synchronized(mTracks) {
+-                            if (mTracks.size() == 0) {
++                            if (mTracks.size() == 0 && mCaptioningManager != null) {
+                                 mCaptioningManager.addCaptioningChangeListener(
+                                         mCaptioningChangeListener);
+                             }
+diff --git a/services/core/jni/com_android_server_SystemServer.cpp b/services/core/jni/com_android_server_SystemServer.cpp
+index e46490bb..d5ee219f 100644
+--- a/services/core/jni/com_android_server_SystemServer.cpp
++++ b/services/core/jni/com_android_server_SystemServer.cpp
+@@ -17,7 +17,9 @@
+ #include <jni.h>
+ #include <JNIHelp.h>
+ 
++#ifndef __QNXNTO__
+ #include <sensorservice/SensorService.h>
++#endif
+ 
+ #include <cutils/properties.h>
+ #include <utils/Log.h>
+@@ -27,7 +29,9 @@
+ namespace android {
+ 
+ static int start_sensor_service(void* /*unused*/) {
++#ifndef __QNXNTO__
+     SensorService::instantiate();
++#endif
+     return 0;
+ }
+ 

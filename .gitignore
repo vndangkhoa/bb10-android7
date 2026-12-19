@@ -9,3 +9,6 @@ simulator/
 *.d
 __pycache__/
 .DS_Store
+.idea/
+.ninja_log
+data/

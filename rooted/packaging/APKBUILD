@@ -1,0 +1,19 @@
+# Maintainer: BB10 Android Runtime Kit
+pkgname=bb10-android7-root
+pkgver=0.1.0
+pkgrel=0
+pkgdesc="Non-destructive Android 7.1.2/8.1+ rooted runtime probe and switcher kit for BlackBerry 10"
+url="https://github.com/khoavo/bb10-android7"
+arch="armv7"
+license="Apache-2.0"
+depends="/bin/sh"
+source="bb10-android7-root-armv7.tar.gz"
+
+package() {
+	install -Dm755 "$srcdir/bin/bb10-binder-probe" "$pkgdir/usr/local/bin/bb10-binder-probe"
+	install -Dm755 "$srcdir/bin/bb10-pathmgr-link" "$pkgdir/usr/local/bin/bb10-pathmgr-link"
+	install -Dm755 "$srcdir/bin/bb10-root-probe.sh" "$pkgdir/usr/local/bin/bb10-root-probe"
+	install -Dm755 "$srcdir/bin/bb10-android-switch.sh" "$pkgdir/usr/local/bin/bb10-android-switch"
+	install -Dm644 "$srcdir/README.md" "$pkgdir/usr/local/share/bb10-android7-root/README.md"
+	install -d "$pkgdir/usr/local/share/bb10-android7-root/staging"
+}

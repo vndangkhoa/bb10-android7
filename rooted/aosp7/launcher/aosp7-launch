@@ -1,0 +1,151 @@
+#!/bin/sh
+# aosp7-launch - Run an Android APK on BlackBerry 10 using AOSP 7.1.2 runtime + QNX Screen bridge
+set -eu
+
+if [ -n "${AOSP7_ROOT:-}" ]; then
+    ROOT="$AOSP7_ROOT"
+elif [ -d /system/aosp7/framework ]; then
+    ROOT=/system/aosp7
+else
+    ROOT=/var/bb10-android7-root/aosp7
+fi
+
+export ANDROID_ROOT="$ROOT"
+export ANDROID_DATA="$ROOT/data"
+export HOME="$ROOT/data"
+export TMPDIR="$ROOT/data/tmp"
+export LD_LIBRARY_PATH="$ROOT/lib:/usr/lib:/lib:/lib/dll"
+export BOOTCLASSPATH="$ROOT/framework/core-oj.jar:$ROOT/framework/core-libart.jar:$ROOT/framework/conscrypt.jar:$ROOT/framework/okhttp.jar:$ROOT/framework/bouncycastle.jar:$ROOT/framework/apache-xml.jar:$ROOT/framework/ext.jar:$ROOT/framework/framework.jar"
+export CLASSPATH="$ROOT/framework/aosp7-launcher.jar:$ROOT/framework/apache-codec.jar"
+export AOSP7_NO_BINDER_POOL=1
+
+HEAP_MB=176
+DPI=""
+AOT_ENABLED=0
+SETTINGS_CONF="$ROOT/data/settings.conf"
+if [ -f "$SETTINGS_CONF" ]; then
+    while IFS='=' read -r k v; do
+        case "$k" in
+            HEAP_MB)
+                case "$v" in
+                    64|76|96|128|160|176|192|256) HEAP_MB="$v" ;;
+                esac
+                ;;
+            DPI)
+                case "$v" in
+                    320|360|453) DPI="$v" ;;
+                esac
+                ;;
+            AOT)
+                case "$v" in
+                    0|1) AOT_ENABLED="$v" ;;
+                esac
+                ;;
+        esac
+    done < "$SETTINGS_CONF"
+fi
+if [ -n "$DPI" ]; then
+    export AOSP7_DPI="$DPI"
+fi
+
+INIT_MB=$((HEAP_MB * 3 / 5))
+if [ "$INIT_MB" -lt 32 ]; then INIT_MB=32; fi
+if [ "$INIT_MB" -gt "$HEAP_MB" ]; then INIT_MB="$HEAP_MB"; fi
+
+mkdir -p "$TMPDIR" "$ANDROID_DATA/dalvik-cache/arm" "$ROOT/logs"
+cd "$ANDROID_DATA"
+
+AOT_DIR="$ROOT/framework/arm"
+AOT_STAGE="$AOT_DIR/staging"
+AOT_LOG="$ROOT/logs/dex2oat.log"
+
+run_dex2oat() {
+    _d2o_args=""
+    for _d2o_a in "$@"; do
+        if [ -z "$_d2o_args" ]; then _d2o_args="$_d2o_a"; else _d2o_args="${_d2o_args}
+${_d2o_a}"; fi
+    done
+    AOSP7_DEX2OAT_ARGS="$_d2o_args" "$ROOT/bin/app_process32" "$ROOT/bin" org.bb10.aosp7.Dex2OatStub &
+    _d2o_pid=$!
+    ( sleep 900; kill -9 "$_d2o_pid" 2>/dev/null ) &
+    _d2o_wd=$!
+    wait "$_d2o_pid"; _d2o_rc=$?
+    kill "$_d2o_wd" 2>/dev/null
+    echo "aot: dex2oat rc=$_d2o_rc"
+    return "$_d2o_rc"
+}
+
+aot_boot_job() {
+    set +e
+    echo "aot: start pid=$$ libdex2oat_size=$1"
+    rm -rf "$AOT_STAGE"; mkdir -p "$AOT_STAGE" || { rm -rf "$AOT_DIR/.aot_lock"; return 1; }
+    _nice=""
+    if command -v nice >/dev/null 2>&1; then _nice="nice -n 10"; fi
+    $_nice true 2>/dev/null || _nice=""
+    run_dex2oat \
+        --runtime-arg -Xms64m --runtime-arg -Xmx128m \
+        --dex-file="$ROOT/framework/core-oj.jar" --dex-location="$ROOT/framework/core-oj.jar" \
+        --dex-file="$ROOT/framework/core-libart.jar" --dex-location="$ROOT/framework/core-libart.jar" \
+        --dex-file="$ROOT/framework/conscrypt.jar" --dex-location="$ROOT/framework/conscrypt.jar" \
+        --dex-file="$ROOT/framework/okhttp.jar" --dex-location="$ROOT/framework/okhttp.jar" \
+        --dex-file="$ROOT/framework/bouncycastle.jar" --dex-location="$ROOT/framework/bouncycastle.jar" \
+        --dex-file="$ROOT/framework/apache-xml.jar" --dex-location="$ROOT/framework/apache-xml.jar" \
+        --dex-file="$ROOT/framework/ext.jar" --dex-location="$ROOT/framework/ext.jar" \
+        --dex-file="$ROOT/framework/framework.jar" --dex-location="$ROOT/framework/framework.jar" \
+        $AOT_IMAGE_CLASSES_OPT \
+        --oat-file="$AOT_STAGE/boot.oat" --image="$AOT_STAGE/boot.art" \
+        --base=0x58000000 --instruction-set=arm \
+        --instruction-set-features=div,atomic_ldrd_strd \
+        --compiler-filter=speed -j2
+    _rc=$?
+    if [ "$_rc" -eq 0 ] && [ -f "$AOT_STAGE/boot.art" ] && [ -f "$AOT_STAGE/boot.oat" ]; then
+        mv -f "$AOT_STAGE"/* "$AOT_DIR"/ && touch "$AOT_DIR/.aot_ready"
+        echo "aot: boot image READY (not enabled until .aot_ok exists)"
+        ls -l "$AOT_DIR"
+    else
+        echo "aot: boot image FAILED rc=$_rc"
+    fi
+    rm -rf "$AOT_STAGE"
+    echo "$1" > "$AOT_DIR/.aot_attempted"
+    rm -rf "$AOT_DIR/.aot_lock"
+}
+
+AOT_IMAGE_CLASSES_OPT=""
+if [ -f "$ROOT/etc/preloaded-classes" ]; then
+    AOT_IMAGE_CLASSES_OPT="--image-classes=$ROOT/etc/preloaded-classes"
+fi
+
+if [ "$AOT_ENABLED" = "1" ] && [ "${AOSP7_SKIP_AOT:-0}" != "1" ] && [ -f "$ROOT/lib/libdex2oat.so" ] \
+   && [ -d "$AOT_DIR" ] && [ -w "$AOT_DIR" ] && [ ! -f "$AOT_DIR/.aot_ready" ]; then
+    _aot_cur=$(ls -l "$ROOT/lib/libdex2oat.so" 2>/dev/null | awk '{print $5}')
+    _aot_prev=$(cat "$AOT_DIR/.aot_attempted" 2>/dev/null || true)
+    if [ -d "$AOT_DIR/.aot_lock" ]; then
+        _aot_lpid=$(cat "$AOT_DIR/.aot_lock/pid" 2>/dev/null || true)
+        if [ -z "$_aot_lpid" ] || ! kill -0 "$_aot_lpid" 2>/dev/null; then rm -rf "$AOT_DIR/.aot_lock"; fi
+    fi
+    if [ "$_aot_cur" != "$_aot_prev" ] && mkdir "$AOT_DIR/.aot_lock" 2>/dev/null; then
+        ( aot_boot_job "$_aot_cur" ) > "$AOT_LOG" 2>&1 < /dev/null &
+        echo "$!" > "$AOT_DIR/.aot_lock/pid"
+        echo "aosp7-launch: background AOT job started pid=$! log=$AOT_LOG" >&2
+    fi
+fi
+unset AOSP7_DEX2OAT_ARGS
+
+if [ "$AOT_ENABLED" = "1" ] && [ -f "$AOT_DIR/.aot_ok" ] && [ -f "$AOT_DIR/boot.art" ]; then
+    echo "aosp7-launch: exec app_process32 init=${INIT_MB}m heap=${HEAP_MB}m dpi=${DPI:-default} aot=on apk=$1" >&2
+    exec "$ROOT/bin/app_process32" -Djava.library.path="$ROOT/lib" \
+        -Xms"${INIT_MB}m" -Xmx"${HEAP_MB}m" -XX:HeapGrowthLimit="${HEAP_MB}m" \
+        -Xverify:none -Xnoimage-dex2oat -Xnodex2oat \
+        -Ximage:"$ROOT/framework/boot.art" \
+        -Xusejit:true -Xjitthreshold:200 -Xjitinitialsize:8m -Xjitmaxsize:16m \
+        -XX:NativeBridge=libbb10_bionic_bridge.so -Xforce-nb-testing "$ROOT/bin" \
+        --nice-name=aosp7_apk org.bb10.aosp7.Aosp7ApkLauncher "$@"
+else
+    echo "aosp7-launch: exec app_process32 init=${INIT_MB}m heap=${HEAP_MB}m dpi=${DPI:-default} aot=off apk=$1" >&2
+    exec "$ROOT/bin/app_process32" -Djava.library.path="$ROOT/lib" \
+        -Xms"${INIT_MB}m" -Xmx"${HEAP_MB}m" -XX:HeapGrowthLimit="${HEAP_MB}m" \
+        -Xverify:none -Xnoimage-dex2oat -Xnodex2oat \
+        -Xusejit:true -Xjitthreshold:200 -Xjitinitialsize:8m -Xjitmaxsize:16m \
+        -XX:NativeBridge=libbb10_bionic_bridge.so -Xforce-nb-testing "$ROOT/bin" \
+        --nice-name=aosp7_apk org.bb10.aosp7.Aosp7ApkLauncher "$@"
+fi

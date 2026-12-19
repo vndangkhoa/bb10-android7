@@ -189,9 +189,14 @@ struct art_object {
 
     /* Generic key/value or list backing for HashMap/ArrayList/Bundle/Intent */
     char **map_keys;
+    art_value_t *map_key_objs;
     art_value_t *map_vals;
     size_t map_count;
     size_t map_cap;
+
+    /* Cooperative Java monitor ownership (protected by vm->lock) */
+    pthread_t mon_owner;
+    int mon_count;
 };
 
 typedef struct {
@@ -253,6 +258,14 @@ struct art_vm {
     size_t dex_count;
     size_t dex_cap;
 
+    dex_file_t **boot_dex_files;
+    size_t boot_dex_count;
+    size_t boot_dex_cap;
+    int boot_dex_attempted;
+
+    art_object_t *boot_loader;
+    art_object_t *system_loader;
+    art_object_t *app_loader;
     art_object_t **objects;
     size_t obj_count;
     size_t obj_cap;
@@ -328,6 +341,8 @@ void art_vm_relock_all(art_vm_t *vm, int saved_depth);
 void art_vm_yield_lock(art_vm_t *vm);
 void art_vm_wait_cond(art_vm_t *vm, int64_t timeout_ms);
 void art_vm_notify_cond(art_vm_t *vm);
+void art_vm_monitor_enter(art_vm_t *vm, art_object_t *obj);
+void art_vm_monitor_exit(art_vm_t *vm, art_object_t *obj);
 int64_t art_vm_now_ms(void);
 art_thread_slot_t *art_vm_tls(art_vm_t *vm);
 void art_vm_register_fd(art_vm_t *vm, int fd);
@@ -353,9 +368,15 @@ void art_compat_record_missing_class(art_vm_t *vm, const char *class_desc);
 void art_compat_record_missing_native(art_vm_t *vm, const char *name_or_err);
 
 dex_class_def_t *art_vm_find_class_def(art_vm_t *vm, const char *class_desc);
+dex_class_def_t *art_vm_find_boot_class_def(art_vm_t *vm, const char *class_desc);
 dex_encoded_method_t *art_vm_find_dex_method(art_vm_t *vm, const char *class_desc,
                                              const char *method_name, const char *method_sig,
                                              int walk_super);
+dex_encoded_method_t *art_vm_find_boot_dex_method(art_vm_t *vm, const char *class_desc,
+                                                  const char *method_name, const char *method_sig,
+                                                  int walk_super);
+int art_vm_has_non_peer_boot_override(art_vm_t *vm, const char *class_desc,
+                                      const char *method_name, const char *method_sig);
 int art_vm_ensure_clinit(art_vm_t *vm, const char *class_desc);
 
 int art_vm_get_static_field(art_vm_t *vm, const char *class_desc, const char *name, art_value_t *out);

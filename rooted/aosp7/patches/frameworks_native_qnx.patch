@@ -1,0 +1,179 @@
+diff --git a/include/input/Input.h b/include/input/Input.h
+index 55787e7..b1cee47 100644
+--- a/include/input/Input.h
++++ b/include/input/Input.h
+@@ -153,7 +153,7 @@ struct AInputDevice {
+ 
+ namespace android {
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+ class Parcel;
+ #endif
+ 
+@@ -248,7 +248,7 @@ struct PointerCoords {
+         return getAxisValue(AMOTION_EVENT_AXIS_Y);
+     }
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+     status_t readFromParcel(Parcel* parcel);
+     status_t writeToParcel(Parcel* parcel) const;
+ #endif
+@@ -586,7 +586,7 @@ public:
+     // Matrix is in row-major form and compatible with SkMatrix.
+     void transform(const float matrix[9]);
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+     status_t readFromParcel(Parcel* parcel);
+     status_t writeToParcel(Parcel* parcel) const;
+ #endif
+diff --git a/include/input/KeyCharacterMap.h b/include/input/KeyCharacterMap.h
+index 7935927..0a874c8 100644
+--- a/include/input/KeyCharacterMap.h
++++ b/include/input/KeyCharacterMap.h
+@@ -19,7 +19,7 @@
+ 
+ #include <stdint.h>
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+ #include <binder/IBinder.h>
+ #endif
+ 
+@@ -132,7 +132,7 @@ public:
+     void tryRemapKey(int32_t scanCode, int32_t metaState,
+             int32_t* outKeyCode, int32_t* outMetaState) const;
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+     /* Reads a key map from a parcel. */
+     static sp<KeyCharacterMap> readFromParcel(Parcel* parcel);
+ 
+diff --git a/libs/binder/ProcessState.cpp b/libs/binder/ProcessState.cpp
+index f13f49f..4199975 100644
+--- a/libs/binder/ProcessState.cpp
++++ b/libs/binder/ProcessState.cpp
+@@ -352,7 +352,11 @@ ProcessState::ProcessState()
+ {
+     if (mDriverFD >= 0) {
+         // mmap the binder, providing a chunk of virtual address space to receive transactions.
++#ifdef __QNXNTO__
++        mVMStart = qnx_binder_mmap(mDriverFD, BINDER_VM_SIZE);
++#else
+         mVMStart = mmap(0, BINDER_VM_SIZE, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, mDriverFD, 0);
++#endif
+         if (mVMStart == MAP_FAILED) {
+             // *sigh*
+             ALOGE("Using /dev/binder failed: unable to mmap transaction memory.\n");
+@@ -361,7 +365,10 @@ ProcessState::ProcessState()
+         }
+     }
+ 
+-    LOG_ALWAYS_FATAL_IF(mDriverFD < 0, "Binder driver could not be opened.  Terminating.");
++    const char* noPool = getenv("AOSP7_NO_BINDER_POOL");
++    if (!noPool || strcmp(noPool, "1") != 0) {
++        LOG_ALWAYS_FATAL_IF(mDriverFD < 0, "Binder driver could not be opened.  Terminating.");
++    }
+ }
+ 
+ ProcessState::~ProcessState()
+diff --git a/libs/gui/GraphicsEnv.cpp b/libs/gui/GraphicsEnv.cpp
+index 68f0f98..e54495f 100644
+--- a/libs/gui/GraphicsEnv.cpp
++++ b/libs/gui/GraphicsEnv.cpp
+@@ -21,7 +21,9 @@
+ #include <mutex>
+ 
+ #include <log/log.h>
++#ifndef __QNXNTO__
+ #include <nativeloader/dlext_namespaces.h>
++#endif
+ 
+ namespace android {
+ 
+@@ -41,6 +43,9 @@ void GraphicsEnv::setDriverPath(const std::string path) {
+ }
+ 
+ android_namespace_t* GraphicsEnv::getDriverNamespace() {
++#ifdef __QNXNTO__
++    return nullptr;
++#else
+     static std::once_flag once;
+     std::call_once(once, [this]() {
+         // TODO; In the next version of Android, all graphics drivers will be
+@@ -72,6 +77,7 @@ android_namespace_t* GraphicsEnv::getDriverNamespace() {
+                 nullptr);                   // parent
+     });
+     return mDriverNamespace;
++#endif
+ }
+ 
+ } // namespace android
+diff --git a/libs/input/Input.cpp b/libs/input/Input.cpp
+index a624663..fded797 100644
+--- a/libs/input/Input.cpp
++++ b/libs/input/Input.cpp
+@@ -23,7 +23,7 @@
+ #include <input/Input.h>
+ #include <input/InputEventLabels.h>
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+ #include <binder/Parcel.h>
+ #endif
+ 
+@@ -144,7 +144,7 @@ void PointerCoords::applyOffset(float xOffset, float yOffset) {
+     setAxisValue(AMOTION_EVENT_AXIS_Y, getY() + yOffset);
+ }
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+ status_t PointerCoords::readFromParcel(Parcel* parcel) {
+     bits = parcel->readInt64();
+ 
+@@ -420,7 +420,7 @@ void MotionEvent::transform(const float matrix[9]) {
+     }
+ }
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+ status_t MotionEvent::readFromParcel(Parcel* parcel) {
+     size_t pointerCount = parcel->readInt32();
+     size_t sampleCount = parcel->readInt32();
+diff --git a/libs/input/KeyCharacterMap.cpp b/libs/input/KeyCharacterMap.cpp
+index 0627ca6..ca88089 100644
+--- a/libs/input/KeyCharacterMap.cpp
++++ b/libs/input/KeyCharacterMap.cpp
+@@ -19,7 +19,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+ #include <binder/Parcel.h>
+ #endif
+ 
+@@ -599,7 +599,7 @@ void KeyCharacterMap::addLockedMetaKey(Vector<KeyEvent>& outEvents,
+     }
+ }
+ 
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__QNXNTO__)
+ sp<KeyCharacterMap> KeyCharacterMap::readFromParcel(Parcel* parcel) {
+     sp<KeyCharacterMap> map = new KeyCharacterMap();
+     map->mType = parcel->readInt32();
+diff --git a/opengl/include/EGL/eglplatform.h b/opengl/include/EGL/eglplatform.h
+index 354ac22..8c4e8fe 100644
+--- a/opengl/include/EGL/eglplatform.h
++++ b/opengl/include/EGL/eglplatform.h
+@@ -83,7 +83,7 @@ typedef int   EGLNativeDisplayType;
+ typedef void *EGLNativeWindowType;
+ typedef void *EGLNativePixmapType;
+ 
+-#elif defined(__ANDROID__) || defined(ANDROID)
++#elif defined(__ANDROID__) || defined(ANDROID) || defined(__QNXNTO__)
+ 
+ struct ANativeWindow;
+ struct egl_native_pixmap_t;

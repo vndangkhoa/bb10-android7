@@ -271,19 +271,38 @@ const char *afr_prefs_get_string(android_prefs_store_t *store, const char *pkg,
 
 void afr_prefs_put_string(android_prefs_store_t *store, const char *pkg,
                           const char *key, const char *val) {
-    if (!store || !key) return;
+    if (!store) return;
     prefs_load(store, pkg);
-    const char *v = val ? val : "";
+    if (!key) {
+        /* Clear all keys in this preferences scope */
+        store->count = 0;
+        prefs_save(store);
+        return;
+    }
+    if (!val) {
+        /* Remove key from this preferences scope */
+        for (size_t i = 0; i < store->count; i++) {
+            if (strcmp(store->entries[i].key, key) == 0) {
+                for (size_t j = i + 1; j < store->count; j++) {
+                    store->entries[j - 1] = store->entries[j];
+                }
+                store->count--;
+                prefs_save(store);
+                return;
+            }
+        }
+        return;
+    }
     for (size_t i = 0; i < store->count; i++) {
         if (strcmp(store->entries[i].key, key) == 0) {
-            snprintf(store->entries[i].value, sizeof(store->entries[0].value), "%s", v);
+            snprintf(store->entries[i].value, sizeof(store->entries[0].value), "%s", val);
             prefs_save(store);
             return;
         }
     }
     if (store->count < ANDROID_MAX_PREF_ENTRIES) {
         snprintf(store->entries[store->count].key, sizeof(store->entries[0].key), "%s", key);
-        snprintf(store->entries[store->count].value, sizeof(store->entries[0].value), "%s", v);
+        snprintf(store->entries[store->count].value, sizeof(store->entries[0].value), "%s", val);
         store->count++;
         prefs_save(store);
     }
@@ -408,13 +427,47 @@ static void afr_pump_view_draws(android_runtime_t *rt, android_activity_t *act) 
         if (!ctx) continue;
         if (v->has_bg_color) {
             acanvas_draw_color(ctx, v->bg_color, 2 /* SRC */);
-        } else if (v->kind != AVIEW_SURFACE_VIEW) {
+        } else if (v->surface_callback_count == 0 && !v->surface_holder_obj) {
             acanvas_draw_color(ctx, 0x00000000u, 1 /* CLEAR */);
         }
         int rc = art_vm_dispatch_view_draw(act->vm, v->java_view_obj, ctx);
         art_vm_clear_exception(act->vm);
         if (rc == 0) {
             asurface_unlock_canvas_and_post(v, ctx);
+            if (rt) rt->canvas.dirty = 1;
+            if (getenv("ART_TRACE_EXC")) {
+                static int s_pump_log = 0;
+                if (s_pump_log < 25) {
+                    s_pump_log++;
+                    size_t non_black = 0, non_zero = 0, non_zero_alpha = 0;
+                    uint8_t cr = 0, cg = 0, cb = 0, ca = 0;
+                    if (v->surface_initialized && v->surface_buf.pixels) {
+                        size_t n = (size_t)v->surface_buf.width * (size_t)v->surface_buf.height;
+                        const uint8_t *px = v->surface_buf.pixels;
+                        for (size_t k = 0; k < n; k++) {
+                            uint8_t r = px[k * 4 + 0];
+                            uint8_t g = px[k * 4 + 1];
+                            uint8_t b = px[k * 4 + 2];
+                            uint8_t a = px[k * 4 + 3];
+                            if (r || g || b || a) non_zero++;
+                            if (r || g || b) non_black++;
+                            if (a) non_zero_alpha++;
+                        }
+                        if (v->surface_buf.width > 0 && v->surface_buf.height > 0) {
+                            size_t mid_k = ((size_t)(v->surface_buf.height / 2) * (size_t)v->surface_buf.width) +
+                                           (size_t)(v->surface_buf.width / 2);
+                            cr = px[mid_k * 4 + 0];
+                            cg = px[mid_k * 4 + 1];
+                            cb = px[mid_k * 4 + 2];
+                            ca = px[mid_k * 4 + 3];
+                        }
+                    }
+                    fprintf(stderr, "[ART_PUMP] id=0x%x kind=%d (%d,%d %dx%d) ch=%zu bg=%d/0x%08x nz=%zu nb=%zu nza=%zu mid=(%u,%u,%u,%u)\n",
+                            v->id, (int)v->kind, v->x, v->y, v->w, v->h,
+                            v->child_count, v->has_bg_color, v->bg_color, non_zero, non_black,
+                            non_zero_alpha, cr, cg, cb, ca);
+                }
+            }
         } else {
             v->surface_locked = 0;
         }
@@ -917,18 +970,29 @@ static void br_surface_add_callback(void *ud, void *view_peer,
             aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
         }
     }
-    if (v->w > 0 && v->h > 0 && v->surface_holder_obj) {
-        (void)asurface_ensure_buffer(v, v->w, v->h);
+    int sw = v->w;
+    int sh = v->h;
+    if ((sw <= 0 || sh <= 0) && rt) {
+        canvas_rect_t vp;
+        aui_activity_viewport(rt, &vp);
+        sw = (vp.w > 0) ? vp.w : (rt->width > 0 ? rt->width : 720);
+        sh = (vp.h > 0) ? vp.h : (rt->height > 0 ? rt->height : 720);
+    }
+    if (sw > 0 && sh > 0 && v->surface_holder_obj) {
+        (void)asurface_ensure_buffer(v, sw, sh);
 #ifndef BB10_FRAMEWORK_STANDALONE
         android_activity_t *act = afr_top_activity(rt);
         if (act && act->vm) {
             v->surface_created_sent = 1;
-            v->surface_last_w = v->w;
-            v->surface_last_h = v->h;
+            v->surface_last_w = sw;
+            v->surface_last_h = sh;
+            if (getenv("ART_TRACE_EXC")) {
+                fprintf(stderr, "[ART_SURFACE] addCallback -> surfaceCreated/Changed %dx%d\n", sw, sh);
+            }
             (void)art_vm_dispatch_surface_created(act->vm, v->surface_holder_obj, cb_obj);
             art_vm_clear_exception(act->vm);
             (void)art_vm_dispatch_surface_changed(act->vm, v->surface_holder_obj, cb_obj,
-                                                  1 /* RGBA_8888 */, v->w, v->h);
+                                                  1 /* RGBA_8888 */, sw, sh);
             art_vm_clear_exception(act->vm);
         }
 #endif
@@ -2515,14 +2579,14 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
 
     int oc_rc = art_vm_activity_on_create(vm, act->java_activity, NULL);
     if (oc_rc != 0) {
+        /* The VM owns the object. Retire it from further lifecycle dispatch. */
+        act->java_activity = NULL;
         const char *vm_err = art_vm_last_error(vm);
         android_runtime_log(rt, "[ART] onCreate error: %s", vm_err ? vm_err : "(unknown)");
         if (vm_err && *vm_err) {
             snprintf(act->compat.runtime_error, sizeof(act->compat.runtime_error), "%s", vm_err);
         }
-    }
-    int or_rc = art_vm_activity_on_resume(vm, act->java_activity);
-    if (or_rc != 0) {
+    } else if (art_vm_activity_on_resume(vm, act->java_activity) != 0) {
         const char *vm_err = art_vm_last_error(vm);
         android_runtime_log(rt, "[ART] onResume error: %s", vm_err ? vm_err : "(unknown)");
         if (!act->compat.runtime_error[0] && vm_err && *vm_err) {
@@ -2530,7 +2594,7 @@ int android_runtime_launch_apk(android_runtime_t *rt, const char *apk_path) {
         }
     }
 
-    if (act->root_view) {
+    if (oc_rc == 0 && act->root_view) {
         canvas_rect_t vp;
         aui_activity_viewport(rt, &vp);
         aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
@@ -3345,8 +3409,13 @@ void android_runtime_tick_and_render(android_runtime_t *rt) {
             afr_sync_activity_surfaces(rt, act);
 #if !defined(BB10_FRAMEWORK_STANDALONE) && defined(ART_BRIDGE_HAS_CANVAS_V2)
             if (act->vm) {
-                (void)art_vm_tick(act->vm);
+                int ticked = art_vm_tick(act->vm);
                 art_vm_clear_exception(act->vm);
+                if (getenv("ART_TRACE_EXC") && rt->frame <= 20) {
+                    fprintf(stderr, "[ART_FRAME] f=%u ticked=%d\n", rt->frame, ticked);
+                }
+                aview_layout_tree(act->root_view, vp.x, vp.y, vp.w, vp.h, rt->ui_scale);
+                afr_sync_activity_surfaces(rt, act);
             }
 #endif
             afr_pump_view_draws(rt, act);
@@ -3361,6 +3430,35 @@ void android_runtime_tick_and_render(android_runtime_t *rt) {
     }
 
     aui_render_frame(rt);
+
+    if (getenv("ART_TRACE_EXC") && (rt->frame == 5 || rt->frame == 15) && rt->canvas.pixels) {
+        size_t n = (size_t)rt->canvas.width * (size_t)rt->canvas.height;
+        const uint8_t *px = rt->canvas.pixels;
+        size_t nb = 0;
+        for (size_t k = 0; k < n; k++) {
+            if (px[k * 4 + 0] || px[k * 4 + 1] || px[k * 4 + 2]) nb++;
+        }
+        uint8_t cr = 0, cg = 0, cb = 0, ca = 0;
+        if (rt->canvas.width > 0 && rt->canvas.height > 0) {
+            size_t mk = ((size_t)(rt->canvas.height / 2) * (size_t)rt->canvas.width) +
+                        (size_t)(rt->canvas.width / 2);
+            cr = px[mk * 4 + 0]; cg = px[mk * 4 + 1]; cb = px[mk * 4 + 2]; ca = px[mk * 4 + 3];
+        }
+        fprintf(stderr, "[ART_CANVAS] f=%u %dx%d nb=%zu mid=(%u,%u,%u,%u)\n",
+                rt->frame, rt->canvas.width, rt->canvas.height, nb, cr, cg, cb, ca);
+        if (rt->frame == 15) {
+            FILE *pf = fopen("data/frame_dump.ppm", "wb");
+            if (pf) {
+                fprintf(pf, "P6\n%d %d\n255\n", rt->canvas.width, rt->canvas.height);
+                for (size_t k = 0; k < n; k++) {
+                    fputc(px[k * 4 + 0], pf);
+                    fputc(px[k * 4 + 1], pf);
+                    fputc(px[k * 4 + 2], pf);
+                }
+                fclose(pf);
+            }
+        }
+    }
 
     if (!rt->headless && rt->presenter.initialized) {
         (void)gl_presenter_present(&rt->presenter, &rt->canvas);

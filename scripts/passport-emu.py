@@ -77,6 +77,7 @@ arm-linux-gnueabi-gcc -std=c99 -march=armv7-a -mfpu=vfpv3-d16 -mfloat-abi=softfp
     /work/src/bionic_loader/bionic_elf.c \
     /work/src/bionic_loader/bionic_shims.c \
     /work/src/bionic_loader/bionic_linux_compat.c \
+    /work/src/bionic_loader/bionic_net_compat.c \
     /work/src/bionic_loader/bionic_loader_cli.c \
     -lpthread -lm \
     -o /work/build/emu/bionic_loader_test_arm

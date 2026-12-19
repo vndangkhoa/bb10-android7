@@ -255,6 +255,7 @@ int bionic_fstatat_path(int dirfd, const char *path, bionic_stat32_t *out, int f
 /* Dynamic linker introspection & x86 QNX TLS setup */
 int bionic_dl_iterate_phdr(int (*callback)(void *info, size_t size, void *data), void *data);
 int bionic_dladdr(const void *addr, void *dl_info);
+void *bionic_dl_unwind_find_exidx(const void *pc, int *pcount);
 int bionic_get_ld_library_path(char *buf, size_t buf_sz);
 void bionic_init_x86_tls_gs(void);
 
@@ -283,6 +284,27 @@ int bionic_sigwait(const void *set, int *sig);
 int bionic_statvfs_path(const char *path, void *out);
 int bionic_fstatvfs_fd(int fd, void *out);
 int bionic_uname(void *uts);
+
+/* Linux <-> QNX errno & networking ABI translation (bionic_net_compat.c) */
+int bionic_errno_to_linux(int e);
+int bionic_errno_from_linux(int e);
+int *bionic_linux_errno_cell(void);
+int bionic_af_to_host(int af);
+int bionic_af_to_linux(int af);
+int bionic_host_sol_socket(void);
+uint32_t bionic_sa_to_host(const void *lin, uint32_t len, void *out);
+void bionic_sa_to_linux(const void *host, uint32_t hostlen, void *lin, uint32_t *linlen);
+int bionic_msgflags_to_host(int f);
+int bionic_msgflags_to_linux(int f);
+int bionic_sockopt_to_host(int lvl, int opt, int *hlvl, int *hopt, int *errconv);
+int bionic_oflags_to_host(int lf, int cur_host);
+int bionic_oflags_to_linux(int hf);
+short bionic_poll_to_host(short l);
+short bionic_poll_to_linux(short h);
+int bionic_eai_to_linux(int r);
+int bionic_getaddrinfo_linux(const char *node, const char *svc, const void *lhints, void **lres);
+void bionic_freeaddrinfo_linux(void *p);
+int bionic_ni_flags_to_host(int lf);
 
 #ifdef __cplusplus
 }

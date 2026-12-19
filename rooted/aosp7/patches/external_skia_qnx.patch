@@ -1,0 +1,94 @@
+diff --git a/include/core/SkPreConfig.h b/include/core/SkPreConfig.h
+index c17cc18..4ccd931 100644
+--- a/include/core/SkPreConfig.h
++++ b/include/core/SkPreConfig.h
+@@ -26,7 +26,7 @@
+ 
+     #if defined(WIN32) || defined(__SYMBIAN32__)
+         #define SK_BUILD_FOR_WIN32
+-    #elif defined(ANDROID)
++    #elif defined(ANDROID) || defined(__QNXNTO__)
+         #define SK_BUILD_FOR_ANDROID
+     #elif defined(linux) || defined(__linux) || defined(__FreeBSD__) || \
+           defined(__OpenBSD__) || defined(__sun) || defined(__NetBSD__) || \
+diff --git a/include/core/SkUserConfig.h b/include/core/SkUserConfig.h
+index 0cf628c..d1c4d6a 100644
+--- a/include/core/SkUserConfig.h
++++ b/include/core/SkUserConfig.h
+@@ -173,7 +173,15 @@
+     #include <utils/misc.h>
+ #endif
+ 
+-#if __BYTE_ORDER == __BIG_ENDIAN
++#if defined(__QNXNTO__)
++    #if defined(__BIGENDIAN__)
++        #define SK_CPU_BENDIAN
++        #undef  SK_CPU_LENDIAN
++    #else
++        #define SK_CPU_LENDIAN
++        #undef  SK_CPU_BENDIAN
++    #endif
++#elif __BYTE_ORDER == __BIG_ENDIAN
+     #define SK_CPU_BENDIAN
+     #undef  SK_CPU_LENDIAN
+ #else
+diff --git a/include/private/SkUniquePtr.h b/include/private/SkUniquePtr.h
+index b1097d5..aefcfaa 100644
+--- a/include/private/SkUniquePtr.h
++++ b/include/private/SkUniquePtr.h
+@@ -65,7 +65,7 @@ private:
+         /*constexpr*/ compressed_base(B&& b) : fb(std::move(b)) {}
+         /*constexpr*/ B& get() /*noexcept*/ { return fb; }
+         /*constexpr*/ B const& get() const /*noexcept*/ { return fb; }
+-        void swap(compressed_base& that) /*noexcept*/ { SkTSwap(fb, that.fB); }
++        void swap(compressed_base& that) /*noexcept*/ { SkTSwap(fb, that.fb); }
+     };
+ 
+     // C++14 adds '&& !std::is_final<deleter_type>::value' to the bool condition.
+@@ -241,7 +241,7 @@ private:
+         /*constexpr*/ compressed_base(B&& b) : fb(std::move(b)) {}
+         /*constexpr*/ B& get() /*noexcept*/ { return fb; }
+         /*constexpr*/ B const& get() const /*noexcept*/ { return fb; }
+-        void swap(compressed_base& that) /*noexcept*/ { SkTSwap(fb, that.fB); }
++        void swap(compressed_base& that) /*noexcept*/ { SkTSwap(fb, that.fb); }
+     };
+ 
+     // C++14 adds '&& !std::is_final<deleter_type>::value' to the bool condition.
+diff --git a/src/ports/SkFontMgr_android.cpp b/src/ports/SkFontMgr_android.cpp
+index 93a7d86..569a245 100644
+--- a/src/ports/SkFontMgr_android.cpp
++++ b/src/ports/SkFontMgr_android.cpp
+@@ -560,9 +560,9 @@ private:
+             fDefaultTypeface = tf;
+             break;
+         }
+-        if (nullptr == fDefaultTypeface) {
++        if (nullptr == fDefaultTypeface && !fFontStyleSets.empty()) {
+             fDefaultFamily = fFontStyleSets[0];
+-            fDefaultTypeface = fDefaultFamily->createTypeface(0);
++            fDefaultTypeface = fDefaultFamily ? fDefaultFamily->createTypeface(0) : nullptr;
+         }
+         SkASSERT(fDefaultFamily);
+         SkASSERT(fDefaultTypeface);
+diff --git a/src/ports/SkFontMgr_android_parser.cpp b/src/ports/SkFontMgr_android_parser.cpp
+index 3f9c90c..8101685 100644
+--- a/src/ports/SkFontMgr_android_parser.cpp
++++ b/src/ports/SkFontMgr_android_parser.cpp
+@@ -657,7 +657,16 @@ static int append_system_font_families(SkTDArray<FontFamily*>& fontFamilies,
+                                        const SkString& basePath)
+ {
+     int initialCount = fontFamilies.count();
+-    int version = parse_config_file(LMP_SYSTEM_FONTS_FILE, fontFamilies, basePath, false);
++    int version = -1;
++    const char* androidRoot = getenv("ANDROID_ROOT");
++    if (androidRoot && androidRoot[0]) {
++        SkString rootFontsXml(androidRoot);
++        rootFontsXml.append("/etc/fonts.xml");
++        version = parse_config_file(rootFontsXml.c_str(), fontFamilies, basePath, false);
++    }
++    if (version < 0 || fontFamilies.count() == initialCount) {
++        version = parse_config_file(LMP_SYSTEM_FONTS_FILE, fontFamilies, basePath, false);
++    }
+     if (version < 0 || fontFamilies.count() == initialCount) {
+         version = parse_config_file(OLD_SYSTEM_FONTS_FILE, fontFamilies, basePath, false);
+     }

@@ -1,0 +1,959 @@
+diff --git a/compiler/debug/elf_gnu_debugdata_writer.h b/compiler/debug/elf_gnu_debugdata_writer.h
+index fb63d62..c1662e7 100644
+--- a/compiler/debug/elf_gnu_debugdata_writer.h
++++ b/compiler/debug/elf_gnu_debugdata_writer.h
+@@ -23,14 +23,17 @@
+ #include "elf_builder.h"
+ #include "linker/vector_output_stream.h"
+ 
++#ifndef __QNXNTO__
+ // liblzma.
+ #include "7zCrc.h"
+ #include "XzCrc64.h"
+ #include "XzEnc.h"
++#endif
+ 
+ namespace art {
+ namespace debug {
+ 
++#ifndef __QNXNTO__
+ static void XzCompress(const std::vector<uint8_t>* src, std::vector<uint8_t>* dst) {
+   // Configure the compression library.
+   CrcGenerateTable();
+@@ -75,6 +78,7 @@ static void XzCompress(const std::vector<uint8_t>* src, std::vector<uint8_t>* ds
+   SRes res = Xz_Encode(&callbacks, &callbacks, &props, &callbacks);
+   CHECK_EQ(res, SZ_OK);
+ }
++#endif
+ 
+ template <typename ElfTypes>
+ static std::vector<uint8_t> MakeMiniDebugInfoInternal(
+@@ -83,6 +87,14 @@ static std::vector<uint8_t> MakeMiniDebugInfoInternal(
+     size_t rodata_section_size,
+     size_t text_section_size,
+     const ArrayRef<const MethodDebugInfo>& method_infos) {
++#ifdef __QNXNTO__
++  (void)isa;
++  (void)features;
++  (void)rodata_section_size;
++  (void)text_section_size;
++  (void)method_infos;
++  return std::vector<uint8_t>();
++#else
+   std::vector<uint8_t> buffer;
+   buffer.reserve(KB);
+   VectorOutputStream out("Mini-debug-info ELF file", &buffer);
+@@ -103,6 +115,7 @@ static std::vector<uint8_t> MakeMiniDebugInfoInternal(
+   compressed_buffer.reserve(buffer.size() / 4);
+   XzCompress(&buffer, &compressed_buffer);
+   return compressed_buffer;
++#endif
+ }
+ 
+ }  // namespace debug
+diff --git a/compiler/elf_writer_quick.cc b/compiler/elf_writer_quick.cc
+index bed864b..b5cda9d 100644
+--- a/compiler/elf_writer_quick.cc
++++ b/compiler/elf_writer_quick.cc
+@@ -26,7 +26,9 @@
+ #include "debug/elf_debug_writer.h"
+ #include "debug/method_debug_info.h"
+ #include "driver/compiler_options.h"
++#ifndef __QNXNTO__
+ #include "elf.h"
++#endif
+ #include "elf_builder.h"
+ #include "elf_utils.h"
+ #include "globals.h"
+diff --git a/compiler/optimizing/bounds_check_elimination.cc b/compiler/optimizing/bounds_check_elimination.cc
+index f0c4eaf..b598b69 100644
+--- a/compiler/optimizing/bounds_check_elimination.cc
++++ b/compiler/optimizing/bounds_check_elimination.cc
+@@ -542,7 +542,9 @@ class BCEVisitor : public HGraphVisitor {
+         taken_test_loop_(
+             std::less<uint32_t>(),
+             graph->GetArena()->Adapter(kArenaAllocBoundsCheckElimination)),
+-        finite_loop_(graph->GetArena()->Adapter(kArenaAllocBoundsCheckElimination)),
++        finite_loop_(
++            std::less<uint32_t>(),
++            graph->GetArena()->Adapter(kArenaAllocBoundsCheckElimination)),
+         has_dom_based_dynamic_bce_(false),
+         initial_block_size_(graph->GetBlocks().size()),
+         side_effects_(side_effects),
+diff --git a/compiler/optimizing/induction_var_analysis.cc b/compiler/optimizing/induction_var_analysis.cc
+index c06d19d..867a84c 100644
+--- a/compiler/optimizing/induction_var_analysis.cc
++++ b/compiler/optimizing/induction_var_analysis.cc
+@@ -682,7 +682,7 @@ void HInductionVarAnalysis::VisitTripCount(HLoopInformation* loop,
+   InductionInfo* trip_count = upper_expr;
+   const bool is_taken = IsTaken(lower_expr, upper_expr, cmp);
+   const bool is_finite = IsFinite(upper_expr, stride_value, type, cmp);
+-  const bool cancels = (cmp == kCondLT || cmp == kCondGT) && std::abs(stride_value) == 1;
++  const bool cancels = (cmp == kCondLT || cmp == kCondGT) && (stride_value == 1 || stride_value == -1);
+   if (!cancels) {
+     // Convert exclusive integral inequality into inclusive integral inequality,
+     // viz. condition i < U is i <= U - 1 and condition i > U is i >= U + 1.
+diff --git a/compiler/optimizing/nodes.cc b/compiler/optimizing/nodes.cc
+index ca76bc0..3908409 100644
+--- a/compiler/optimizing/nodes.cc
++++ b/compiler/optimizing/nodes.cc
+@@ -17,6 +17,10 @@
+ 
+ #include <cfloat>
+ 
++#include <float.h>
++#ifndef FLT_EVAL_METHOD
++#define FLT_EVAL_METHOD 0
++#endif
+ #include "code_generator.h"
+ #include "common_dominator.h"
+ #include "ssa_builder.h"
+diff --git a/compiler/optimizing/nodes.h b/compiler/optimizing/nodes.h
+index f3915a2..0bf14d3 100644
+--- a/compiler/optimizing/nodes.h
++++ b/compiler/optimizing/nodes.h
+@@ -80,7 +80,7 @@ static constexpr int32_t kMaxLongShiftDistance = 0x3f;
+ static constexpr uint32_t kUnknownFieldIndex = static_cast<uint32_t>(-1);
+ static constexpr uint16_t kUnknownClassDefIndex = static_cast<uint16_t>(-1);
+ 
+-static constexpr InvokeType kInvalidInvokeType = static_cast<InvokeType>(-1);
++static const InvokeType kInvalidInvokeType = static_cast<InvokeType>(-1);
+ 
+ static constexpr uint32_t kNoDexPc = -1;
+ 
+diff --git a/compiler/optimizing/ssa_phi_elimination.cc b/compiler/optimizing/ssa_phi_elimination.cc
+index c67612e..4e9e0b8 100644
+--- a/compiler/optimizing/ssa_phi_elimination.cc
++++ b/compiler/optimizing/ssa_phi_elimination.cc
+@@ -31,7 +31,9 @@ void SsaDeadPhiElimination::MarkDeadPhis() {
+   // Phis are constructed live and should not be revived if previously marked
+   // dead. This algorithm temporarily breaks that invariant but we DCHECK that
+   // only phis which were initially live are revived.
+-  ArenaSet<HPhi*> initially_live(graph_->GetArena()->Adapter(kArenaAllocSsaPhiElimination));
++  ArenaSet<HPhi*> initially_live(
++      std::less<HPhi*>(),
++      graph_->GetArena()->Adapter(kArenaAllocSsaPhiElimination));
+ 
+   // Add to the worklist phis referenced by non-phi instructions.
+   for (HReversePostOrderIterator it(*graph_); !it.Done(); it.Advance()) {
+diff --git a/dex2oat/dex2oat.cc b/dex2oat/dex2oat.cc
+index 729d712..0dd47ce 100644
+--- a/dex2oat/dex2oat.cc
++++ b/dex2oat/dex2oat.cc
+@@ -892,6 +892,7 @@ class Dex2Oat FINAL {
+     // Automatically force determinism for the boot image in a host build if the default GC is CMS
+     // or MS and read barriers are not enabled, as the former switches the GC to a non-concurrent
+     // one by passing the option `-Xgc:nonconcurrent` (see below).
++#ifndef __QNXNTO__
+     if (!kIsTargetBuild && IsBootImage()) {
+       if (SupportsDeterministicCompilation()) {
+         force_determinism_ = true;
+@@ -899,6 +900,7 @@ class Dex2Oat FINAL {
+         LOG(WARNING) << "Deterministic compilation is disabled.";
+       }
+     }
++#endif
+     compiler_options_->force_determinism_ = force_determinism_;
+   }
+ 
+@@ -2217,6 +2219,10 @@ class Dex2Oat FINAL {
+       // To make identity hashcode deterministic, set a known seed.
+       mirror::Object::SetHashCodeSeed(987654321U);
+     }
++#ifdef __QNXNTO__
++    raw_options.push_back(std::make_pair("-Xgc:SS", nullptr));
++    raw_options.push_back(std::make_pair("-XX:BackgroundGC=SS", nullptr));
++#endif
+ 
+     if (!Runtime::ParseOptions(raw_options, false, runtime_options)) {
+       LOG(ERROR) << "Failed to parse runtime options";
+@@ -2677,6 +2683,11 @@ static int dex2oat(int argc, char** argv) {
+ }
+ }  // namespace art
+ 
++#ifdef BB10_DEX2OAT_SHARED
++extern "C" __attribute__((visibility("default"))) int bb10_dex2oat_main(int argc, char** argv) {
++  return art::dex2oat(argc, argv);
++}
++#else
+ int main(int argc, char** argv) {
+   int result = art::dex2oat(argc, argv);
+   // Everything was done, do an explicit exit here to avoid running Runtime destructors that take
+@@ -2687,3 +2698,4 @@ int main(int argc, char** argv) {
+   }
+   return result;
+ }
++#endif
+diff --git a/runtime/arch/arm/fault_handler_arm.cc b/runtime/arch/arm/fault_handler_arm.cc
+index d81e0a9..94320d6 100644
+--- a/runtime/arch/arm/fault_handler_arm.cc
++++ b/runtime/arch/arm/fault_handler_arm.cc
+@@ -53,6 +53,17 @@ void FaultManager::HandleNestedSignal(int sig ATTRIBUTE_UNUSED, siginfo_t* info
+   // reason for this is that longjmp is (currently) in ARM mode and that would
+   // require switching modes in the stub - incurring an unwanted relocation.
+ 
++#ifdef __QNXNTO__
++  ucontext_t *uc = reinterpret_cast<ucontext_t*>(context);
++  ARM_CPU_REGISTERS *cpu = &uc->uc_mcontext.cpu;
++  Thread* self = Thread::Current();
++  CHECK(self != nullptr);  // This will cause a SIGABRT if self is null.
++
++  cpu->gpr[ARM_REG_R0] = reinterpret_cast<uintptr_t>(*self->GetNestedSignalState());
++  cpu->gpr[ARM_REG_R1] = 1;
++  cpu->gpr[ARM_REG_PC] = reinterpret_cast<uintptr_t>(longjmp);
++  VLOG(signals) << "longjmp address: " << reinterpret_cast<void*>(cpu->gpr[ARM_REG_PC]);
++#else
+   struct ucontext *uc = reinterpret_cast<struct ucontext*>(context);
+   struct sigcontext *sc = reinterpret_cast<struct sigcontext*>(&uc->uc_mcontext);
+   Thread* self = Thread::Current();
+@@ -62,11 +73,42 @@ void FaultManager::HandleNestedSignal(int sig ATTRIBUTE_UNUSED, siginfo_t* info
+   sc->arm_r1 = 1;
+   sc->arm_pc = reinterpret_cast<uintptr_t>(longjmp);
+   VLOG(signals) << "longjmp address: " << reinterpret_cast<void*>(sc->arm_pc);
++#endif
+ }
+ 
+ void FaultManager::GetMethodAndReturnPcAndSp(siginfo_t* siginfo ATTRIBUTE_UNUSED, void* context,
+                                              ArtMethod** out_method,
+                                              uintptr_t* out_return_pc, uintptr_t* out_sp) {
++#ifdef __QNXNTO__
++  ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
++  ARM_CPU_REGISTERS* cpu = &uc->uc_mcontext.cpu;
++  *out_sp = static_cast<uintptr_t>(cpu->gpr[ARM_REG_SP]);
++  VLOG(signals) << "sp: " << std::hex << *out_sp;
++  if (*out_sp == 0) {
++    return;
++  }
++
++  uintptr_t* fault_addr = reinterpret_cast<uintptr_t*>(siginfo ? siginfo->si_addr : nullptr);
++  uintptr_t* overflow_addr = reinterpret_cast<uintptr_t*>(
++      reinterpret_cast<uint8_t*>(*out_sp) - GetStackOverflowReservedBytes(kArm));
++  if (overflow_addr == fault_addr) {
++    *out_method = reinterpret_cast<ArtMethod*>(cpu->gpr[ARM_REG_R0]);
++  } else {
++    *out_method = reinterpret_cast<ArtMethod*>(reinterpret_cast<uintptr_t*>(*out_sp)[0]);
++  }
++
++  uint8_t* ptr = reinterpret_cast<uint8_t*>(cpu->gpr[ARM_REG_PC]);
++  VLOG(signals) << "pc: " << std::hex << static_cast<void*>(ptr);
++
++  if (ptr == nullptr) {
++    *out_method = nullptr;
++    return;
++  }
++
++  uint32_t instr_size = GetInstructionSize(ptr);
++
++  *out_return_pc = (cpu->gpr[ARM_REG_PC] + instr_size) | 1;
++#else
+   struct ucontext* uc = reinterpret_cast<struct ucontext*>(context);
+   struct sigcontext *sc = reinterpret_cast<struct sigcontext*>(&uc->uc_mcontext);
+   *out_sp = static_cast<uintptr_t>(sc->arm_sp);
+@@ -105,6 +147,7 @@ void FaultManager::GetMethodAndReturnPcAndSp(siginfo_t* siginfo ATTRIBUTE_UNUSED
+   uint32_t instr_size = GetInstructionSize(ptr);
+ 
+   *out_return_pc = (sc->arm_pc + instr_size) | 1;
++#endif
+ }
+ 
+ bool NullPointerHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTRIBUTE_UNUSED,
+@@ -116,6 +159,15 @@ bool NullPointerHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTRIB
+   // register in order to find the mapping.
+ 
+   // Need to work out the size of the instruction that caused the exception.
++#ifdef __QNXNTO__
++  ucontext_t *uc = reinterpret_cast<ucontext_t*>(context);
++  ARM_CPU_REGISTERS *cpu = &uc->uc_mcontext.cpu;
++  uint8_t* ptr = reinterpret_cast<uint8_t*>(cpu->gpr[ARM_REG_PC]);
++
++  uint32_t instr_size = GetInstructionSize(ptr);
++  cpu->gpr[ARM_REG_LR] = (cpu->gpr[ARM_REG_PC] + instr_size) | 1;
++  cpu->gpr[ARM_REG_PC] = reinterpret_cast<uintptr_t>(art_quick_throw_null_pointer_exception);
++#else
+   struct ucontext *uc = reinterpret_cast<struct ucontext*>(context);
+   struct sigcontext *sc = reinterpret_cast<struct sigcontext*>(&uc->uc_mcontext);
+   uint8_t* ptr = reinterpret_cast<uint8_t*>(sc->arm_pc);
+@@ -123,6 +175,7 @@ bool NullPointerHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTRIB
+   uint32_t instr_size = GetInstructionSize(ptr);
+   sc->arm_lr = (sc->arm_pc + instr_size) | 1;      // LR needs to point to gc map location
+   sc->arm_pc = reinterpret_cast<uintptr_t>(art_quick_throw_null_pointer_exception);
++#endif
+   VLOG(signals) << "Generating null pointer exception";
+   return true;
+ }
+@@ -142,9 +195,15 @@ bool SuspensionHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTRIBU
+   uint32_t checkinst1 = 0xf8d90000 + Thread::ThreadSuspendTriggerOffset<4>().Int32Value();
+   uint16_t checkinst2 = 0x6800;
+ 
++#ifdef __QNXNTO__
++  ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
++  ARM_CPU_REGISTERS* cpu = &uc->uc_mcontext.cpu;
++  uint8_t* ptr2 = reinterpret_cast<uint8_t*>(cpu->gpr[ARM_REG_PC]);
++#else
+   struct ucontext* uc = reinterpret_cast<struct ucontext*>(context);
+   struct sigcontext *sc = reinterpret_cast<struct sigcontext*>(&uc->uc_mcontext);
+   uint8_t* ptr2 = reinterpret_cast<uint8_t*>(sc->arm_pc);
++#endif
+   uint8_t* ptr1 = ptr2 - 4;
+   VLOG(signals) << "checking suspend";
+ 
+@@ -177,10 +236,17 @@ bool SuspensionHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTRIBU
+ 
+     // NB: remember that we need to set the bottom bit of the LR register
+     // to switch to thumb mode.
++#ifdef __QNXNTO__
++    VLOG(signals) << "arm lr: " << std::hex << cpu->gpr[ARM_REG_LR];
++    VLOG(signals) << "arm pc: " << std::hex << cpu->gpr[ARM_REG_PC];
++    cpu->gpr[ARM_REG_LR] = cpu->gpr[ARM_REG_PC] + 3;
++    cpu->gpr[ARM_REG_PC] = reinterpret_cast<uintptr_t>(art_quick_implicit_suspend);
++#else
+     VLOG(signals) << "arm lr: " << std::hex << sc->arm_lr;
+     VLOG(signals) << "arm pc: " << std::hex << sc->arm_pc;
+     sc->arm_lr = sc->arm_pc + 3;      // +2 + 1 (for thumb)
+     sc->arm_pc = reinterpret_cast<uintptr_t>(art_quick_implicit_suspend);
++#endif
+ 
+     // Now remove the suspend trigger that caused this fault.
+     Thread::Current()->RemoveSuspendTrigger();
+@@ -207,6 +273,14 @@ bool SuspensionHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTRIBU
+ 
+ bool StackOverflowHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTRIBUTE_UNUSED,
+                                   void* context) {
++#ifdef __QNXNTO__
++  ucontext_t* uc = reinterpret_cast<ucontext_t*>(context);
++  ARM_CPU_REGISTERS* cpu = &uc->uc_mcontext.cpu;
++  VLOG(signals) << "stack overflow handler with sp at " << std::hex << &uc;
++  uintptr_t sp = cpu->gpr[ARM_REG_SP];
++  VLOG(signals) << "sp: " << std::hex << sp;
++  uintptr_t fault_addr = reinterpret_cast<uintptr_t>(info ? info->si_addr : nullptr);
++#else
+   struct ucontext* uc = reinterpret_cast<struct ucontext*>(context);
+   struct sigcontext *sc = reinterpret_cast<struct sigcontext*>(&uc->uc_mcontext);
+   VLOG(signals) << "stack overflow handler with sp at " << std::hex << &uc;
+@@ -216,6 +290,7 @@ bool StackOverflowHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTR
+   VLOG(signals) << "sp: " << std::hex << sp;
+ 
+   uintptr_t fault_addr = sc->fault_address;
++#endif
+   VLOG(signals) << "fault_addr: " << std::hex << fault_addr;
+   VLOG(signals) << "checking for stack overflow, sp: " << std::hex << sp <<
+     ", fault_addr: " << fault_addr;
+@@ -234,7 +309,11 @@ bool StackOverflowHandler::Action(int sig ATTRIBUTE_UNUSED, siginfo_t* info ATTR
+   // The value of LR must be the same as it was when we entered the code that
+   // caused this fault.  This will be inserted into a callee save frame by
+   // the function to which this handler returns (art_quick_throw_stack_overflow).
++#ifdef __QNXNTO__
++  cpu->gpr[ARM_REG_PC] = reinterpret_cast<uintptr_t>(art_quick_throw_stack_overflow);
++#else
+   sc->arm_pc = reinterpret_cast<uintptr_t>(art_quick_throw_stack_overflow);
++#endif
+ 
+   // The kernel will now return to the address in sc->arm_pc.
+   return true;
+diff --git a/runtime/arch/arm/instruction_set_features_arm.cc b/runtime/arch/arm/instruction_set_features_arm.cc
+index 51f992b..97394f7 100644
+--- a/runtime/arch/arm/instruction_set_features_arm.cc
++++ b/runtime/arch/arm/instruction_set_features_arm.cc
+@@ -188,7 +188,11 @@ const ArmInstructionSetFeatures* ArmInstructionSetFeatures::FromHwcap() {
+ // instruction is an sdiv (4 bytes long).
+ static void bad_divide_inst_handle(int signo ATTRIBUTE_UNUSED, siginfo_t* si ATTRIBUTE_UNUSED,
+                                    void* data) {
+-#if defined(__arm__)
++#if defined(__arm__) && defined(__QNXNTO__)
++  ucontext_t *uc = reinterpret_cast<ucontext_t *>(data);
++  uc->uc_mcontext.cpu.gpr[ARM_REG_R0] = 0;     // Set R0 to #0 to signal error.
++  uc->uc_mcontext.cpu.gpr[ARM_REG_PC] += 4;    // Skip offending instruction.
++#elif defined(__arm__)
+   struct ucontext *uc = (struct ucontext *)data;
+   struct sigcontext *sc = &uc->uc_mcontext;
+   sc->arm_r0 = 0;     // Set R0 to #0 to signal error.
+diff --git a/runtime/base/dchecked_vector.h b/runtime/base/dchecked_vector.h
+index 51dfba8..02d2f19 100644
+--- a/runtime/base/dchecked_vector.h
++++ b/runtime/base/dchecked_vector.h
+@@ -148,45 +148,71 @@ class dchecked_vector : private std::vector<T, Alloc> {
+   // Modifiers: swap(). Swap only with another dchecked_vector instead of a plain vector.
+   void swap(dchecked_vector& other) { Base::swap(other); }
+ 
++#ifdef __QNXNTO__
++  iterator unconst(const_iterator it) {
++    return Base::begin() + (it - Base::cbegin());
++  }
++#else
++  const_iterator unconst(const_iterator it) { return it; }
++#endif
++
+   // Modifiers: insert(). Check position.
+   iterator insert(const_iterator position, const value_type& value) {
+     DCHECK(cbegin() <= position && position <= cend());
+-    return Base::insert(position, value);
++    return Base::insert(unconst(position), value);
+   }
+   iterator insert(const_iterator position, size_type n, const value_type& value) {
+     DCHECK(cbegin() <= position && position <= cend());
+-    return Base::insert(position, n, value);
++#ifdef __QNXNTO__
++    typename Base::difference_type offset = position - cbegin();
++    Base::insert(unconst(position), n, value);
++    return Base::begin() + offset;
++#else
++    return Base::insert(unconst(position), n, value);
++#endif
+   }
+   template <typename InputIterator>
+   iterator insert(const_iterator position, InputIterator first, InputIterator last) {
+     DCHECK(cbegin() <= position && position <= cend());
+-    return Base::insert(position, first, last);
++#ifdef __QNXNTO__
++    typename Base::difference_type offset = position - cbegin();
++    Base::insert(unconst(position), first, last);
++    return Base::begin() + offset;
++#else
++    return Base::insert(unconst(position), first, last);
++#endif
+   }
+   iterator insert(const_iterator position, value_type&& value) {
+     DCHECK(cbegin() <= position && position <= cend());
+-    return Base::insert(position, std::move(value));
++    return Base::insert(unconst(position), std::move(value));
+   }
+   iterator insert(const_iterator position, std::initializer_list<value_type> il) {
+     DCHECK(cbegin() <= position && position <= cend());
+-    return Base::insert(position, il);
++#ifdef __QNXNTO__
++    typename Base::difference_type offset = position - cbegin();
++    Base::insert(unconst(position), il);
++    return Base::begin() + offset;
++#else
++    return Base::insert(unconst(position), il);
++#endif
+   }
+ 
+   // Modifiers: erase(). Check position.
+   iterator erase(const_iterator position) {
+     DCHECK(cbegin() <= position && position < cend());
+-    return Base::erase(position);
++    return Base::erase(unconst(position));
+   }
+   iterator erase(const_iterator first, const_iterator last) {
+     DCHECK(cbegin() <= first && first <= cend());
+     DCHECK(first <= last && last <= cend());
+-    return Base::erase(first, last);
++    return Base::erase(unconst(first), unconst(last));
+   }
+ 
+   // Modifiers: emplace(). Check position.
+   template <typename... Args>
+   iterator emplace(const_iterator position, Args&&... args) {
+     DCHECK(cbegin() <= position && position <= cend());
+-    Base::emplace(position, std::forward(args...));
++    return Base::emplace(unconst(position), std::forward<Args>(args)...);
+   }
+ 
+   // Allocator.
+diff --git a/runtime/base/mutex.h b/runtime/base/mutex.h
+index a4e05bd..3300994 100644
+--- a/runtime/base/mutex.h
++++ b/runtime/base/mutex.h
+@@ -28,7 +28,7 @@
+ #include "base/macros.h"
+ #include "globals.h"
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__QNXNTO__)
+ #define ART_USE_FUTEXES 0
+ #else
+ #define ART_USE_FUTEXES 1
+diff --git a/runtime/class_linker.cc b/runtime/class_linker.cc
+index a88291f..766e42f 100644
+--- a/runtime/class_linker.cc
++++ b/runtime/class_linker.cc
+@@ -7042,7 +7042,8 @@ bool ClassLinker::LinkInterfaceMethods(
+       self->EndAssertNoThreadSuspension(old_cause);
+       return false;
+     }
+-    ScopedArenaUnorderedMap<ArtMethod*, ArtMethod*> move_table(allocator.Adapter());
++    ScopedArenaUnorderedMap<ArtMethod*, ArtMethod*> move_table(
++        16, std::hash<ArtMethod*>(), std::equal_to<ArtMethod*>(), allocator.Adapter());
+     if (methods != old_methods) {
+       // Maps from heap allocated miranda method to linear alloc miranda method.
+       StrideIterator<ArtMethod> out = methods->begin(method_size, method_alignment);
+diff --git a/runtime/elf_file.cc b/runtime/elf_file.cc
+index fd05221..533e2af 100644
+--- a/runtime/elf_file.cc
++++ b/runtime/elf_file.cc
+@@ -19,6 +19,12 @@
+ #include <inttypes.h>
+ #include <sys/types.h>
+ #include <unistd.h>
++#ifdef __QNXNTO__
++#include <errno.h>
++#include <mutex>
++#include <string.h>
++#include <sys/mman.h>
++#endif
+ 
+ #include "arch/instruction_set.h"
+ #include "base/logging.h"
+@@ -32,6 +38,10 @@
+ 
+ namespace art {
+ 
++#ifdef __QNXNTO__
++static std::mutex g_qnx_elf_load_mutex;
++#endif
++
+ template <typename ElfTypes>
+ ElfFileImpl<ElfTypes>::ElfFileImpl(File* file, bool writable,
+                                    bool program_header_only,
+@@ -1086,6 +1096,135 @@ bool ElfFileImpl<ElfTypes>::Load(File* file,
+     }
+   }
+ 
++#ifdef __QNXNTO__
++  if (!writable_) {
++    std::lock_guard<std::mutex> qnx_lk(g_qnx_elf_load_mutex);
++    int64_t temp_file_length = file->GetLength();
++    if (temp_file_length < 0) {
++      errno = -temp_file_length;
++      *error_msg = StringPrintf("Failed to get length of file: '%s' fd=%d: %s",
++                                file->GetPath().c_str(), file->Fd(), strerror(errno));
++      return false;
++    }
++    size_t file_length = static_cast<size_t>(temp_file_length);
++
++    MemMap* qnx_map = nullptr;
++    size_t qnx_loaded_size = 0;
++    size_t qnx_aligned_size = 0;
++    int combined_prot = PROT_READ;
++
++    for (Elf_Word i = 0; i < GetProgramHeaderNum(); i++) {
++      Elf_Phdr* program_header = GetProgramHeader(i);
++      if (program_header == nullptr) {
++        *error_msg = StringPrintf("No program header for entry %d in ELF file %s.",
++                                  i, file->GetPath().c_str());
++        return false;
++      }
++      if (program_header->p_type == PT_DYNAMIC) {
++        dynamic_program_header_ = program_header;
++        continue;
++      }
++      if (program_header->p_type != PT_LOAD) {
++        continue;
++      }
++      if (qnx_map == nullptr) {
++        uint8_t* reserve_base = reinterpret_cast<uint8_t*>(program_header->p_vaddr);
++        uint8_t* reserve_base_override =
++            (requested_base_ != nullptr) ? requested_base_ : reserve_base;
++        std::string reservation_name("ElfFile QNX contiguous for ");
++        reservation_name += file->GetPath();
++        if (!GetLoadedSize(&qnx_loaded_size, error_msg)) {
++          DCHECK(!error_msg->empty());
++          return false;
++        }
++        qnx_aligned_size = RoundUp(qnx_loaded_size, kPageSize);
++        std::unique_ptr<MemMap> reserve(MemMap::MapAnonymous(reservation_name.c_str(),
++                                                             reserve_base_override,
++                                                             qnx_loaded_size,
++                                                             PROT_READ | PROT_WRITE,
++                                                             low_4gb,
++                                                             /*reuse*/false,
++                                                             error_msg));
++        if (reserve.get() == nullptr) {
++          *error_msg = StringPrintf("Failed to allocate %s: %s",
++                                    reservation_name.c_str(), error_msg->c_str());
++          return false;
++        }
++        base_address_ = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(reserve->Begin())
++                         - reinterpret_cast<uintptr_t>(reserve_base));
++        qnx_map = reserve.release();
++        segments_.push_back(qnx_map);
++      }
++      if (program_header->p_memsz == 0) {
++        continue;
++      }
++      if (program_header->p_filesz > program_header->p_memsz) {
++        *error_msg = StringPrintf("Invalid p_filesz > p_memsz (%" PRIu64 " > %" PRIu64 "): %s",
++                                  static_cast<uint64_t>(program_header->p_filesz),
++                                  static_cast<uint64_t>(program_header->p_memsz),
++                                  file->GetPath().c_str());
++        return false;
++      }
++      if (file_length < (program_header->p_offset + program_header->p_filesz)) {
++        *error_msg = StringPrintf("File size of %zd bytes not large enough to contain ELF segment "
++                                  "%d of %" PRIu64 " bytes: '%s'", file_length, i,
++                                  static_cast<uint64_t>(program_header->p_offset + program_header->p_filesz),
++                                  file->GetPath().c_str());
++        return false;
++      }
++
++      uint8_t* p_vaddr = base_address_ + program_header->p_vaddr;
++      uint8_t* map_begin = qnx_map->Begin();
++      uint8_t* map_end = map_begin + qnx_aligned_size;
++      if (p_vaddr < map_begin || p_vaddr > map_end ||
++          static_cast<size_t>(program_header->p_memsz) > static_cast<size_t>(map_end - p_vaddr)) {
++        *error_msg = StringPrintf("ELF segment %d [%p, +%" PRIu64 ") outside QNX mapping [%p, %p) in %s",
++                                  i, p_vaddr, static_cast<uint64_t>(program_header->p_memsz),
++                                  map_begin, map_end, file->GetPath().c_str());
++        return false;
++      }
++
++      if (executable && ((program_header->p_flags & PF_X) != 0)) {
++        combined_prot |= PROT_EXEC;
++      }
++      if ((program_header->p_flags & PF_W) != 0) {
++        combined_prot |= PROT_WRITE;
++      }
++
++      if (program_header->p_filesz != 0u) {
++        size_t total = 0;
++        const size_t filesz = static_cast<size_t>(program_header->p_filesz);
++        const off_t file_off = static_cast<off_t>(program_header->p_offset);
++        while (total < filesz) {
++          ssize_t n = pread(file->Fd(), p_vaddr + total, filesz - total, file_off + total);
++          if (n < 0) {
++            if (errno == EINTR) continue;
++            *error_msg = StringPrintf("Failed to pread ELF segment %d from %s: %s",
++                                      i, file->GetPath().c_str(), strerror(errno));
++            return false;
++          }
++          if (n == 0) {
++            *error_msg = StringPrintf("Unexpected EOF reading ELF segment %d from %s",
++                                      i, file->GetPath().c_str());
++            return false;
++          }
++          total += static_cast<size_t>(n);
++        }
++      }
++    }
++
++    if (qnx_map != nullptr) {
++      if (mprotect(qnx_map->Begin(), qnx_aligned_size, combined_prot) != 0) {
++        *error_msg = StringPrintf("Failed to mprotect QNX ELF mapping %s prot=%d: %s",
++                                  file->GetPath().c_str(), combined_prot, strerror(errno));
++        return false;
++      }
++      if ((combined_prot & PROT_EXEC) != 0) {
++        msync(qnx_map->Begin(), qnx_aligned_size, MS_INVALIDATE_ICACHE);
++      }
++    }
++  } else {
++#endif
+   bool reserved = false;
+   for (Elf_Word i = 0; i < GetProgramHeaderNum(); i++) {
+     Elf_Phdr* program_header = GetProgramHeader(i);
+@@ -1253,6 +1392,9 @@ bool ElfFileImpl<ElfTypes>::Load(File* file,
+       segments_.push_back(segment.release());
+     }
+   }
++#ifdef __QNXNTO__
++  }
++#endif
+ 
+   // Now that we are done loading, .dynamic should be in memory to find .dynstr, .dynsym, .hash
+   uint8_t* dsptr = base_address_ + GetDynamicProgramHeader().p_vaddr;
+diff --git a/runtime/fault_handler.cc b/runtime/fault_handler.cc
+index 9f073a6..fd9e738 100644
+--- a/runtime/fault_handler.cc
++++ b/runtime/fault_handler.cc
+@@ -99,7 +99,7 @@ static void SetUpArtAction(struct sigaction* action) {
+   action->sa_sigaction = art_fault_handler;
+   sigemptyset(&action->sa_mask);
+   action->sa_flags = SA_SIGINFO | SA_ONSTACK;
+-#if !defined(__APPLE__) && !defined(__mips__)
++#if !defined(__APPLE__) && !defined(__mips__) && !defined(__QNXNTO__)
+   action->sa_restorer = nullptr;
+ #endif
+ }
+@@ -192,7 +192,7 @@ bool FaultManager::HandleFaultByOtherHandlers(int sig, siginfo_t* info, void* co
+   }
+ 
+   action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+-#if !defined(__APPLE__) && !defined(__mips__)
++#if !defined(__APPLE__) && !defined(__mips__) && !defined(__QNXNTO__)
+   action.sa_restorer = nullptr;
+ #endif
+ 
+diff --git a/runtime/gc/space/image_space_fs.h b/runtime/gc/space/image_space_fs.h
+index fc9a3cf..11e4998 100644
+--- a/runtime/gc/space/image_space_fs.h
++++ b/runtime/gc/space/image_space_fs.h
+@@ -57,6 +57,28 @@ static void DeleteDirectoryContents(const std::string& dir, bool recurse) {
+     }
+     // We only want to delete regular files and symbolic links.
+     std::string file = StringPrintf("%s/%s", dir.c_str(), name);
++#ifdef __QNXNTO__
++    struct stat st;
++    if (lstat(file.c_str(), &st) != 0) {
++      continue;
++    }
++    if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
++      if (S_ISDIR(st.st_mode)) {
++        if (recurse) {
++          DeleteDirectoryContents(file, recurse);
++          if (rmdir(file.c_str()) != 0) {
++            PLOG(ERROR) << "Unable to rmdir " << file;
++          }
++        }
++      } else {
++        LOG(WARNING) << "Unexpected file mode of " << std::hex << st.st_mode << " encountered.";
++      }
++    } else {
++      if (unlink(file.c_str()) != 0) {
++        PLOG(ERROR) << "Unable to unlink " << file;
++      }
++    }
++#else
+     if (de->d_type != DT_REG && de->d_type != DT_LNK) {
+       if (de->d_type == DT_DIR) {
+         if (recurse) {
+@@ -75,6 +97,7 @@ static void DeleteDirectoryContents(const std::string& dir, bool recurse) {
+         PLOG(ERROR) << "Unable to unlink " << file;
+       }
+     }
++#endif
+   }
+   CHECK_EQ(0, closedir(c_dir)) << "Unable to close directory.";
+ }
+diff --git a/runtime/jit/jit_code_cache.cc b/runtime/jit/jit_code_cache.cc
+index d00ca5a..c3f6ae5 100644
+--- a/runtime/jit/jit_code_cache.cc
++++ b/runtime/jit/jit_code_cache.cc
+@@ -62,7 +62,11 @@ JitCodeCache* JitCodeCache::Create(size_t initial_capacity,
+ 
+   // Generating debug information is mostly for using the 'perf' tool, which does
+   // not work with ashmem.
++#ifdef __QNXNTO__
++  bool use_ashmem = false;
++#else
+   bool use_ashmem = !generate_debug_info;
++#endif
+   // With 'perf', we want a 1-1 mapping between an address and a method.
+   bool garbage_collect_code = !generate_debug_info;
+ 
+@@ -155,6 +159,10 @@ JitCodeCache::JitCodeCache(MemMap* code_map,
+ 
+   CHECKED_MPROTECT(code_map_->Begin(), code_map_->Size(), kProtCode);
+   CHECKED_MPROTECT(data_map_->Begin(), data_map_->Size(), kProtData);
++#ifdef __QNXNTO__
++  fprintf(stderr, "ART_JIT cache code=%p..%p data=%p..%p\n",
++          code_map_->Begin(), code_map_->End(), data_map_->Begin(), data_map_->End());
++#endif
+ 
+   VLOG(jit) << "Created jit code cache: initial data size="
+             << PrettySize(initial_data_capacity)
+diff --git a/runtime/mirror/string-inl.h b/runtime/mirror/string-inl.h
+index 6285542..18f976a 100644
+--- a/runtime/mirror/string-inl.h
++++ b/runtime/mirror/string-inl.h
+@@ -33,7 +33,7 @@ namespace art {
+ namespace mirror {
+ 
+ inline uint32_t String::ClassSize(size_t pointer_size) {
+-  uint32_t vtable_entries = Object::kVTableLength + 56;
++  uint32_t vtable_entries = Object::kVTableLength + 54;
+   return Class::ComputeClassSize(true, vtable_entries, 0, 0, 0, 1, 2, pointer_size);
+ }
+ 
+diff --git a/runtime/native_bridge_art_interface.cc b/runtime/native_bridge_art_interface.cc
+index 61a1085..010e07b 100644
+--- a/runtime/native_bridge_art_interface.cc
++++ b/runtime/native_bridge_art_interface.cc
+@@ -97,14 +97,12 @@ bool LoadNativeBridge(std::string& native_bridge_library_filename) {
+ 
+ void PreInitializeNativeBridge(std::string dir) {
+   VLOG(startup) << "Runtime::Pre-initialize native bridge";
+-#ifndef __APPLE__  // Mac OS does not support CLONE_NEWNS.
++#if !defined(__APPLE__) && !defined(__QNXNTO__)  // Mac OS / QNX do not support CLONE_NEWNS.
+   if (unshare(CLONE_NEWNS) == -1) {
+     LOG(WARNING) << "Could not create mount namespace.";
+   }
+-  android::PreInitializeNativeBridge(dir.c_str(), GetInstructionSetString(kRuntimeISA));
+-#else
+-  UNUSED(dir);
+ #endif
++  android::PreInitializeNativeBridge(dir.c_str(), GetInstructionSetString(kRuntimeISA));
+ }
+ 
+ void InitializeNativeBridge(JNIEnv* env, const char* instruction_set) {
+diff --git a/runtime/oat_file.cc b/runtime/oat_file.cc
+index e78a097..2ce9384 100644
+--- a/runtime/oat_file.cc
++++ b/runtime/oat_file.cc
+@@ -596,6 +596,10 @@ bool DlOpenOatFile::Load(const std::string& elf_filename,
+   // TODO: Also try when not executable? The issue here could be re-mapping as writable (as
+   //       !executable is a sign that we may want to patch), which may not be allowed for
+   //       various reasons.
++#ifdef __QNXNTO__
++  *error_msg = "DlOpen disabled on QNX; use ElfOatFile.";
++  return false;
++#endif
+   if (!kUseDlopen) {
+     *error_msg = "DlOpen is disabled.";
+     return false;
+diff --git a/runtime/reference_table.cc b/runtime/reference_table.cc
+index 62e23ed..f57373d 100644
+--- a/runtime/reference_table.cc
++++ b/runtime/reference_table.cc
+@@ -269,7 +269,7 @@ void ReferenceTable::Dump(std::ostream& os, Table& entries) {
+     struct SummaryElementComparator {
+       GcRootComparator gc_root_cmp;
+ 
+-      bool operator()(SummaryElement& elem1, SummaryElement& elem2) const
++      bool operator()(const SummaryElement& elem1, const SummaryElement& elem2) const
+           NO_THREAD_SAFETY_ANALYSIS {
+         Locks::mutator_lock_->AssertSharedHeld(Thread::Current());
+ 
+@@ -284,7 +284,8 @@ void ReferenceTable::Dump(std::ostream& os, Table& entries) {
+         }
+ 
+         // Otherwise, compare the GC roots as before.
+-        return gc_root_cmp(elem1.root, elem2.root);
++        return gc_root_cmp(const_cast<SummaryElement&>(elem1).root,
++                           const_cast<SummaryElement&>(elem2).root);
+       }
+     };
+     std::sort(sorted_summaries.begin(), sorted_summaries.end(), SummaryElementComparator());
+diff --git a/runtime/runtime.cc b/runtime/runtime.cc
+index 6d0d6ed..a1950dd 100644
+--- a/runtime/runtime.cc
++++ b/runtime/runtime.cc
+@@ -1096,8 +1096,12 @@ bool Runtime::Init(RuntimeArgumentMap&& runtime_options_in) {
+     case kMips:
+     case kMips64:
+       implicit_null_checks_ = true;
++#ifdef __QNXNTO__
++      implicit_so_checks_ = false;
++#else
+       // Installing stack protection does not play well with valgrind.
+       implicit_so_checks_ = !(RUNNING_ON_MEMORY_TOOL && kMemoryToolIsValgrind);
++#endif
+       break;
+     default:
+       // Keep the defaults.
+diff --git a/runtime/runtime_linux.cc b/runtime/runtime_linux.cc
+index bc963c5..c5f4bb3 100644
+--- a/runtime/runtime_linux.cc
++++ b/runtime/runtime_linux.cc
+@@ -242,6 +242,20 @@ struct UContext {
+     DumpRegister32(os, "gs",  (context.gregs[REG_CSGSFS] >> 16) & 0x0FFFF);
+     DumpRegister32(os, "fs",  (context.gregs[REG_CSGSFS] >> 32) & 0x0FFFF);
+     os << '\n';
++#elif defined(__QNXNTO__) && defined(__ARM_ARCH)
++    for (int i = 0; i < 12; i += 4) {
++      DumpRegister32(os, StringPrintf("r%d", i).c_str(), context.cpu.gpr[i]);
++      DumpRegister32(os, StringPrintf("r%d", i + 1).c_str(), context.cpu.gpr[i + 1]);
++      DumpRegister32(os, StringPrintf("r%d", i + 2).c_str(), context.cpu.gpr[i + 2]);
++      DumpRegister32(os, StringPrintf("r%d", i + 3).c_str(), context.cpu.gpr[i + 3]);
++      os << '\n';
++    }
++    DumpRegister32(os, "ip", context.cpu.gpr[ARM_REG_IP]);
++    DumpRegister32(os, "sp", context.cpu.gpr[ARM_REG_SP]);
++    DumpRegister32(os, "lr", context.cpu.gpr[ARM_REG_LR]);
++    DumpRegister32(os, "pc", context.cpu.gpr[ARM_REG_PC]);
++    DumpRegister32(os, "cpsr", context.cpu.spsr);
++    os << '\n';
+ #else
+     os << "Unknown architecture/word size/OS in ucontext dump";
+ #endif
+diff --git a/runtime/utils.cc b/runtime/utils.cc
+index 0eb3a4d..6ab011e 100644
+--- a/runtime/utils.cc
++++ b/runtime/utils.cc
+@@ -19,6 +19,9 @@
+ #include <inttypes.h>
+ #include <pthread.h>
+ #include <sys/stat.h>
++#ifdef __QNXNTO__
++#include <sys/storage.h>
++#endif
+ #include <sys/syscall.h>
+ #include <sys/types.h>
+ #include <sys/wait.h>
+@@ -101,6 +104,26 @@ void GetThreadStack(pthread_t thread, void** stack_base, size_t* stack_size, siz
+   CHECK_PTHREAD_CALL(pthread_attr_init, (&attributes), __FUNCTION__);
+   CHECK_PTHREAD_CALL(pthread_attr_getguardsize, (&attributes, guard_size), __FUNCTION__);
+   CHECK_PTHREAD_CALL(pthread_attr_destroy, (&attributes), __FUNCTION__);
++#elif defined(__QNXNTO__)
++  pthread_attr_t attributes;
++  CHECK_PTHREAD_CALL(pthread_attr_init, (&attributes), __FUNCTION__);
++  CHECK_PTHREAD_CALL(pthread_attr_getstacksize, (&attributes, stack_size), __FUNCTION__);
++  CHECK_PTHREAD_CALL(pthread_attr_getguardsize, (&attributes, guard_size), __FUNCTION__);
++  CHECK_PTHREAD_CALL(pthread_attr_destroy, (&attributes), __FUNCTION__);
++  if (pthread_equal(thread, pthread_self())) {
++    struct _thread_local_storage* tls = __tls();
++    uintptr_t stack_low = reinterpret_cast<uintptr_t>(tls->__stackaddr);
++    uintptr_t stack_high = (reinterpret_cast<uintptr_t>(tls) + 4095U) & ~uintptr_t(4095U);
++    if (stack_low != 0 && stack_high > stack_low) {
++      *stack_base = reinterpret_cast<void*>(stack_low);
++      *stack_size = stack_high - stack_low;
++      *guard_size = 4096;
++      return;
++    }
++  }
++  int stack_variable = 0;
++  uintptr_t sp_page = (reinterpret_cast<uintptr_t>(&stack_variable) + 4095U) & ~uintptr_t(4095U);
++  *stack_base = reinterpret_cast<void*>(sp_page > *stack_size ? sp_page - *stack_size : 0);
+ #else
+   pthread_attr_t attributes;
+   CHECK_PTHREAD_CALL(pthread_getattr_np, (thread, &attributes), __FUNCTION__);
+@@ -970,7 +993,7 @@ void SetThreadName(const char* thread_name) {
+   } else {
+     s = thread_name + len - 15;
+   }
+-#if defined(__linux__)
++#if defined(__linux__) || defined(__QNXNTO__)
+   // pthread_setname_np fails rather than truncating long strings.
+   char buf[16];       // MAX_TASK_COMM_LEN=16 is hard-coded in the kernel.
+   strncpy(buf, s, sizeof(buf)-1);
+diff --git a/runtime/utils.h b/runtime/utils.h
+index fe915f2..8e6500e 100644
+--- a/runtime/utils.h
++++ b/runtime/utils.h
+@@ -19,6 +19,9 @@
+ 
+ #include <pthread.h>
+ #include <stdlib.h>
++#ifdef __QNXNTO__
++#include <sys/mman.h>
++#endif
+ 
+ #include <limits>
+ #include <memory>
+@@ -399,9 +402,13 @@ int64_t GetFileSizeBytes(const std::string& filename);
+ NO_RETURN void SleepForever();
+ 
+ inline void FlushInstructionCache(char* begin, char* end) {
++#ifdef __QNXNTO__
++  if (end > begin) {
++    msync(begin, static_cast<size_t>(end - begin), MS_INVALIDATE_ICACHE);
++  }
++#elif defined(__clang__) || GCC_VERSION >= 40300
+   // Only use __builtin___clear_cache with Clang or with GCC >= 4.3.0
+   // (__builtin___clear_cache was introduced in GCC 4.3.0).
+-#if defined(__clang__) || GCC_VERSION >= 40300
+   __builtin___clear_cache(begin, end);
+ #else
+   // Only warn on non-Intel platforms, as x86 and x86-64 do not need
+diff --git a/sigchainlib/sigchain.cc b/sigchainlib/sigchain.cc
+index b76555b..2b2f302 100644
+--- a/sigchainlib/sigchain.cc
++++ b/sigchainlib/sigchain.cc
+@@ -31,6 +31,8 @@
+ #if defined(__APPLE__)
+ #define _NSIG NSIG
+ #define sighandler_t sig_t
++#elif defined(__QNXNTO__)
++typedef void (*sighandler_t)(int);
+ #endif
+ 
+ namespace art {
+@@ -349,7 +351,7 @@ extern "C" void SetSpecialSignalHandlerFn(int signal, SpecialSignalHandlerFn fn)
+     act.sa_sigaction = sigchainlib_managed_handler_sigaction;
+     sigemptyset(&act.sa_mask);
+     act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+-#if !defined(__APPLE__) && !defined(__mips__)
++#if !defined(__APPLE__) && !defined(__mips__) && !defined(__QNXNTO__)
+     act.sa_restorer = nullptr;
+ #endif
+     if (sigaction(signal, &act, &old_act) != -1) {

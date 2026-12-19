@@ -6,14 +6,17 @@
 #endif
 
 #include "bionic_loader.h"
+#include "bb_safe_printf.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <locale.h>
 #include <math.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -28,7 +31,9 @@
 #include <wctype.h>
 
 #if defined(__QNXNTO__) || (defined(__linux__) && (defined(__arm__) || defined(__i386__)))
+#include <dirent.h>
 #include <dlfcn.h>
+#include <fnmatch.h>
 #include <poll.h>
 #include <pwd.h>
 #include <sched.h>
@@ -109,7 +114,21 @@ int bionic_register_symbol(const char *name, void *addr) {
 static uintptr_t shim_stack_chk_guard = 0x514e5837U; /* "QNX7" */
 
 static int *shim_errno(void) {
-    return &errno;
+    return bionic_linux_errno_cell();
+}
+
+static void shim_xlat_errno(void) {
+    int e = errno;
+    if (e > 34) errno = bionic_errno_to_linux(e);
+}
+
+static int g_io_fail_logs = 0;
+static void io_fail_log(const char *fn, const char *path, int fd, long rc, int err) {
+    if (g_io_fail_logs >= 400) return;
+    g_io_fail_logs++;
+    fprintf(stderr, "[io_fail] fn=%s %s%s fd=%d rc=%ld errno=%d (%s)\n", fn,
+            path ? "path=" : "", path ? path : "", fd, rc, err, strerror(err));
+    fflush(stderr);
 }
 
 static void shim_abort(void) {
@@ -121,6 +140,22 @@ static void shim_abort(void) {
                 (unsigned)((uintptr_t)caller - (uintptr_t)dli.fb),
                 dli.sn ? dli.sn : "?",
                 dli.sa ? (unsigned)((uintptr_t)caller - (uintptr_t)dli.sa) : 0U);
+    }
+    uintptr_t *sp = (uintptr_t *)__builtin_frame_address(0);
+    if (sp) {
+        int matches = 0;
+        for (int i = 0; i < 512 && matches < 40; i++) {
+            uintptr_t v = sp[i];
+            if (((v & 1U) || (v & 3U) == 0U) && bionic_dladdr((void *)v, &dli)) {
+                fprintf(stderr, "[bionic_shim] abort stack[%d] sp+0x%x = %p (%s+0x%x sym=%s+0x%x)\n",
+                        matches, (unsigned)(i * sizeof(uintptr_t)), (void *)v,
+                        dli.fn ? dli.fn : "?",
+                        (unsigned)(v - (uintptr_t)dli.fb),
+                        dli.sn ? dli.sn : "?",
+                        dli.sa ? (unsigned)(v - (uintptr_t)dli.sa) : 0U);
+                matches++;
+            }
+        }
     }
     fflush(stderr);
     abort();
@@ -431,14 +466,30 @@ static void *shim_mmap(void *addr, size_t len, int prot, int flags, int fd, off_
 #endif
         offset = 0;
     }
-    return mmap(addr, len, qprot, qflags, fd, offset);
+    void *res = mmap(addr, len, qprot, qflags, fd, offset);
+    if (res == MAP_FAILED) {
+        int e = errno;
+        io_fail_log("mmap", NULL, fd, -1L, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return res;
 }
 
 static void *shim_mmap64(void *addr, size_t len, int prot, int flags, int fd, int64_t offset) {
     return shim_mmap(addr, len, prot, flags, fd, (off_t)offset);
 }
 
+/* Meta Breakpad rewrites gai_strerror() with an inline Linux svc #0; returning
+   this static buffer keeps it off read-only host data so mprotect can refuse. */
+static const char k_bionic_gai_err[] = "getaddrinfo error";
+
 static int shim_mprotect(void *addr, size_t len, int prot) {
+    if ((prot & (2 | 4)) == (2 | 4) && addr != NULL
+            && (uintptr_t)addr <= (uintptr_t)k_bionic_gai_err
+            && (uintptr_t)addr + len > (uintptr_t)k_bionic_gai_err) {
+        errno = EACCES;
+        return -1;
+    }
     int qprot = PROT_NONE;
     if (prot & 1) qprot |= PROT_READ;
     if (prot & 2) qprot |= PROT_WRITE;
@@ -451,6 +502,26 @@ static int shim_madvise(void *addr, size_t len, int advice) {
     (void)len;
     (void)advice;
     return 0;
+}
+
+static void *shim_mremap(void *old_address, size_t old_size, size_t new_size, int flags, ...) {
+#ifdef __QNXNTO__
+    (void)old_address;
+    (void)old_size;
+    (void)new_size;
+    (void)flags;
+    errno = ENOSYS;
+    return MAP_FAILED;
+#else
+    if (flags & MREMAP_FIXED) {
+        va_list ap;
+        va_start(ap, flags);
+        void *new_address = va_arg(ap, void *);
+        va_end(ap);
+        return mremap(old_address, old_size, new_size, flags, new_address);
+    }
+    return mremap(old_address, old_size, new_size, flags);
+#endif
 }
 
 /* --- Strings, Formatting & Fortify Helpers --- */
@@ -489,10 +560,11 @@ static size_t shim_strlcat(char *dst, const char *src, size_t siz) {
 }
 
 static int shim_vasprintf(char **strp, const char *fmt, va_list ap) {
-    if (!strp || !fmt) return -1;
+    if (!strp) return -1;
+    if (!fmt) fmt = "";
     va_list ap_copy;
     va_copy(ap_copy, ap);
-    int needed = vsnprintf(NULL, 0, fmt, ap_copy);
+    int needed = bb_safe_vsnprintf(NULL, 0, fmt, ap_copy);
     va_end(ap_copy);
     if (needed < 0) {
         *strp = NULL;
@@ -503,7 +575,7 @@ static int shim_vasprintf(char **strp, const char *fmt, va_list ap) {
         *strp = NULL;
         return -1;
     }
-    int written = vsnprintf(buf, (size_t)needed + 1, fmt, ap);
+    int written = bb_safe_vsnprintf(buf, (size_t)needed + 1, fmt, ap);
     *strp = buf;
     return written;
 }
@@ -516,6 +588,30 @@ static int shim_asprintf(char **strp, const char *fmt, ...) {
     return r;
 }
 
+static int shim_vsnprintf(char *buf, size_t size, const char *fmt, va_list ap) {
+    return bb_safe_vsnprintf(buf, size, fmt, ap);
+}
+
+static int shim_snprintf(char *buf, size_t size, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = bb_safe_vsnprintf(buf, size, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static int shim_vsprintf(char *buf, const char *fmt, va_list ap) {
+    return bb_safe_vsnprintf(buf, (size_t)INT_MAX, fmt, ap);
+}
+
+static int shim_sprintf(char *buf, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = bb_safe_vsnprintf(buf, (size_t)INT_MAX, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
 static char *shim_stpcpy(char *dst, const char *src) {
     while ((*dst = *src) != '\0') {
         dst++;
@@ -524,9 +620,13 @@ static char *shim_stpcpy(char *dst, const char *src) {
     return dst;
 }
 
+static char *shim_strerror(int errnum) {
+    return strerror(bionic_errno_from_linux(errnum));
+}
+
 static int shim_strerror_r(int errnum, char *buf, size_t buflen) {
     if (!buf || buflen == 0) return EINVAL;
-    const char *msg = strerror(errnum);
+    const char *msg = strerror(bionic_errno_from_linux(errnum));
     snprintf(buf, buflen, "%s", msg ? msg : "unknown error");
     return 0;
 }
@@ -596,7 +696,7 @@ static int shim_vsnprintf_chk(char *dst, size_t size, int flags, size_t dst_len,
                               const char *fmt, va_list ap) {
     (void)flags;
     if (size > dst_len) shim_stack_chk_fail();
-    return vsnprintf(dst, size, fmt, ap);
+    return bb_safe_vsnprintf(dst, size, fmt, ap);
 }
 
 static int shim_snprintf_chk(char *dst, size_t size, int flags, size_t dst_len,
@@ -605,21 +705,21 @@ static int shim_snprintf_chk(char *dst, size_t size, int flags, size_t dst_len,
     if (size > dst_len) shim_stack_chk_fail();
     va_list ap;
     va_start(ap, fmt);
-    int r = vsnprintf(dst, size, fmt, ap);
+    int r = bb_safe_vsnprintf(dst, size, fmt, ap);
     va_end(ap);
     return r;
 }
 
 static int shim_vsprintf_chk(char *dst, int flags, size_t dst_len, const char *fmt, va_list ap) {
     (void)flags;
-    return vsnprintf(dst, dst_len, fmt, ap);
+    return bb_safe_vsnprintf(dst, dst_len, fmt, ap);
 }
 
 static int shim_sprintf_chk(char *dst, int flags, size_t dst_len, const char *fmt, ...) {
     (void)flags;
     va_list ap;
     va_start(ap, fmt);
-    int r = vsnprintf(dst, dst_len, fmt, ap);
+    int r = bb_safe_vsnprintf(dst, dst_len, fmt, ap);
     va_end(ap);
     return r;
 }
@@ -634,6 +734,87 @@ static FILE *shim_stdout_ptr = (FILE *)&shim_stdout_tag;
 static FILE *shim_stderr_ptr = (FILE *)&shim_stderr_tag;
 static uint8_t shim_bionic_sF[3][84];
 
+typedef struct {
+    uint32_t magic;
+    int in_use;
+    int eof_flag;
+    int err_flag;
+    int has_unget;
+    unsigned char unget_ch;
+    void *cookie;
+    int (*readfn)(void *, char *, int);
+    int (*writefn)(void *, const char *, int);
+    long (*seekfn)(void *, long, int);
+    int (*closefn)(void *);
+} shim_funopen_file_t;
+
+#define SHIM_FUNOPEN_MAGIC 0x46554E4FU
+#define SHIM_FUNOPEN_CAP   64
+static shim_funopen_file_t g_funopen_pool[SHIM_FUNOPEN_CAP];
+static pthread_mutex_t g_funopen_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static shim_funopen_file_t *as_funopen(FILE *f) {
+    uintptr_t p = (uintptr_t)f;
+    uintptr_t lo = (uintptr_t)&g_funopen_pool[0];
+    uintptr_t hi = (uintptr_t)&g_funopen_pool[SHIM_FUNOPEN_CAP];
+    if (p < lo || p >= hi) return NULL;
+    if (((p - lo) % sizeof(g_funopen_pool[0])) != 0) return NULL;
+    shim_funopen_file_t *fo = (shim_funopen_file_t *)p;
+    if (!fo->in_use || fo->magic != SHIM_FUNOPEN_MAGIC) return NULL;
+    return fo;
+}
+
+static size_t funopen_read_bytes(shim_funopen_file_t *fo, uint8_t *dst, size_t total) {
+    size_t got = 0;
+    if (!fo || total == 0) return 0;
+    if (fo->has_unget) {
+        dst[got++] = fo->unget_ch;
+        fo->has_unget = 0;
+    }
+    if (!fo->readfn) {
+        fo->err_flag = 1;
+        errno = EBADF;
+        return got;
+    }
+    while (got < total) {
+        size_t rem = total - got;
+        int chunk = rem > 65536U ? 65536 : (int)rem;
+        int r = fo->readfn(fo->cookie, (char *)(dst + got), chunk);
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r == 0) {
+            fo->eof_flag = 1;
+            break;
+        } else {
+            fo->err_flag = 1;
+            break;
+        }
+    }
+    return got;
+}
+
+static size_t funopen_write_bytes(shim_funopen_file_t *fo, const uint8_t *src, size_t total) {
+    size_t sent = 0;
+    if (!fo || total == 0) return 0;
+    if (!fo->writefn) {
+        fo->err_flag = 1;
+        errno = EBADF;
+        return 0;
+    }
+    while (sent < total) {
+        size_t rem = total - sent;
+        int chunk = rem > 65536U ? 65536 : (int)rem;
+        int w = fo->writefn(fo->cookie, (const char *)(src + sent), chunk);
+        if (w > 0) {
+            sent += (size_t)w;
+        } else {
+            fo->err_flag = 1;
+            break;
+        }
+    }
+    return sent;
+}
+
 static FILE *unwrap_file(FILE *f) {
     if (f == shim_stdin_ptr || f == (FILE *)&shim_bionic_sF[0]) return stdin;
     if (f == shim_stdout_ptr || f == (FILE *)&shim_bionic_sF[1]) return stdout;
@@ -642,46 +823,186 @@ static FILE *unwrap_file(FILE *f) {
 }
 
 static int shim_vfprintf(FILE *f, const char *fmt, va_list ap) {
-    return vfprintf(unwrap_file(f), fmt, ap);
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        char buf[1024];
+        int n = bb_safe_vsnprintf(buf, sizeof(buf), fmt, ap);
+        if (n <= 0) return n;
+        size_t wlen = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        return (int)funopen_write_bytes(fo, (const uint8_t *)buf, wlen);
+    }
+    char *heap_buf = NULL;
+    int n = shim_vasprintf(&heap_buf, fmt, ap);
+    if (n < 0 || !heap_buf) return -1;
+    size_t w = fwrite(heap_buf, 1, (size_t)n, unwrap_file(f));
+    free(heap_buf);
+    return (w == (size_t)n) ? n : -1;
 }
 
 static int shim_fprintf(FILE *f, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int r = vfprintf(unwrap_file(f), fmt, ap);
+    int r = shim_vfprintf(f, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static int shim_vprintf(const char *fmt, va_list ap) {
+    return shim_vfprintf(stdout, fmt, ap);
+}
+
+static int shim_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = shim_vfprintf(stdout, fmt, ap);
     va_end(ap);
     return r;
 }
 
 static size_t shim_fread(void *ptr, size_t sz, size_t n, FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        if (sz == 0 || n == 0) return 0;
+        size_t got = funopen_read_bytes(fo, (uint8_t *)ptr, sz * n);
+        return got / sz;
+    }
     return fread(ptr, sz, n, unwrap_file(f));
 }
 
 static size_t shim_fwrite(const void *ptr, size_t sz, size_t n, FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        if (sz == 0 || n == 0) return 0;
+        size_t sent = funopen_write_bytes(fo, (const uint8_t *)ptr, sz * n);
+        return sent / sz;
+    }
     return fwrite(ptr, sz, n, unwrap_file(f));
 }
 
 static int shim_fflush(FILE *f) {
+    if (as_funopen(f)) return 0;
     return fflush(f ? unwrap_file(f) : NULL);
 }
 
 static int shim_fputs(const char *s, FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        if (!s) return EOF;
+        size_t len = strlen(s);
+        return (funopen_write_bytes(fo, (const uint8_t *)s, len) == len) ? 0 : EOF;
+    }
     return fputs(s, unwrap_file(f));
 }
 
+static char *shim_fgets_chk(char *s, int n, FILE *f, size_t slen) {
+    int lim = n;
+    if (slen > 0 && (size_t)n > slen) lim = (int)slen;
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        if (!s || lim <= 0) return NULL;
+        int idx = 0;
+        while (idx < lim - 1) {
+            uint8_t ch = 0;
+            if (funopen_read_bytes(fo, &ch, 1) != 1) break;
+            s[idx++] = (char)ch;
+            if (ch == '\n') break;
+        }
+        if (idx == 0) return NULL;
+        s[idx] = '\0';
+        return s;
+    }
+    return fgets(s, lim, unwrap_file(f));
+}
+
 static char *shim_fgets(char *s, int n, FILE *f) {
-    return fgets(s, n, unwrap_file(f));
+    return shim_fgets_chk(s, n, f, 0);
+}
+
+static FILE *shim_fdopen(int fd, const char *mode) {
+    return fdopen(fd, mode);
+}
+
+static int shim_feof(FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) return fo->eof_flag;
+    return feof(unwrap_file(f));
+}
+
+static int shim_setvbuf(FILE *f, char *buf, int mode, size_t size) {
+    if (as_funopen(f)) return 0;
+    return setvbuf(unwrap_file(f), buf, mode, size);
+}
+
+static void shim_setbuf(FILE *f, char *buf) {
+    if (as_funopen(f)) return;
+    setbuf(unwrap_file(f), buf);
+}
+
+static FILE *shim_funopen(const void *cookie,
+                          int (*readfn)(void *, char *, int),
+                          int (*writefn)(void *, const char *, int),
+                          long (*seekfn)(void *, long, int),
+                          int (*closefn)(void *)) {
+    if (!readfn && !writefn) {
+        errno = EINVAL;
+        return NULL;
+    }
+    shim_funopen_file_t *slot = NULL;
+    pthread_mutex_lock(&g_funopen_mu);
+    for (size_t i = 0; i < SHIM_FUNOPEN_CAP; i++) {
+        if (!g_funopen_pool[i].in_use) {
+            slot = &g_funopen_pool[i];
+            memset(slot, 0, sizeof(*slot));
+            slot->magic = SHIM_FUNOPEN_MAGIC;
+            slot->in_use = 1;
+            slot->cookie = (void *)(uintptr_t)cookie;
+            slot->readfn = readfn;
+            slot->writefn = writefn;
+            slot->seekfn = seekfn;
+            slot->closefn = closefn;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_funopen_mu);
+    if (!slot) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    return (FILE *)slot;
 }
 
 static int shim_fclose(FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        int rc = fo->closefn ? fo->closefn(fo->cookie) : 0;
+        pthread_mutex_lock(&g_funopen_mu);
+        fo->in_use = 0;
+        fo->magic = 0;
+        pthread_mutex_unlock(&g_funopen_mu);
+        return rc;
+    }
     return fclose(unwrap_file(f));
 }
 
 static int shim_fseek(FILE *f, long off, int whence) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        if (!fo->seekfn) { errno = ESPIPE; return -1; }
+        long r = fo->seekfn(fo->cookie, off, whence);
+        if (r < 0) { fo->err_flag = 1; return -1; }
+        fo->eof_flag = 0;
+        fo->has_unget = 0;
+        return 0;
+    }
     return fseek(unwrap_file(f), off, whence);
 }
 
 static long shim_ftell(FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        if (!fo->seekfn) { errno = ESPIPE; return -1L; }
+        return fo->seekfn(fo->cookie, 0L, SEEK_CUR);
+    }
     return ftell(unwrap_file(f));
 }
 
@@ -716,11 +1037,23 @@ static int shim_open(const char *path, int bflags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    return shim_open_impl(path, bflags, mode);
+    int fd = shim_open_impl(path, bflags, mode);
+    if (fd < 0) {
+        int e = errno;
+        if (e != ENOENT) io_fail_log("open", path, -1, fd, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return fd;
 }
 
 static int shim_open_2(const char *path, int bflags) {
-    return shim_open_impl(path, bflags, 0);
+    int fd = shim_open_impl(path, bflags, 0);
+    if (fd < 0) {
+        int e = errno;
+        if (e != ENOENT) io_fail_log("open_2", path, -1, fd, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return fd;
 }
 
 static int shim_close(int fd) {
@@ -728,11 +1061,15 @@ static int shim_close(int fd) {
 }
 
 static ssize_t shim_read(int fd, void *buf, size_t count) {
-    return (ssize_t)bionic_compat_read(fd, buf, count);
+    ssize_t rc = (ssize_t)bionic_compat_read(fd, buf, count);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 
 static ssize_t shim_write(int fd, const void *buf, size_t count) {
-    return (ssize_t)bionic_compat_write(fd, buf, count);
+    ssize_t rc = (ssize_t)bionic_compat_write(fd, buf, count);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 
 static ssize_t shim_read_chk(int fd, void *buf, size_t count, size_t buf_size) {
@@ -751,10 +1088,97 @@ static int shim_ioctl(int fd, unsigned long req, ...) {
     unsigned long arg = va_arg(ap, unsigned long);
     va_end(ap);
 
+    int rc;
     if (bionic_compat_is_ashmem_fd(fd)) {
-        return bionic_ashmem_ioctl(fd, req, arg);
+        rc = bionic_ashmem_ioctl(fd, req, arg);
+    } else {
+#ifdef FIONREAD
+        if (req == 0x541BUL) {
+            rc = ioctl(fd, FIONREAD, (void *)(uintptr_t)arg);
+            if (rc < 0) shim_xlat_errno();
+            return rc;
+        }
+#endif
+#ifdef FIONBIO
+        if (req == 0x5421UL) {
+            rc = ioctl(fd, FIONBIO, (void *)(uintptr_t)arg);
+            if (rc < 0) shim_xlat_errno();
+            return rc;
+        }
+#endif
+        rc = ioctl(fd, (int)req, (void *)(uintptr_t)arg);
     }
-    return ioctl(fd, (int)req, (void *)(uintptr_t)arg);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
+}
+
+typedef struct {
+    int16_t l_type, l_whence;
+    int32_t l_start, l_len, l_pid;
+} bionic_flock32_t; /* 16 bytes */
+
+typedef struct {
+    int16_t l_type, l_whence;
+    uint32_t __pad;
+    int64_t l_start, l_len;
+    int32_t l_pid;
+    uint32_t __pad2;
+} bionic_flock64_t; /* 32 bytes */
+
+static short lock_type_to_host(int t) {
+    return t == 0 ? F_RDLCK : t == 1 ? F_WRLCK : F_UNLCK;
+}
+
+static short lock_type_to_bionic(int t) {
+    return t == F_RDLCK ? 0 : t == F_WRLCK ? 1 : 2;
+}
+
+static int shim_fcntl_lock(int fd, int lcmd, void *p) {
+    if (!p) { errno = EFAULT; return -1; }
+    int is64 = (lcmd >= 12 && lcmd <= 14) || (lcmd >= 36 && lcmd <= 38);
+    int op = is64 ? (lcmd >= 36 ? lcmd - 36 : lcmd - 12) : lcmd - 5; /* 0=GET 1=SET 2=SETW */
+    struct flock hl;
+    memset(&hl, 0, sizeof(hl));
+    if (is64) {
+        bionic_flock64_t *b = (bionic_flock64_t *)p;
+        hl.l_type = lock_type_to_host(b->l_type);
+        hl.l_whence = b->l_whence;
+        hl.l_start = (off_t)b->l_start;
+        hl.l_len = (off_t)b->l_len;
+    } else {
+        bionic_flock32_t *b = (bionic_flock32_t *)p;
+        hl.l_type = lock_type_to_host(b->l_type);
+        hl.l_whence = b->l_whence;
+        hl.l_start = (off_t)b->l_start;
+        hl.l_len = (off_t)b->l_len;
+    }
+    int hcmd = op == 0 ? F_GETLK : op == 1 ? F_SETLK : F_SETLKW;
+    int rc = fcntl(fd, hcmd, &hl);
+    if (rc != 0) {
+        int e = errno;
+        char fn_buf[32];
+        snprintf(fn_buf, sizeof(fn_buf), "fcntl_lock(cmd=%d)", lcmd);
+        io_fail_log(fn_buf, NULL, fd, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    if (rc == 0 && op == 0) {
+        if (is64) {
+            bionic_flock64_t *b = (bionic_flock64_t *)p;
+            b->l_type = lock_type_to_bionic(hl.l_type);
+            b->l_whence = hl.l_whence;
+            b->l_start = hl.l_start;
+            b->l_len = hl.l_len;
+            b->l_pid = hl.l_pid;
+        } else {
+            bionic_flock32_t *b = (bionic_flock32_t *)p;
+            b->l_type = lock_type_to_bionic(hl.l_type);
+            b->l_whence = hl.l_whence;
+            b->l_start = (int32_t)hl.l_start;
+            b->l_len = (int32_t)hl.l_len;
+            b->l_pid = hl.l_pid;
+        }
+    }
+    return rc;
 }
 
 static int shim_fcntl(int fd, int cmd, ...) {
@@ -762,7 +1186,94 @@ static int shim_fcntl(int fd, int cmd, ...) {
     va_start(ap, cmd);
     long arg = va_arg(ap, long);
     va_end(ap);
-    return fcntl(fd, cmd, arg);
+    switch (cmd) {
+    case 0: { /* F_DUPFD */
+        int rc = fcntl(fd, F_DUPFD, arg);
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+    }
+    case 1: { /* F_GETFD */
+        int rc = fcntl(fd, F_GETFD, 0);
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+    }
+    case 2: { /* F_SETFD */
+        int rc = fcntl(fd, F_SETFD, arg);
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+    }
+    case 3: { /* F_GETFL */
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl < 0) { shim_xlat_errno(); return fl; }
+        return bionic_oflags_to_linux(fl);
+    }
+    case 4: { /* F_SETFL */
+        int cur = fcntl(fd, F_GETFL, 0);
+        if (cur < 0) { shim_xlat_errno(); return cur; }
+        int rc = fcntl(fd, F_SETFL, bionic_oflags_to_host((int)arg, cur));
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+    }
+    case 5: case 6: case 7:
+    case 12: case 13: case 14:
+    case 36: case 37: case 38:
+        return shim_fcntl_lock(fd, cmd, (void *)(uintptr_t)arg);
+    case 8: { /* F_SETOWN */
+#ifdef F_SETOWN
+        int rc = fcntl(fd, F_SETOWN, arg);
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+#else
+        return 0;
+#endif
+    }
+    case 9: { /* F_GETOWN */
+#ifdef F_GETOWN
+        int rc = fcntl(fd, F_GETOWN, 0);
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+#else
+        return 0;
+#endif
+    }
+    case 10: /* F_SETSIG */
+    case 11: /* F_GETSIG */
+        return 0;
+    case 1030: { /* F_DUPFD_CLOEXEC */
+        int nfd = fcntl(fd, F_DUPFD, arg);
+        if (nfd >= 0) (void)fcntl(nfd, F_SETFD, FD_CLOEXEC);
+        else shim_xlat_errno();
+        return nfd;
+    }
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+}
+
+static int shim_poll(void *fds_raw, unsigned long nfds, int timeout) {
+    struct pollfd *fds = (struct pollfd *)fds_raw;
+    if (!fds || nfds == 0) {
+        int rc = poll(fds, (nfds_t)nfds, timeout);
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+    }
+    short stack_ev[64];
+    short *orig_ev = (nfds <= 64) ? stack_ev : (short *)malloc(nfds * sizeof(short));
+    if (!orig_ev) { errno = ENOMEM; return -1; }
+    for (unsigned long i = 0; i < nfds; i++) {
+        orig_ev[i] = fds[i].events;
+        fds[i].events = bionic_poll_to_host(orig_ev[i]);
+        fds[i].revents = 0;
+    }
+    int rc = poll(fds, (nfds_t)nfds, timeout);
+    if (rc < 0) shim_xlat_errno();
+    for (unsigned long i = 0; i < nfds; i++) {
+        fds[i].events = orig_ev[i];
+        fds[i].revents = bionic_poll_to_linux(fds[i].revents);
+    }
+    if (orig_ev != stack_ev) free(orig_ev);
+    return rc;
 }
 
 static int shim_pipe2(int pipefd[2], int flags) {
@@ -781,7 +1292,71 @@ static int shim_pipe2(int pipefd[2], int flags) {
 }
 
 static int shim_ftruncate64(int fd, int64_t len) {
-    return ftruncate(fd, (off_t)len);
+    int rc = ftruncate(fd, (off_t)len);
+    if (rc != 0) {
+        int e = errno;
+        io_fail_log("ftruncate64", NULL, fd, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
+}
+
+static int shim_dbg_ftruncate(int fd, off_t len) {
+    int rc = ftruncate(fd, len);
+    if (rc != 0) {
+        int e = errno;
+        io_fail_log("ftruncate", NULL, fd, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
+}
+
+static int shim_dbg_fsync(int fd) {
+    int rc = fsync(fd);
+    if (rc != 0) {
+        int e = errno;
+        io_fail_log("fsync", NULL, fd, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
+}
+
+static int shim_dbg_unlink(const char *p) {
+    int rc = unlink(p);
+    if (rc != 0) {
+        int e = errno;
+        if (e != ENOENT) io_fail_log("unlink", p, -1, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
+}
+
+static int shim_dbg_rename(const char *oldpath, const char *newpath) {
+    int rc = rename(oldpath, newpath);
+    if (rc != 0) {
+        int e = errno;
+        io_fail_log("rename", oldpath, -1, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
+}
+
+static FILE *shim_fopen(const char *path, const char *mode) {
+    FILE *fp = fopen(path, mode);
+    if (!fp) shim_xlat_errno();
+    return fp;
+}
+
+static int shim_mkdir(const char *path, mode_t mode) {
+    int rc = mkdir(path, mode);
+    if (rc != 0) shim_xlat_errno();
+    return rc;
+}
+
+static int shim_rmdir(const char *path) {
+    int rc = rmdir(path);
+    if (rc != 0) shim_xlat_errno();
+    return rc;
 }
 
 /* --- ABI-Safe QNX Pthread Shims (Android 4-byte mutex/cond -> QNX structs) --- */
@@ -969,7 +1544,109 @@ static int shim_pthread_cond_timedwait(bionic_cond_t *bc, bionic_mutex_t *bm,
     pthread_cond_t *c = resolve_qnx_cond(bc, 1);
     pthread_mutex_t *m = resolve_qnx_mutex(bm, 1);
     if (!c || !m || !abstime) return EINVAL;
-    return pthread_cond_timedwait(c, m, abstime);
+    return bionic_errno_to_linux(pthread_cond_timedwait(c, m, abstime));
+}
+
+static int shim_pthread_cond_timedwait_relative_np(bionic_cond_t *bc, bionic_mutex_t *bm,
+                                                   const struct timespec *reltime) {
+    pthread_cond_t *c = resolve_qnx_cond(bc, 1);
+    pthread_mutex_t *m = resolve_qnx_mutex(bm, 1);
+    if (!c || !m || !reltime) return EINVAL;
+    struct timespec abstime;
+    if (clock_gettime(CLOCK_REALTIME, &abstime) != 0) return errno ? bionic_errno_to_linux(errno) : EINVAL;
+    abstime.tv_sec += reltime->tv_sec;
+    abstime.tv_nsec += reltime->tv_nsec;
+    if (abstime.tv_nsec >= 1000000000L) {
+        abstime.tv_sec += abstime.tv_nsec / 1000000000L;
+        abstime.tv_nsec %= 1000000000L;
+    }
+    return bionic_errno_to_linux(pthread_cond_timedwait(c, m, &abstime));
+}
+
+/* POSIX semaphore handle table (32-bit Bionic sem_t is 4 bytes, QNX sem_t is larger) */
+#define MAX_SHIM_SEMS 256
+typedef struct {
+    void *key;
+    sem_t sem;
+    int in_use;
+} sem_slot_t;
+static sem_slot_t g_sem_slots[MAX_SHIM_SEMS];
+
+static sem_t *resolve_qnx_sem(void *bs, int create_if_missing, int pshared, unsigned int value) {
+    if (!bs) return NULL;
+    pthread_mutex_lock(&g_sync_table_lock);
+    for (size_t i = 0; i < MAX_SHIM_SEMS; i++) {
+        if (g_sem_slots[i].in_use && g_sem_slots[i].key == bs) {
+            sem_t *s = &g_sem_slots[i].sem;
+            pthread_mutex_unlock(&g_sync_table_lock);
+            return s;
+        }
+    }
+    if (!create_if_missing) {
+        pthread_mutex_unlock(&g_sync_table_lock);
+        return NULL;
+    }
+    for (size_t i = 0; i < MAX_SHIM_SEMS; i++) {
+        if (!g_sem_slots[i].in_use) {
+            if (sem_init(&g_sem_slots[i].sem, pshared ? 1 : 0, value) != 0) {
+                pthread_mutex_unlock(&g_sync_table_lock);
+                return NULL;
+            }
+            g_sem_slots[i].key = bs;
+            g_sem_slots[i].in_use = 1;
+            sem_t *s = &g_sem_slots[i].sem;
+            pthread_mutex_unlock(&g_sync_table_lock);
+            return s;
+        }
+    }
+    pthread_mutex_unlock(&g_sync_table_lock);
+    return NULL;
+}
+
+static int shim_sem_init(void *bs, int pshared, unsigned int value) {
+    if (!bs) { errno = EINVAL; return -1; }
+    pthread_mutex_lock(&g_sync_table_lock);
+    for (size_t i = 0; i < MAX_SHIM_SEMS; i++) {
+        if (g_sem_slots[i].in_use && g_sem_slots[i].key == bs) {
+            (void)sem_destroy(&g_sem_slots[i].sem);
+            g_sem_slots[i].in_use = 0;
+            g_sem_slots[i].key = NULL;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_sync_table_lock);
+    return resolve_qnx_sem(bs, 1, pshared, value) ? 0 : -1;
+}
+
+static int shim_sem_destroy(void *bs) {
+    if (!bs) { errno = EINVAL; return -1; }
+    pthread_mutex_lock(&g_sync_table_lock);
+    for (size_t i = 0; i < MAX_SHIM_SEMS; i++) {
+        if (g_sem_slots[i].in_use && g_sem_slots[i].key == bs) {
+            int rc = sem_destroy(&g_sem_slots[i].sem);
+            g_sem_slots[i].in_use = 0;
+            g_sem_slots[i].key = NULL;
+            pthread_mutex_unlock(&g_sync_table_lock);
+            return rc;
+        }
+    }
+    pthread_mutex_unlock(&g_sync_table_lock);
+    return 0;
+}
+
+/* Bionic ARM32 struct sigaction layout (mirrors bionic_sigaction32_t in bionic_linux_compat.c) */
+typedef struct { void *handler; uint32_t flags; void *restorer; uint32_t mask; } bionic_sigaction32_t_compat;
+
+static int shim_sem_wait(void *bs) {
+    sem_t *s = resolve_qnx_sem(bs, 1, 0, 0);
+    if (!s) { errno = EINVAL; return -1; }
+    return sem_wait(s);
+}
+
+static int shim_sem_post(void *bs) {
+    sem_t *s = resolve_qnx_sem(bs, 1, 0, 0);
+    if (!s) { errno = EINVAL; return -1; }
+    return sem_post(s);
 }
 
 static int shim_pthread_cond_signal(bionic_cond_t *bc) {
@@ -1238,7 +1915,7 @@ static int shim_clock_gettime(int bionic_clk_id, struct timespec *tp) {
 
 static int shim_android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap) {
     char msg[512];
-    int n = vsnprintf(msg, sizeof(msg), fmt ? fmt : "", ap);
+    int n = bb_safe_vsnprintf(msg, sizeof(msg), fmt ? fmt : "", ap);
     if (g_log_sink) {
         g_log_sink(prio, tag ? tag : "Android", msg);
     } else {
@@ -1259,15 +1936,26 @@ static int shim_android_log_write(int prio, const char *tag, const char *text) {
     return shim_android_log_print(prio, tag, "%s", text ? text : "");
 }
 
+static void shim___assert2(const char *file, int line, const char *function,
+                           const char *expr) {
+    fprintf(stderr, "bionic assert: %s at %s:%d (%s)\n",
+            expr ? expr : "?", file ? file : "?", line, function ? function : "?");
+    abort();
+}
+
+static void shim___assert(const char *file, int line, const char *expr) {
+    shim___assert2(file, line, NULL, expr);
+}
+
 static void shim_android_log_assert(const char *cond, const char *tag, const char *fmt, ...) {
     char msg[512];
     if (fmt) {
         va_list ap;
         va_start(ap, fmt);
-        vsnprintf(msg, sizeof(msg), fmt, ap);
+        bb_safe_vsnprintf(msg, sizeof(msg), fmt, ap);
         va_end(ap);
     } else {
-        snprintf(msg, sizeof(msg), "assertion failed: %s", cond ? cond : "?");
+        bb_safe_snprintf(msg, sizeof(msg), "assertion failed: %s", cond ? cond : "?");
     }
     shim_android_log_write(7, tag ? tag : "AndroidAssert", msg);
     abort();
@@ -1521,6 +2209,12 @@ static void shim_FD_SET_chk(int fd, void *set, size_t set_size) {
     bits[(unsigned)fd / 32U] |= (1U << ((unsigned)fd % 32U));
 }
 
+static void shim_FD_CLR_chk(int fd, void *set, size_t set_size) {
+    if (!set || fd < 0 || (size_t)(fd / 8) >= set_size) return;
+    uint32_t *bits = (uint32_t *)set;
+    bits[(unsigned)fd / 32U] &= ~(1U << ((unsigned)fd % 32U));
+}
+
 static size_t shim_fread_chk(void *buf, size_t buf_sz, size_t sz, size_t n, FILE *f) {
     (void)buf_sz;
     return shim_fread(buf, sz, n, f);
@@ -1547,19 +2241,43 @@ static int shim_poll_chk(struct pollfd *fds, nfds_t nfds, int timeout, size_t fd
 }
 
 static ssize_t shim_pread(int fd, void *buf, size_t count, off_t offset) {
-    return pread(fd, buf, count, offset);
+    ssize_t rc = pread(fd, buf, count, offset);
+    if (rc < 0) {
+        int e = errno;
+        io_fail_log("pread", NULL, fd, (long)rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
 }
 
 static ssize_t shim_pread64(int fd, void *buf, size_t count, int64_t offset) {
-    return pread(fd, buf, count, (off_t)offset);
+    ssize_t rc = pread(fd, buf, count, (off_t)offset);
+    if (rc < 0) {
+        int e = errno;
+        io_fail_log("pread64", NULL, fd, (long)rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
 }
 
 static ssize_t shim_pwrite(int fd, const void *buf, size_t count, off_t offset) {
-    return pwrite(fd, buf, count, offset);
+    ssize_t rc = pwrite(fd, buf, count, offset);
+    if (rc < 0) {
+        int e = errno;
+        io_fail_log("pwrite", NULL, fd, (long)rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
 }
 
 static ssize_t shim_pwrite64(int fd, const void *buf, size_t count, int64_t offset) {
-    return pwrite(fd, buf, count, (off_t)offset);
+    ssize_t rc = pwrite(fd, buf, count, (off_t)offset);
+    if (rc < 0) {
+        int e = errno;
+        io_fail_log("pwrite64", NULL, fd, (long)rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
 }
 
 static ssize_t shim_pread_chk(int fd, void *buf, size_t count, off_t offset, size_t buf_sz) {
@@ -1632,12 +2350,13 @@ static char *shim_basename(char *path) {
 }
 
 static char *shim_gnu_strerror_r(int errnum, char *buf, size_t buflen) {
+    int host_err = bionic_errno_from_linux(errnum);
     if (buf && buflen > 0) {
-        const char *msg = strerror(errnum);
+        const char *msg = strerror(host_err);
         snprintf(buf, buflen, "%s", msg ? msg : "unknown error");
         return buf;
     }
-    return strerror(errnum);
+    return strerror(host_err);
 }
 
 static int shim_cxa_thread_atexit_impl(void (*func)(void *), void *arg, void *dso) {
@@ -1649,31 +2368,90 @@ static int64_t shim_lseek64(int fd, int64_t offset, int whence) {
     return (int64_t)lseek(fd, (off_t)offset, whence);
 }
 
+static void *shim_AAssetManager_fromJava(void *env, void *assetManager) {
+    (void)env;
+    (void)assetManager;
+    static int g_default_amgr_tag = 1;
+    return &g_default_amgr_tag;
+}
+
+static void *shim_AAssetManager_open(void *mgr, const char *filename, int mode) {
+    (void)mgr;
+    (void)filename;
+    (void)mode;
+    return NULL;
+}
+
+static int shim_AAsset_openFileDescriptor(void *asset, off_t *outStart, off_t *outLength) {
+    (void)asset;
+    (void)outStart;
+    (void)outLength;
+    errno = ENOENT;
+    return -1;
+}
+
+static void shim_AAsset_close(void *asset) {
+    (void)asset;
+}
+
 static int shim_fseeko(FILE *f, off_t off, int whence) {
+    if (as_funopen(f)) return shim_fseek(f, (long)off, whence);
     return fseeko(unwrap_file(f), off, whence);
 }
 
 static off_t shim_ftello(FILE *f) {
+    if (as_funopen(f)) return (off_t)shim_ftell(f);
     return ftello(unwrap_file(f));
 }
 
 static int shim_fileno(FILE *f) {
+    if (as_funopen(f)) { errno = EBADF; return -1; }
     return fileno(unwrap_file(f));
 }
 
 static int shim_ferror(FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) return fo->err_flag;
     return ferror(unwrap_file(f));
 }
 
+static void shim_clearerr(FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        fo->eof_flag = 0;
+        fo->err_flag = 0;
+        return;
+    }
+    clearerr(unwrap_file(f));
+}
+
 static int shim_fputc(int c, FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        uint8_t b = (uint8_t)c;
+        return (funopen_write_bytes(fo, &b, 1) == 1) ? b : EOF;
+    }
     return fputc(c, unwrap_file(f));
 }
 
 static int shim_getc(FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        uint8_t b = 0;
+        return (funopen_read_bytes(fo, &b, 1) == 1) ? (int)b : EOF;
+    }
     return fgetc(unwrap_file(f));
 }
 
 static int shim_ungetc(int c, FILE *f) {
+    shim_funopen_file_t *fo = as_funopen(f);
+    if (fo) {
+        if (c == EOF || fo->has_unget) return EOF;
+        fo->unget_ch = (unsigned char)c;
+        fo->has_unget = 1;
+        fo->eof_flag = 0;
+        return fo->unget_ch;
+    }
     return ungetc(c, unwrap_file(f));
 }
 
@@ -1682,6 +2460,11 @@ static int shim_putchar(int c) {
 }
 
 static void shim_rewind(FILE *f) {
+    if (as_funopen(f)) {
+        (void)shim_fseek(f, 0L, SEEK_SET);
+        shim_clearerr(f);
+        return;
+    }
     rewind(unwrap_file(f));
 }
 
@@ -1697,7 +2480,7 @@ static int shim_dprintf(int fd, const char *fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
+    int n = bb_safe_vsnprintf(buf, sizeof(buf), fmt ? fmt : "", ap);
     va_end(ap);
     if (n <= 0) return n;
     size_t wlen = (size_t)n < sizeof(buf) ? (size_t)n : (sizeof(buf) - 1U);
@@ -1745,7 +2528,285 @@ static int shim_openat(int dirfd, const char *path, int bflags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    return shim_open_impl(path, bflags, mode);
+    int fd = shim_open_impl(path, bflags, mode);
+    if (fd < 0) {
+        int e = errno;
+        if (e != ENOENT) io_fail_log("openat", path, -1, fd, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return fd;
+}
+
+static int shim_openat_2(int dirfd, const char *path, int bflags) {
+    (void)dirfd;
+    int fd = shim_open_impl(path, bflags, 0);
+    if (fd < 0) {
+        int e = errno;
+        if (e != ENOENT) io_fail_log("openat_2", path, -1, fd, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return fd;
+}
+
+static int shim_truncate(const char *path, off_t length) {
+    return truncate(path, length);
+}
+
+static void *shim_fdopendir(int fd) {
+    if (fd < 0) {
+        errno = EBADF;
+        return NULL;
+    }
+#if defined(__linux__)
+    char fdpath[64];
+    snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", fd);
+    void *d = bionic_opendir(fdpath);
+    if (d) {
+        close(fd);
+        return d;
+    }
+    return NULL;
+#else
+    errno = ENOSYS;
+    return NULL;
+#endif
+}
+
+static int shim_unlinkat(int dirfd, const char *pathname, int flags) {
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+#ifdef __QNXNTO__
+    (void)dirfd;
+    if (flags & 0x200) { /* Linux AT_REMOVEDIR */
+        return rmdir(pathname);
+    }
+    return unlink(pathname);
+#else
+    int hflags = (flags & 0x200) ? AT_REMOVEDIR : 0;
+    int hdirfd = (dirfd == -100) ? AT_FDCWD : dirfd;
+    return unlinkat(hdirfd, pathname, hflags);
+#endif
+}
+
+static pid_t shim_wait(int *status) {
+    return wait(status);
+}
+
+static unsigned long shim_getauxval(unsigned long type) {
+    if (type == 6UL) { /* AT_PAGESZ */
+        return 4096UL;
+    }
+    errno = ENOENT;
+    return 0UL;
+}
+
+static int shim_sigsetjmp(void *env, int savemask) {
+    if (!env) return 0;
+    return sigsetjmp(*(sigjmp_buf *)env, savemask);
+}
+
+static void shim_siglongjmp(void *env, int val) {
+    if (!env) abort();
+    siglongjmp(*(sigjmp_buf *)env, val);
+}
+
+static int shim_sigismember(const void *set, int signum) {
+    if (!set || signum < 1 || signum > 32) {
+        errno = EINVAL;
+        return -1;
+    }
+    return ((*(const uint32_t *)set) & (1U << (unsigned)(signum - 1))) != 0 ? 1 : 0;
+}
+
+static int shim_raise(int sig) {
+    return raise(sig);
+}
+
+typedef struct {
+    int32_t ru_utime_sec;
+    int32_t ru_utime_usec;
+    int32_t ru_stime_sec;
+    int32_t ru_stime_usec;
+    int32_t ru_maxrss;
+    int32_t ru_ixrss;
+    int32_t ru_idrss;
+    int32_t ru_isrss;
+    int32_t ru_minflt;
+    int32_t ru_majflt;
+    int32_t ru_nswap;
+    int32_t ru_inblock;
+    int32_t ru_oublock;
+    int32_t ru_msgsnd;
+    int32_t ru_msgrcv;
+    int32_t ru_nsignals;
+    int32_t ru_nvcsw;
+    int32_t ru_nivcsw;
+} bionic_rusage32_t;
+
+static int shim_getrusage(int who, void *usage) {
+    if (!usage) {
+        errno = EFAULT;
+        return -1;
+    }
+    int hwho = RUSAGE_SELF;
+    if (who == -1) {
+        hwho = RUSAGE_CHILDREN;
+#if defined(RUSAGE_THREAD) && !defined(__QNXNTO__)
+    } else if (who == 1) {
+        hwho = RUSAGE_THREAD;
+#endif
+    }
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    if (getrusage(hwho, &ru) != 0) {
+        return -1;
+    }
+    bionic_rusage32_t *out = (bionic_rusage32_t *)usage;
+    out->ru_utime_sec  = (int32_t)ru.ru_utime.tv_sec;
+    out->ru_utime_usec = (int32_t)ru.ru_utime.tv_usec;
+    out->ru_stime_sec  = (int32_t)ru.ru_stime.tv_sec;
+    out->ru_stime_usec = (int32_t)ru.ru_stime.tv_usec;
+    out->ru_maxrss     = (int32_t)ru.ru_maxrss;
+    out->ru_ixrss      = (int32_t)ru.ru_ixrss;
+    out->ru_idrss      = (int32_t)ru.ru_idrss;
+    out->ru_isrss      = (int32_t)ru.ru_isrss;
+    out->ru_minflt     = (int32_t)ru.ru_minflt;
+    out->ru_majflt     = (int32_t)ru.ru_majflt;
+    out->ru_nswap      = (int32_t)ru.ru_nswap;
+    out->ru_inblock    = (int32_t)ru.ru_inblock;
+    out->ru_oublock    = (int32_t)ru.ru_oublock;
+    out->ru_msgsnd     = (int32_t)ru.ru_msgsnd;
+    out->ru_msgrcv     = (int32_t)ru.ru_msgrcv;
+    out->ru_nsignals   = (int32_t)ru.ru_nsignals;
+    out->ru_nvcsw      = (int32_t)ru.ru_nvcsw;
+    out->ru_nivcsw     = (int32_t)ru.ru_nivcsw;
+    return 0;
+}
+
+static int shim_fnmatch(const char *pattern, const char *string, int bflags) {
+    if (!pattern || !string) return FNM_NOMATCH;
+    int hflags = 0;
+    if (bflags & 0x01) hflags |= FNM_NOESCAPE;
+    if (bflags & 0x02) hflags |= FNM_PATHNAME;
+    if (bflags & 0x04) hflags |= FNM_PERIOD;
+#ifdef FNM_LEADING_DIR
+    if (bflags & 0x08) hflags |= FNM_LEADING_DIR;
+#endif
+#ifdef FNM_CASEFOLD
+    if (bflags & 0x10) hflags |= FNM_CASEFOLD;
+#endif
+    return fnmatch(pattern, string, hflags);
+}
+
+static float shim_fminf(float x, float y) { return fminf(x, y); }
+static float shim_fmaxf(float x, float y) { return fmaxf(x, y); }
+static double shim_trunc(double x) { return trunc(x); }
+
+static wint_t shim_fputwc(wchar_t wc, FILE *f) {
+    if (!f || as_funopen(f)) return WEOF;
+    return fputwc(wc, unwrap_file(f));
+}
+
+static wint_t shim_getwc(FILE *f) {
+    if (!f || as_funopen(f)) return WEOF;
+    return getwc(unwrap_file(f));
+}
+
+static wint_t shim_ungetwc(wint_t wc, FILE *f) {
+    if (!f || as_funopen(f)) return WEOF;
+    return ungetwc(wc, unwrap_file(f));
+}
+
+static const void *shim_memmem(const void *haystack, size_t haystacklen,
+                               const void *needle, size_t needlelen) {
+    if (needlelen == 0) return haystack;
+    if (!haystack || !needle || haystacklen < needlelen) return NULL;
+    const uint8_t *h = (const uint8_t *)haystack;
+    const uint8_t *n = (const uint8_t *)needle;
+    size_t limit = haystacklen - needlelen;
+    for (size_t i = 0; i <= limit; i++) {
+        if (h[i] == n[0] && memcmp(h + i, n, needlelen) == 0) {
+            return (const void *)(h + i);
+        }
+    }
+    return NULL;
+}
+
+static void shim_perror(const char *s) {
+    const char *msg = strerror(bionic_errno_from_linux(errno));
+    if (s && s[0]) {
+        fprintf(stderr, "%s: %s\n", s, msg ? msg : "unknown error");
+    } else {
+        fprintf(stderr, "%s\n", msg ? msg : "unknown error");
+    }
+}
+
+static int shim_pause(void) {
+    return pause();
+}
+
+static pid_t shim_wait4(pid_t pid, int *status, int options, void *rusage) {
+    if (rusage) {
+        memset(rusage, 0, sizeof(bionic_rusage32_t));
+    }
+    return waitpid(pid, status, options);
+}
+
+static int shim_utimensat(int dirfd, const char *pathname, const void *times, int flags) {
+    (void)dirfd;
+    (void)flags;
+    if (!pathname) {
+        errno = EFAULT;
+        return -1;
+    }
+#ifdef __QNXNTO__
+    if (times) {
+        const bionic_timespec32_t *ts = (const bionic_timespec32_t *)times;
+        struct timeval tv[2];
+        struct timeval now;
+        gettimeofday(&now, NULL);
+        for (int i = 0; i < 2; i++) {
+            if (ts[i].tv_nsec == ((1L << 30) - 1L) || ts[i].tv_nsec == ((1L << 30) - 2L)) {
+                tv[i] = now;
+            } else {
+                tv[i].tv_sec = (time_t)ts[i].tv_sec;
+                tv[i].tv_usec = (suseconds_t)(ts[i].tv_nsec / 1000L);
+            }
+        }
+        return utimes(pathname, tv);
+    }
+    return utimes(pathname, NULL);
+#else
+    (void)times;
+    return 0;
+#endif
+}
+
+/* Android NDK libjnigraphics.so (AndroidBitmap_*) */
+static int shim_AndroidBitmap_getInfo(void *env, void *jbitmap, void *info) {
+    (void)env;
+    (void)jbitmap;
+    if (info) {
+        memset(info, 0, 20);
+    }
+    return -1; /* ANDROID_BITMAP_RESULT_BAD_PARAMETER */
+}
+
+static int shim_AndroidBitmap_lockPixels(void *env, void *jbitmap, void **addrPtr) {
+    (void)env;
+    (void)jbitmap;
+    if (addrPtr) {
+        *addrPtr = NULL;
+    }
+    return -1; /* ANDROID_BITMAP_RESULT_BAD_PARAMETER */
+}
+
+static int shim_AndroidBitmap_unlockPixels(void *env, void *jbitmap) {
+    (void)env;
+    (void)jbitmap;
+    return -1; /* ANDROID_BITMAP_RESULT_BAD_PARAMETER */
 }
 
 static int shim_mkdirat(int dirfd, const char *path, mode_t mode) {
@@ -1757,7 +2818,13 @@ static int shim_fallocate(int fd, int mode, off_t offset, off_t len) {
     (void)mode;
     struct stat st;
     if (fstat(fd, &st) == 0 && offset + len > st.st_size) {
-        return ftruncate(fd, offset + len);
+        int rc = ftruncate(fd, offset + len);
+        if (rc != 0) {
+            int e = errno;
+            io_fail_log("fallocate", NULL, fd, rc, e);
+            errno = bionic_errno_to_linux(e);
+        }
+        return rc;
     }
     return 0;
 }
@@ -1772,7 +2839,13 @@ static int shim_flock(int fd, int operation) {
 }
 
 static int shim_fdatasync(int fd) {
-    return fsync(fd);
+    int rc = fsync(fd);
+    if (rc != 0) {
+        int e = errno;
+        io_fail_log("fdatasync", NULL, fd, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
 }
 
 static int shim_mincore(void *addr, size_t length, unsigned char *vec) {
@@ -2165,138 +3238,309 @@ static void *resolve_host_sock_sym(const char *name) {
     return dlsym(s_sock_handle, name);
 }
 
+typedef struct {
+    void *msg_name;
+    uint32_t msg_namelen;
+    struct iovec *msg_iov;
+    int msg_iovlen;
+    void *msg_control;
+    uint32_t msg_controllen;
+    int msg_flags;
+} host_msghdr_t;
+
+static void shim_cmsg_rewrite_level(void *ctrl, uint32_t ctrllen, int from_lvl, int to_lvl) {
+    if (!ctrl || ctrllen < 12) return;
+    uint8_t *p = (uint8_t *)ctrl;
+    uint8_t *end = p + ctrllen;
+    while (p + 12 <= end) {
+        uint32_t clen = *(uint32_t *)p;
+        if (clen < 12 || p + clen > end) break;
+        int *lvl = (int *)(p + 4);
+        if (*lvl == from_lvl) *lvl = to_lvl;
+        uint32_t step = (clen + 3U) & ~3U;
+        if (step == 0 || p + step > end) break;
+        p += step;
+    }
+}
+
+static void apply_fd_flags(int fd, int nb, int ce) {
+    if (fd < 0) return;
+    if (nb) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    if (ce) (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+}
+
 static int shim_socket(int domain, int type, int protocol) {
+    if (domain == 16 /* AF_NETLINK */ || domain == 17 /* AF_PACKET */) {
+        errno = bionic_errno_to_linux(EAFNOSUPPORT);
+        return -1;
+    }
     typedef int (*fn_t)(int, int, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("socket");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(domain, type & 0xff, protocol);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    int nb = type & 04000;
+    int ce = type & 02000000;
+    int fd = fn(bionic_af_to_host(domain), type & 0xff, protocol);
+    if (fd < 0) { shim_xlat_errno(); return fd; }
+    apply_fd_flags(fd, nb, ce);
+    return fd;
 }
 static int shim_connect(int fd, const void *addr, uint32_t len) {
     typedef int (*fn_t)(int, const void *, uint32_t);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("connect");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, addr, len);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = bionic_sa_to_host(addr, len, hb);
+    int rc = fn(fd, hl ? (const void *)hb : addr, hl ? hl : len);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static int shim_bind(int fd, const void *addr, uint32_t len) {
     typedef int (*fn_t)(int, const void *, uint32_t);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("bind");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, addr, len);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = bionic_sa_to_host(addr, len, hb);
+    int rc = fn(fd, hl ? (const void *)hb : addr, hl ? hl : len);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static int shim_listen(int fd, int backlog) {
     typedef int (*fn_t)(int, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("listen");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, backlog);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    int rc = fn(fd, backlog);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
-static int shim_accept(int fd, void *addr, uint32_t *len) {
+static int shim_accept4(int fd, void *addr, uint32_t *len, int flags) {
     typedef int (*fn_t)(int, void *, uint32_t *);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("accept");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, addr, len);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = sizeof(hb);
+    int cfd = fn(fd, addr ? (void *)hb : NULL, addr ? &hl : NULL);
+    if (cfd >= 0) {
+        if (addr && len) bionic_sa_to_linux(hb, hl, addr, len);
+        apply_fd_flags(cfd, flags & 04000, flags & 02000000);
+    } else {
+        shim_xlat_errno();
+    }
+    return cfd;
+}
+static int shim_accept(int fd, void *addr, uint32_t *len) {
+    return shim_accept4(fd, addr, len, 0);
 }
 static int shim_shutdown(int fd, int how) {
     typedef int (*fn_t)(int, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("shutdown");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, how);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    int rc = fn(fd, how);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static ssize_t shim_send(int fd, const void *buf, size_t len, int flags) {
     typedef ssize_t (*fn_t)(int, const void *, size_t, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("send");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, buf, len, flags);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    ssize_t rc = fn(fd, buf, len, bionic_msgflags_to_host(flags));
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static ssize_t shim_sendto(int fd, const void *buf, size_t len, int flags,
                            const void *addr, uint32_t addrlen) {
     typedef ssize_t (*fn_t)(int, const void *, size_t, int, const void *, uint32_t);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("sendto");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, buf, len, flags, addr, addrlen);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = addr ? bionic_sa_to_host(addr, addrlen, hb) : 0;
+    ssize_t rc = fn(fd, buf, len, bionic_msgflags_to_host(flags),
+                    hl ? (const void *)hb : addr, hl ? hl : addrlen);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static ssize_t shim_sendmsg(int fd, const void *msg, int flags) {
     typedef ssize_t (*fn_t)(int, const void *, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("sendmsg");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, msg, flags);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    if (!msg) {
+        ssize_t rc = fn(fd, msg, bionic_msgflags_to_host(flags));
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+    }
+    host_msghdr_t hm;
+    memcpy(&hm, msg, sizeof(hm));
+    uint8_t hb[128];
+    if (hm.msg_name && hm.msg_namelen >= 2) {
+        uint32_t hl = bionic_sa_to_host(hm.msg_name, hm.msg_namelen, hb);
+        if (hl) {
+            hm.msg_name = hb;
+            hm.msg_namelen = hl;
+        }
+    }
+    int sol = bionic_host_sol_socket();
+    shim_cmsg_rewrite_level(hm.msg_control, hm.msg_controllen, 1, sol);
+    ssize_t rc = fn(fd, &hm, bionic_msgflags_to_host(flags));
+    if (rc < 0) {
+        int e = errno;
+        shim_cmsg_rewrite_level(hm.msg_control, hm.msg_controllen, sol, 1);
+        errno = bionic_errno_to_linux(e);
+    } else {
+        shim_cmsg_rewrite_level(hm.msg_control, hm.msg_controllen, sol, 1);
+    }
+    return rc;
 }
 static ssize_t shim_recv(int fd, void *buf, size_t len, int flags) {
     typedef ssize_t (*fn_t)(int, void *, size_t, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("recv");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, buf, len, flags);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    ssize_t rc = fn(fd, buf, len, bionic_msgflags_to_host(flags));
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static ssize_t shim_recvfrom_chk(int fd, void *buf, size_t len, size_t buf_sz, int flags,
                                  void *addr, uint32_t *addrlen) {
     if (len > buf_sz) shim_stack_chk_fail();
     typedef ssize_t (*fn_t)(int, void *, size_t, int, void *, uint32_t *);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("recvfrom");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, buf, len, flags, addr, addrlen);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = sizeof(hb);
+    ssize_t rc = fn(fd, buf, len, bionic_msgflags_to_host(flags),
+                    addr ? (void *)hb : NULL, addr ? &hl : NULL);
+    if (rc >= 0 && addr && addrlen) bionic_sa_to_linux(hb, hl, addr, addrlen);
+    else if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static ssize_t shim_recvmsg(int fd, void *msg, int flags) {
     typedef ssize_t (*fn_t)(int, void *, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("recvmsg");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, msg, flags);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    if (!msg) {
+        ssize_t rc = fn(fd, msg, bionic_msgflags_to_host(flags));
+        if (rc < 0) shim_xlat_errno();
+        return rc;
+    }
+    host_msghdr_t *lin = (host_msghdr_t *)msg;
+    host_msghdr_t hm = *lin;
+    uint8_t hb[128];
+    void *orig_name = lin->msg_name;
+    uint32_t orig_namelen = lin->msg_namelen;
+    if (orig_name) {
+        hm.msg_name = hb;
+        hm.msg_namelen = sizeof(hb);
+    }
+    ssize_t rc = fn(fd, &hm, bionic_msgflags_to_host(flags));
+    if (rc >= 0) {
+        if (orig_name) {
+            uint32_t lcap = orig_namelen;
+            bionic_sa_to_linux(hb, hm.msg_namelen, orig_name, &lcap);
+            lin->msg_namelen = lcap;
+        }
+        lin->msg_controllen = hm.msg_controllen;
+        shim_cmsg_rewrite_level(lin->msg_control, lin->msg_controllen, bionic_host_sol_socket(), 1);
+        lin->msg_flags = bionic_msgflags_to_linux(hm.msg_flags);
+    } else {
+        shim_xlat_errno();
+    }
+    return rc;
 }
 static int shim_setsockopt(int fd, int level, int optname, const void *val, uint32_t len) {
     typedef int (*fn_t)(int, int, int, const void *, uint32_t);
+    int hl = 0, ho = 0, ec = 0;
+    if (bionic_sockopt_to_host(level, optname, &hl, &ho, &ec) != 0) {
+        return 0; /* Unsupported socket option: treat as no-op */
+    }
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("setsockopt");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, level, optname, val, len);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    int rc = fn(fd, hl, ho, val, len);
+    if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static int shim_getsockopt(int fd, int level, int optname, void *val, uint32_t *len) {
     typedef int (*fn_t)(int, int, int, void *, uint32_t *);
+    int hl = 0, ho = 0, ec = 0;
+    if (bionic_sockopt_to_host(level, optname, &hl, &ho, &ec) != 0) {
+        errno = bionic_errno_to_linux(ENOPROTOOPT);
+        return -1;
+    }
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("getsockopt");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, level, optname, val, len);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    int rc = fn(fd, hl, ho, val, len);
+    if (rc == 0 && ec && val && len && *len >= 4) {
+        *(int *)val = bionic_errno_to_linux(*(int *)val);
+    } else if (rc < 0) {
+        shim_xlat_errno();
+    }
+    return rc;
 }
 static int shim_getsockname(int fd, void *addr, uint32_t *len) {
     typedef int (*fn_t)(int, void *, uint32_t *);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("getsockname");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, addr, len);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = sizeof(hb);
+    int rc = fn(fd, hb, &hl);
+    if (rc == 0 && addr && len) bionic_sa_to_linux(hb, hl, addr, len);
+    else if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static int shim_getpeername(int fd, void *addr, uint32_t *len) {
     typedef int (*fn_t)(int, void *, uint32_t *);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("getpeername");
-    if (!fn) { errno = ENOSYS; return -1; }
-    return fn(fd, addr, len);
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = sizeof(hb);
+    int rc = fn(fd, hb, &hl);
+    if (rc == 0 && addr && len) bionic_sa_to_linux(hb, hl, addr, len);
+    else if (rc < 0) shim_xlat_errno();
+    return rc;
 }
 static int shim_socketpair(int domain, int type, int protocol, int sv[2]) {
+    if (domain == 16 /* AF_NETLINK */ || domain == 17 /* AF_PACKET */) {
+        errno = bionic_errno_to_linux(EAFNOSUPPORT);
+        return -1;
+    }
     typedef int (*fn_t)(int, int, int, int[2]);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("socketpair");
-    if (!fn) return pipe(sv);
-    return fn(domain, type & 0xff, protocol, sv);
+    int nb = type & 04000;
+    int ce = type & 02000000;
+    int rc = fn ? fn(bionic_af_to_host(domain), type & 0xff, protocol, sv) : pipe(sv);
+    if (rc == 0) {
+        apply_fd_flags(sv[0], nb, ce);
+        apply_fd_flags(sv[1], nb, ce);
+    } else {
+        shim_xlat_errno();
+    }
+    return rc;
 }
 static int shim_getaddrinfo(const char *node, const char *svc, const void *hints, void **res) {
-    typedef int (*fn_t)(const char *, const char *, const void *, void **);
-    fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("getaddrinfo");
-    if (!fn) return -1;
-    return fn(node, svc, hints, res);
+    return bionic_getaddrinfo_linux(node, svc, hints, res);
 }
 static int shim_android_getaddrinfofornet(const char *node, const char *svc, const void *hints,
                                           unsigned netid, unsigned mark, void **res) {
     (void)netid; (void)mark;
-    return shim_getaddrinfo(node, svc, hints, res);
+    return bionic_getaddrinfo_linux(node, svc, hints, res);
 }
 static void shim_freeaddrinfo(void *res) {
-    typedef void (*fn_t)(void *);
-    fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("freeaddrinfo");
-    if (fn && res) fn(res);
+    bionic_freeaddrinfo_linux(res);
 }
 static const char *shim_gai_strerror(int err) {
-    typedef const char *(*fn_t)(int);
-    fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("gai_strerror");
-    return fn ? fn(err) : "getaddrinfo error";
+    (void)err;
+    return k_bionic_gai_err;
 }
 static int shim_getnameinfo(const void *sa, uint32_t salen, char *host, size_t hostlen,
                             char *serv, size_t servlen, int flags) {
     typedef int (*fn_t)(const void *, uint32_t, char *, size_t, char *, size_t, int);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("getnameinfo");
-    if (!fn) return -1;
-    return fn(sa, salen, host, hostlen, serv, servlen, flags);
+    if (!fn) return 11; /* Bionic EAI_SYSTEM */
+    uint8_t hb[128];
+    uint32_t hl = bionic_sa_to_host(sa, salen, hb);
+    int rc = fn(hl ? (const void *)hb : sa, hl ? hl : salen, host, hostlen, serv, servlen,
+                bionic_ni_flags_to_host(flags));
+    return bionic_eai_to_linux(rc);
 }
 static int shim_gethostbyname_r(const char *name, void *ret, char *buf, size_t buflen,
                                 void **result, int *h_errnop) {
@@ -2323,8 +3567,113 @@ static char *shim_inet_ntoa(uint32_t in_addr) {
 static int shim_inet_pton(int af, const char *src, void *dst) {
     typedef int (*fn_t)(int, const char *, void *);
     fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("inet_pton");
-    return fn ? fn(af, src, dst) : -1;
+    return fn ? fn(bionic_af_to_host(af), src, dst) : -1;
 }
+/* ---- Batch: libc symbols needed by Facebook Lite's fizz/msys/profilo modules ---- */
+static ssize_t shim_recvfrom(int fd, void *buf, size_t len, int flags, void *addr, uint32_t *addrlen) {
+    typedef ssize_t (*fn_t)(int, void *, size_t, int, void *, uint32_t *);
+    fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("recvfrom");
+    if (!fn) { errno = bionic_errno_to_linux(ENOSYS); return -1; }
+    uint8_t hb[128];
+    uint32_t hl = sizeof(hb);
+    ssize_t rc = fn(fd, buf, len, bionic_msgflags_to_host(flags),
+                    addr ? (void *)hb : NULL, addr ? &hl : NULL);
+    if (rc >= 0 && addr && addrlen) bionic_sa_to_linux(hb, hl, addr, addrlen);
+    else if (rc < 0) shim_xlat_errno();
+    return rc;
+}
+/* Linux 32-bit struct mmsghdr = { struct msghdr (28 bytes); unsigned msg_len; } */
+typedef struct { uint8_t hdr[28]; uint32_t msg_len; } bionic_mmsghdr32_t;
+static int shim_sendmmsg(int fd, void *vec, unsigned vlen, int flags) {
+    bionic_mmsghdr32_t *m = (bionic_mmsghdr32_t *)vec; unsigned i;
+    for (i = 0; i < vlen; i++) {
+        ssize_t r = shim_sendmsg(fd, m[i].hdr, flags);
+        if (r < 0) return i ? (int)i : -1;
+        m[i].msg_len = (uint32_t)r;
+    }
+    return (int)i;
+}
+static int shim_recvmmsg(int fd, void *vec, unsigned vlen, int flags, void *timeout) {
+    (void)timeout; bionic_mmsghdr32_t *m = (bionic_mmsghdr32_t *)vec; unsigned i;
+    for (i = 0; i < vlen; i++) {
+        ssize_t r = shim_recvmsg(fd, m[i].hdr, i ? (flags | 0x40) : flags); /* 0x40 = Linux MSG_DONTWAIT */
+        if (r < 0) return i ? (int)i : -1;
+        m[i].msg_len = (uint32_t)r;
+    }
+    return (int)i;
+}
+static void *shim_cmsg_nxthdr(void *mhdr, void *cmsg) {
+    /* Linux 32-bit msghdr: msg_control @16, msg_controllen @20; cmsghdr = {len,level,type} (12 bytes) */
+    uint8_t *mh = (uint8_t *)mhdr; uint8_t *ctl = *(uint8_t **)(mh + 16); uint32_t ctllen = *(uint32_t *)(mh + 20);
+    uint32_t clen = *(uint32_t *)cmsg;
+    if (clen < 12) return NULL;
+    uint8_t *next = (uint8_t *)cmsg + ((clen + 3U) & ~3U);
+    if (next + 12 > ctl + ctllen) return NULL;
+    uint32_t nlen = *(uint32_t *)next;
+    if (next + ((nlen + 3U) & ~3U) > ctl + ctllen) return NULL;
+    return next;
+}
+static uint32_t shim_inet_addr(const char *cp) {
+    uint32_t a = 0xFFFFFFFFu;
+    if (shim_inet_pton(2, cp, &a) != 1) return 0xFFFFFFFFu;
+    return a;
+}
+static const char *shim_inet_ntop(int af, const void *src, char *dst, uint32_t size) {
+    typedef const char *(*fn_t)(int, const void *, char *, uint32_t);
+    fn_t fn = (fn_t)(uintptr_t)resolve_host_sock_sym("inet_ntop");
+    if (fn) return fn(bionic_af_to_host(af), src, dst, size);
+    if (af == 2 && size >= 16) { const uint8_t *b = (const uint8_t *)src;
+        snprintf(dst, size, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]); return dst; }
+    errno = EAFNOSUPPORT; return NULL;
+}
+static int fill_random(void *buf, size_t len) {
+    static int fd = -1;
+    if (fd < 0) fd = open("/dev/urandom", O_RDONLY);
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t r = fd >= 0 ? read(fd, p, len) : -1;
+        if (r <= 0) { for (size_t i = 0; i < len; i++) p[i] = (uint8_t)rand(); return 0; }
+        p += r; len -= (size_t)r;
+    }
+    return 0;
+}
+static ssize_t shim_getrandom(void *buf, size_t len, unsigned flags) { (void)flags; fill_random(buf, len); return (ssize_t)len; }
+static int shim_getentropy(void *buf, size_t len) { if (len > 256) { errno = EIO; return -1; } return fill_random(buf, len); }
+static void shim_arc4random_buf(void *buf, size_t len) { fill_random(buf, len); }
+static uint32_t shim_arc4random_uniform(uint32_t ub) {
+    if (ub < 2) return 0;
+    uint32_t min = (0u - ub) % ub, r;
+    do { fill_random(&r, sizeof(r)); } while (r < min);
+    return r % ub;
+}
+static long shim_random(void) { uint32_t r; fill_random(&r, sizeof(r)); return (long)(r & 0x7FFFFFFF); }
+static long shim_clock(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return -1;
+    return (long)(ts.tv_sec * 1000000L + ts.tv_nsec / 1000L); /* Bionic CLOCKS_PER_SEC = 1000000 */
+}
+static void shim_sincos(double x, double *s, double *c) { *s = sin(x); *c = cos(x); }
+static void shim_sincosf(float x, float *s, float *c) { *s = sinf(x); *c = cosf(x); }
+static int shim_linkat(int ofd, const char *op, int nfd, const char *np, int flags) {
+    (void)ofd; (void)nfd; (void)flags; return link(op, np);
+}
+static int shim_pthread_setschedparam(long thread, int policy, const struct sched_param *p) {
+    (void)thread; (void)policy; (void)p; return 0; /* Linux/QNX policy numbering differs */
+}
+static int shim_sched_get_priority_max(int policy) { return policy == 0 ? 0 : 99; }
+static void *shim_signal(int sig, void *handler) {
+    bionic_sigaction32_t_compat act, old;
+    memset(&act, 0, sizeof(act)); memset(&old, 0, sizeof(old));
+    act.handler = handler; act.flags = 0x10000000u; /* Linux SA_RESTART */
+    if (bionic_sigaction(sig, &act, &old) != 0) return (void *)-1; /* SIG_ERR */
+    return old.handler;
+}
+static int shim_sem_timedwait(void *bs, const struct timespec *abst) {
+    sem_t *s = resolve_qnx_sem(bs, 1, 0, 0);
+    if (!s) { errno = EINVAL; return -1; }
+    return sem_timedwait(s, abst);
+}
+
 static char *shim_if_indextoname(unsigned int ifindex, char *ifname) {
     (void)ifindex; (void)ifname;
     errno = ENXIO;
@@ -2374,6 +3723,123 @@ static uint64_t shim_aeabi_uidivmod(unsigned int a, unsigned int b) {
     return ((uint64_t)r << 32) | q;
 }
 
+/* --- Additional libc/libm shims (FB Lite / msys / rtc) --- */
+
+static double shim_fmax(double a, double b) { return fmax(a, b); }
+static double shim_fmin(double a, double b) { return fmin(a, b); }
+static double shim_log2(double x) { return log2(x); }
+static double shim_ldexp(double x, int exp) { return ldexp(x, exp); }
+static long long shim_llround(double x) { return llround(x); }
+static long shim_lrint(double x) { return lrint(x); }
+static long shim_lround(double x) { return lround(x); }
+static long shim_lroundf(float x) { return lroundf(x); }
+static float shim_rintf(float x) { return rintf(x); }
+static float shim_asinf(float x) { return asinf(x); }
+static float shim_atanf(float x) { return atanf(x); }
+static double shim_nan(const char *tagp) { return nan(tagp); }
+static lldiv_t shim_lldiv(long long a, long long b) { return lldiv(a, b); }
+
+static int shim_renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath) {
+    (void)olddirfd;
+    (void)newdirfd;
+    int rc = rename(oldpath, newpath);
+    if (rc != 0) {
+        int e = errno;
+        io_fail_log("renameat", oldpath, -1, rc, e);
+        errno = bionic_errno_to_linux(e);
+    }
+    return rc;
+}
+
+static ssize_t shim_readlink(const char *path, char *buf, size_t bufsiz) {
+    return readlink(path, buf, bufsiz);
+}
+
+static char *shim_dirname(char *path) {
+    static char dot[] = ".";
+    static char slash[] = "/";
+    if (!path || !path[0]) return dot;
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+    if (len == 1 && path[0] == '/') return slash;
+    char *last = strrchr(path, '/');
+    if (!last) return dot;
+    if (last == path) return slash;
+    *last = '\0';
+    len = (size_t)(last - path);
+    while (len > 1 && path[len - 1] == '/') {
+        path[--len] = '\0';
+    }
+    if (len == 1 && path[0] == '/') return slash;
+    return path;
+}
+
+static void shim_srandom(unsigned int seed) { (void)seed; }
+static int shim_sched_get_priority_min(int policy) { return policy == 0 ? 0 : 1; }
+
+static long shim_timegm(struct tm *tm) {
+    if (!tm) return -1;
+    int64_t y = (int64_t)tm->tm_year + 1900LL;
+    int m = tm->tm_mon;
+    if (m < 0) {
+        int adj = (-m + 11) / 12;
+        y -= adj;
+        m += adj * 12;
+    } else if (m >= 12) {
+        y += m / 12;
+        m %= 12;
+    }
+    unsigned int mon = (unsigned int)(m + 1);
+    y -= (mon <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned int yoe = (unsigned int)(y - era * 400);
+    unsigned int doy = (153 * (mon + (mon > 2 ? (unsigned int)-3 : 9)) + 2) / 5;
+    unsigned int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + (int64_t)doe - 719468;
+    days += (int64_t)(tm->tm_mday - 1);
+    return (long)(days * 86400LL + (int64_t)tm->tm_hour * 3600LL +
+                  (int64_t)tm->tm_min * 60LL + (int64_t)tm->tm_sec);
+}
+
+/* Graphics/audio unavailable on BB10 bridge */
+
+static long shim_unavail_zero(void) { return 0; }
+
+static int shim_anw_lock(void *w, void *buf, void *rect) {
+    (void)w;
+    (void)buf;
+    (void)rect;
+    return -22;
+}
+
+static unsigned int shim_slCreateEngine(void **pEngine, unsigned int n, const void *opts,
+                                        unsigned int m, const void *ids, const void *req) {
+    (void)n;
+    (void)opts;
+    (void)m;
+    (void)ids;
+    (void)req;
+    if (pEngine) *pEngine = NULL;
+    return 0x0Cu; /* SL_RESULT_FEATURE_UNSUPPORTED */
+}
+
+static const unsigned char g_sl_iid_androidconfiguration_obj[16] = { 1 };
+static const void *g_sl_iid_androidconfiguration = g_sl_iid_androidconfiguration_obj;
+static const unsigned char g_sl_iid_androidsimplebufferqueue_obj[16] = { 2 };
+static const void *g_sl_iid_androidsimplebufferqueue = g_sl_iid_androidsimplebufferqueue_obj;
+static const unsigned char g_sl_iid_bufferqueue_obj[16] = { 3 };
+static const void *g_sl_iid_bufferqueue = g_sl_iid_bufferqueue_obj;
+static const unsigned char g_sl_iid_engine_obj[16] = { 4 };
+static const void *g_sl_iid_engine = g_sl_iid_engine_obj;
+static const unsigned char g_sl_iid_play_obj[16] = { 5 };
+static const void *g_sl_iid_play = g_sl_iid_play_obj;
+static const unsigned char g_sl_iid_record_obj[16] = { 6 };
+static const void *g_sl_iid_record = g_sl_iid_record_obj;
+static const unsigned char g_sl_iid_volume_obj[16] = { 7 };
+static const void *g_sl_iid_volume = g_sl_iid_volume_obj;
+
 #define SHIM_FN(fn) ((void *)(uintptr_t)(fn))
 #define SHIM_DATA(sym) ((void *)(&(sym)))
 
@@ -2411,6 +3877,8 @@ static const bionic_shim_entry_t g_shims[] = {
     { "__register_atfork", SHIM_FN(shim_register_atfork) },
     { "pthread_atfork", SHIM_FN(shim_pthread_atfork) },
     { "__stack_chk_fail", SHIM_FN(shim_stack_chk_fail) },
+    { "__assert", SHIM_FN(shim___assert) },
+    { "__assert2", SHIM_FN(shim___assert2) },
     { "__stack_chk_guard", SHIM_DATA(shim_stack_chk_guard) },
     { "abort", SHIM_FN(shim_abort) },
     { "exit", SHIM_FN(exit) },
@@ -2442,6 +3910,7 @@ static const bionic_shim_entry_t g_shims[] = {
     { "munmap", SHIM_FN(munmap) },
     { "mprotect", SHIM_FN(shim_mprotect) },
     { "madvise", SHIM_FN(shim_madvise) },
+    { "mremap", SHIM_FN(shim_mremap) },
 
     /* Strings, formatting, stdlib & ctype */
     { "memcpy", SHIM_FN(memcpy) },
@@ -2472,7 +3941,7 @@ static const bionic_shim_entry_t g_shims[] = {
     { "strtok_r", SHIM_FN(strtok_r) },
     { "strdup", SHIM_FN(strdup) },
     { "strndup", SHIM_FN(shim_strndup) },
-    { "strerror", SHIM_FN(strerror) },
+    { "strerror", SHIM_FN(shim_strerror) },
     { "strerror_r", SHIM_FN(shim_strerror_r) },
     { "strtol", SHIM_FN(strtol) },
     { "strtoul", SHIM_FN(strtoul) },
@@ -2486,10 +3955,10 @@ static const bionic_shim_entry_t g_shims[] = {
     { "atof", SHIM_FN(atof) },
     { "qsort", SHIM_FN(qsort) },
     { "bsearch", SHIM_FN(bsearch) },
-    { "snprintf", SHIM_FN(snprintf) },
-    { "vsnprintf", SHIM_FN(vsnprintf) },
-    { "sprintf", SHIM_FN(sprintf) },
-    { "vsprintf", SHIM_FN(vsprintf) },
+    { "snprintf", SHIM_FN(shim_snprintf) },
+    { "vsnprintf", SHIM_FN(shim_vsnprintf) },
+    { "sprintf", SHIM_FN(shim_sprintf) },
+    { "vsprintf", SHIM_FN(shim_vsprintf) },
     { "asprintf", SHIM_FN(shim_asprintf) },
     { "vasprintf", SHIM_FN(shim_vasprintf) },
     { "sscanf", SHIM_FN(sscanf) },
@@ -2546,9 +4015,9 @@ static const bionic_shim_entry_t g_shims[] = {
     { "pipe2", SHIM_FN(shim_pipe2) },
     { "dup", SHIM_FN(dup) },
     { "dup2", SHIM_FN(dup2) },
-    { "poll", SHIM_FN(poll) },
+    { "poll", SHIM_FN(shim_poll) },
     { "lseek", SHIM_FN(lseek) },
-    { "ftruncate", SHIM_FN(ftruncate) },
+    { "ftruncate", SHIM_FN(shim_dbg_ftruncate) },
     { "ftruncate64", SHIM_FN(shim_ftruncate64) },
     { "stat", SHIM_FN(bionic_stat_path) },
     { "stat64", SHIM_FN(bionic_stat_path) },
@@ -2556,28 +4025,61 @@ static const bionic_shim_entry_t g_shims[] = {
     { "lstat64", SHIM_FN(bionic_lstat_path) },
     { "fstat", SHIM_FN(bionic_fstat_fd) },
     { "fstat64", SHIM_FN(bionic_fstat_fd) },
-    { "unlink", SHIM_FN(unlink) },
+    { "unlink", SHIM_FN(shim_dbg_unlink) },
     { "access", SHIM_FN(access) },
-    { "mkdir", SHIM_FN(mkdir) },
-    { "rmdir", SHIM_FN(rmdir) },
-    { "rename", SHIM_FN(rename) },
+    { "mkdir", SHIM_FN(shim_mkdir) },
+    { "rmdir", SHIM_FN(shim_rmdir) },
+    { "rename", SHIM_FN(shim_dbg_rename) },
     { "getcwd", SHIM_FN(getcwd) },
     { "chdir", SHIM_FN(chdir) },
     { "stdin", SHIM_DATA(shim_stdin_ptr) },
     { "stdout", SHIM_DATA(shim_stdout_ptr) },
     { "stderr", SHIM_DATA(shim_stderr_ptr) },
-    { "fopen", SHIM_FN(fopen) },
+    { "fopen", SHIM_FN(shim_fopen) },
+    { "fdopen", SHIM_FN(shim_fdopen) },
     { "fclose", SHIM_FN(shim_fclose) },
     { "fread", SHIM_FN(shim_fread) },
     { "fwrite", SHIM_FN(shim_fwrite) },
     { "fseek", SHIM_FN(shim_fseek) },
     { "ftell", SHIM_FN(shim_ftell) },
     { "fflush", SHIM_FN(shim_fflush) },
+    { "feof", SHIM_FN(shim_feof) },
+    { "setvbuf", SHIM_FN(shim_setvbuf) },
+    { "setbuf", SHIM_FN(shim_setbuf) },
+    { "recvfrom", SHIM_FN(shim_recvfrom) },
+    { "sendmmsg", SHIM_FN(shim_sendmmsg) },
+    { "recvmmsg", SHIM_FN(shim_recvmmsg) },
+    { "__cmsg_nxthdr", SHIM_FN(shim_cmsg_nxthdr) },
+    { "inet_addr", SHIM_FN(shim_inet_addr) },
+    { "inet_ntop", SHIM_FN(shim_inet_ntop) },
+    { "getrandom", SHIM_FN(shim_getrandom) },
+    { "getentropy", SHIM_FN(shim_getentropy) },
+    { "arc4random_buf", SHIM_FN(shim_arc4random_buf) },
+    { "arc4random_uniform", SHIM_FN(shim_arc4random_uniform) },
+    { "random", SHIM_FN(shim_random) },
+    { "clock", SHIM_FN(shim_clock) },
+    { "sincos", SHIM_FN(shim_sincos) },
+    { "sincosf", SHIM_FN(shim_sincosf) },
+    { "exp2f", SHIM_FN(exp2f) },
+    { "log10f", SHIM_FN(log10f) },
+    { "log2f", SHIM_FN(log2f) },
+    { "lrintf", SHIM_FN(lrintf) },
+    { "round", SHIM_FN(round) },
+    { "roundf", SHIM_FN(roundf) },
+    { "tanhf", SHIM_FN(tanhf) },
+    { "tgammaf", SHIM_FN(tgammaf) },
+    { "linkat", SHIM_FN(shim_linkat) },
+    { "pthread_setschedparam", SHIM_FN(shim_pthread_setschedparam) },
+    { "sched_get_priority_max", SHIM_FN(shim_sched_get_priority_max) },
+    { "signal", SHIM_FN(shim_signal) },
+    { "sem_timedwait", SHIM_FN(shim_sem_timedwait) },
+    { "funopen", SHIM_FN(shim_funopen) },
     { "fgets", SHIM_FN(shim_fgets) },
+    { "__fgets_chk", SHIM_FN(shim_fgets_chk) },
     { "fputs", SHIM_FN(shim_fputs) },
     { "fprintf", SHIM_FN(shim_fprintf) },
     { "vfprintf", SHIM_FN(shim_vfprintf) },
-    { "printf", SHIM_FN(printf) },
+    { "printf", SHIM_FN(shim_printf) },
     { "puts", SHIM_FN(puts) },
 
     /* Pthreads */
@@ -2603,6 +4105,11 @@ static const bionic_shim_entry_t g_shims[] = {
     { "pthread_cond_destroy", SHIM_FN(shim_pthread_cond_destroy) },
     { "pthread_cond_wait", SHIM_FN(shim_pthread_cond_wait) },
     { "pthread_cond_timedwait", SHIM_FN(shim_pthread_cond_timedwait) },
+    { "pthread_cond_timedwait_relative_np", SHIM_FN(shim_pthread_cond_timedwait_relative_np) },
+    { "sem_init", SHIM_FN(shim_sem_init) },
+    { "sem_destroy", SHIM_FN(shim_sem_destroy) },
+    { "sem_wait", SHIM_FN(shim_sem_wait) },
+    { "sem_post", SHIM_FN(shim_sem_post) },
     { "pthread_cond_signal", SHIM_FN(shim_pthread_cond_signal) },
     { "pthread_cond_broadcast", SHIM_FN(shim_pthread_cond_broadcast) },
     { "pthread_condattr_init", SHIM_FN(shim_pthread_condattr_init) },
@@ -2656,6 +4163,13 @@ static const bionic_shim_entry_t g_shims[] = {
     { "logf", SHIM_FN(logf) },
     { "exp", SHIM_FN(exp) },
     { "expf", SHIM_FN(expf) },
+    { "acosf", SHIM_FN(acosf) },
+    { "exp2", SHIM_FN(exp2) },
+    { "frexp", SHIM_FN(frexp) },
+    { "nextafterf", SHIM_FN(nextafterf) },
+    { "gmtime", SHIM_FN(gmtime) },
+    { "localtime", SHIM_FN(localtime) },
+    { "vprintf", SHIM_FN(shim_vprintf) },
 
     /* zlib (libz) */
 #ifdef BIONIC_ZLIB_SYSTEM
@@ -2704,7 +4218,7 @@ static const bionic_shim_entry_t g_shims[] = {
     { "zError", SHIM_FN(shim_zError) },
 #endif
 
-    /* Android logging (liblog) */
+    /* Android logging (liblog) & NDK AssetManager (libandroid) */
     { "__android_log_print", SHIM_FN(shim_android_log_print) },
     { "__android_log_vprint", SHIM_FN(shim_android_log_vprint) },
     { "__android_log_write", SHIM_FN(shim_android_log_write) },
@@ -2714,6 +4228,13 @@ static const bionic_shim_entry_t g_shims[] = {
     { "__android_log_btwrite", SHIM_FN(shim_android_log_btwrite) },
     { "__android_log_error_write", SHIM_FN(shim_android_log_error_write) },
     { "__android_log_is_loggable", SHIM_FN(shim_android_log_is_loggable) },
+    { "AAssetManager_fromJava", SHIM_FN(shim_AAssetManager_fromJava) },
+    { "AAssetManager_open", SHIM_FN(shim_AAssetManager_open) },
+    { "AAsset_openFileDescriptor", SHIM_FN(shim_AAsset_openFileDescriptor) },
+    { "AAsset_close", SHIM_FN(shim_AAsset_close) },
+    { "AndroidBitmap_getInfo", SHIM_FN(shim_AndroidBitmap_getInfo) },
+    { "AndroidBitmap_lockPixels", SHIM_FN(shim_AndroidBitmap_lockPixels) },
+    { "AndroidBitmap_unlockPixels", SHIM_FN(shim_AndroidBitmap_unlockPixels) },
 
     /* Dynamic linker (libdl) & Android linker extensions */
     { "dlopen", SHIM_FN(shim_dlopen) },
@@ -2722,6 +4243,15 @@ static const bionic_shim_entry_t g_shims[] = {
     { "dlerror", SHIM_FN(shim_dlerror) },
     { "dladdr", SHIM_FN(bionic_dladdr) },
     { "dl_iterate_phdr", SHIM_FN(bionic_dl_iterate_phdr) },
+    { "dl_unwind_find_exidx", SHIM_FN(bionic_dl_unwind_find_exidx) },
+    { "fputwc", SHIM_FN(shim_fputwc) },
+    { "getwc", SHIM_FN(shim_getwc) },
+    { "ungetwc", SHIM_FN(shim_ungetwc) },
+    { "memmem", SHIM_FN(shim_memmem) },
+    { "perror", SHIM_FN(shim_perror) },
+    { "pause", SHIM_FN(shim_pause) },
+    { "wait4", SHIM_FN(shim_wait4) },
+    { "utimensat", SHIM_FN(shim_utimensat) },
     { "android_dlopen_ext", SHIM_FN(shim_android_dlopen_ext) },
     { "android_create_namespace", SHIM_FN(shim_android_create_namespace) },
     { "android_init_namespaces", SHIM_FN(shim_android_init_namespaces) },
@@ -2756,6 +4286,7 @@ static const bionic_shim_entry_t g_shims[] = {
     { "tzname", SHIM_DATA(shim_tzname_arr) },
     { "__FD_ISSET_chk", SHIM_FN(shim_FD_ISSET_chk) },
     { "__FD_SET_chk", SHIM_FN(shim_FD_SET_chk) },
+    { "__FD_CLR_chk", SHIM_FN(shim_FD_CLR_chk) },
     { "__fread_chk", SHIM_FN(shim_fread_chk) },
     { "__fwrite_chk", SHIM_FN(shim_fwrite_chk) },
     { "__getcwd_chk", SHIM_FN(shim_getcwd_chk) },
@@ -2792,8 +4323,10 @@ static const bionic_shim_entry_t g_shims[] = {
     { "sigemptyset", SHIM_FN(bionic_sigemptyset) },
     { "sigfillset", SHIM_FN(bionic_sigfillset) },
     { "sigaddset", SHIM_FN(bionic_sigaddset) },
+    { "sigismember", SHIM_FN(shim_sigismember) },
     { "sigprocmask", SHIM_FN(bionic_sigprocmask) },
     { "sigwait", SHIM_FN(bionic_sigwait) },
+    { "raise", SHIM_FN(shim_raise) },
     { "__libc_current_sigrtmin", SHIM_FN(shim_libc_current_sigrtmin) },
     { "__libc_current_sigrtmax", SHIM_FN(shim_libc_current_sigrtmax) },
     { "kill", SHIM_FN(kill) },
@@ -2803,6 +4336,7 @@ static const bionic_shim_entry_t g_shims[] = {
 
     /* Directories, File I/O, FS, Process, Termios */
     { "opendir", SHIM_FN(bionic_opendir) },
+    { "fdopendir", SHIM_FN(shim_fdopendir) },
     { "readdir", SHIM_FN(bionic_readdir) },
     { "readdir64", SHIM_FN(bionic_readdir) },
     { "readdir_r", SHIM_FN(bionic_readdir_r) },
@@ -2819,7 +4353,9 @@ static const bionic_shim_entry_t g_shims[] = {
     { "ftello", SHIM_FN(shim_ftello) },
     { "fileno", SHIM_FN(shim_fileno) },
     { "ferror", SHIM_FN(shim_ferror) },
+    { "clearerr", SHIM_FN(shim_clearerr) },
     { "fputc", SHIM_FN(shim_fputc) },
+    { "fgetc", SHIM_FN(shim_getc) },
     { "getc", SHIM_FN(shim_getc) },
     { "ungetc", SHIM_FN(shim_ungetc) },
     { "putchar", SHIM_FN(shim_putchar) },
@@ -2833,14 +4369,18 @@ static const bionic_shim_entry_t g_shims[] = {
     { "fchown", SHIM_FN(fchown) },
     { "lchown", SHIM_FN(lchown) },
     { "fdatasync", SHIM_FN(shim_fdatasync) },
-    { "fsync", SHIM_FN(fsync) },
+    { "fsync", SHIM_FN(shim_dbg_fsync) },
     { "sync", SHIM_FN(sync) },
     { "flock", SHIM_FN(shim_flock) },
     { "fallocate", SHIM_FN(shim_fallocate) },
     { "posix_fallocate64", SHIM_FN(shim_posix_fallocate64) },
     { "fstatat", SHIM_FN(bionic_fstatat_path) },
     { "openat", SHIM_FN(shim_openat) },
+    { "__openat_2", SHIM_FN(shim_openat_2) },
     { "mkdirat", SHIM_FN(shim_mkdirat) },
+    { "unlinkat", SHIM_FN(shim_unlinkat) },
+    { "truncate", SHIM_FN(shim_truncate) },
+    { "fnmatch", SHIM_FN(shim_fnmatch) },
     { "mkstemp", SHIM_FN(mkstemp) },
     { "mkdtemp", SHIM_FN(shim_mkdtemp) },
     { "mkfifo", SHIM_FN(mkfifo) },
@@ -2874,7 +4414,10 @@ static const bionic_shim_entry_t g_shims[] = {
     { "execv", SHIM_FN(execv) },
     { "execve", SHIM_FN(execve) },
     { "execvp", SHIM_FN(execvp) },
+    { "wait", SHIM_FN(shim_wait) },
     { "waitpid", SHIM_FN(waitpid) },
+    { "getauxval", SHIM_FN(shim_getauxval) },
+    { "getrusage", SHIM_FN(shim_getrusage) },
     { "getpriority", SHIM_FN(shim_getpriority) },
     { "setpriority", SHIM_FN(shim_setpriority) },
     { "getrlimit", SHIM_FN(shim_getrlimit) },
@@ -2906,6 +4449,8 @@ static const bionic_shim_entry_t g_shims[] = {
     { "getpwuid_r", SHIM_FN(shim_getpwuid_r) },
     { "setjmp", SHIM_FN(_setjmp) },
     { "longjmp", SHIM_FN(_longjmp) },
+    { "sigsetjmp", SHIM_FN(shim_sigsetjmp) },
+    { "siglongjmp", SHIM_FN(shim_siglongjmp) },
 
     /* Extended Math, Time, Stdlib & Syslog */
     { "acos", SHIM_FN(acos) },
@@ -2916,6 +4461,9 @@ static const bionic_shim_entry_t g_shims[] = {
     { "expm1", SHIM_FN(expm1) },
     { "fmod", SHIM_FN(fmod) },
     { "fmodf", SHIM_FN(fmodf) },
+    { "fminf", SHIM_FN(shim_fminf) },
+    { "fmaxf", SHIM_FN(shim_fmaxf) },
+    { "trunc", SHIM_FN(shim_trunc) },
     { "hypot", SHIM_FN(hypot) },
     { "isnan", SHIM_FN(shim_isnan) },
     { "log10", SHIM_FN(log10) },
@@ -3006,6 +4554,7 @@ static const bionic_shim_entry_t g_shims[] = {
     { "bind", SHIM_FN(shim_bind) },
     { "listen", SHIM_FN(shim_listen) },
     { "accept", SHIM_FN(shim_accept) },
+    { "accept4", SHIM_FN(shim_accept4) },
     { "shutdown", SHIM_FN(shim_shutdown) },
     { "send", SHIM_FN(shim_send) },
     { "sendto", SHIM_FN(shim_sendto) },
@@ -3049,6 +4598,121 @@ static const bionic_shim_entry_t g_shims[] = {
     { "__aeabi_uidiv", SHIM_FN(shim_aeabi_uidiv) },
     { "__aeabi_idivmod", SHIM_FN(shim_aeabi_idivmod) },
     { "__aeabi_uidivmod", SHIM_FN(shim_aeabi_uidivmod) },
+
+    /* Additional libc/libm shims (FB Lite / msys / rtc) */
+    { "fmax", SHIM_FN(shim_fmax) },
+    { "fmin", SHIM_FN(shim_fmin) },
+    { "log2", SHIM_FN(shim_log2) },
+    { "ldexp", SHIM_FN(shim_ldexp) },
+    { "llround", SHIM_FN(shim_llround) },
+    { "lrint", SHIM_FN(shim_lrint) },
+    { "lround", SHIM_FN(shim_lround) },
+    { "lroundf", SHIM_FN(shim_lroundf) },
+    { "rintf", SHIM_FN(shim_rintf) },
+    { "asinf", SHIM_FN(shim_asinf) },
+    { "atanf", SHIM_FN(shim_atanf) },
+    { "nan", SHIM_FN(shim_nan) },
+    { "lldiv", SHIM_FN(shim_lldiv) },
+    { "renameat", SHIM_FN(shim_renameat) },
+    { "readlink", SHIM_FN(shim_readlink) },
+    { "dirname", SHIM_FN(shim_dirname) },
+    { "srandom", SHIM_FN(shim_srandom) },
+    { "sched_get_priority_min", SHIM_FN(shim_sched_get_priority_min) },
+    { "timegm", SHIM_FN(shim_timegm) },
+
+    /* Graphics/audio unavailable on BB10 bridge */
+    { "ANativeWindow_acquire", SHIM_FN(shim_unavail_zero) },
+    { "ANativeWindow_fromSurface", SHIM_FN(shim_unavail_zero) },
+    { "ANativeWindow_getFormat", SHIM_FN(shim_unavail_zero) },
+    { "ANativeWindow_getHeight", SHIM_FN(shim_unavail_zero) },
+    { "ANativeWindow_getWidth", SHIM_FN(shim_unavail_zero) },
+    { "ANativeWindow_lock", SHIM_FN(shim_anw_lock) },
+    { "ANativeWindow_release", SHIM_FN(shim_unavail_zero) },
+    { "ANativeWindow_setBuffersGeometry", SHIM_FN(shim_unavail_zero) },
+    { "ANativeWindow_unlockAndPost", SHIM_FN(shim_unavail_zero) },
+    { "slCreateEngine", SHIM_FN(shim_slCreateEngine) },
+    { "SL_IID_ANDROIDCONFIGURATION", SHIM_DATA(g_sl_iid_androidconfiguration) },
+    { "SL_IID_ANDROIDSIMPLEBUFFERQUEUE", SHIM_DATA(g_sl_iid_androidsimplebufferqueue) },
+    { "SL_IID_BUFFERQUEUE", SHIM_DATA(g_sl_iid_bufferqueue) },
+    { "SL_IID_ENGINE", SHIM_DATA(g_sl_iid_engine) },
+    { "SL_IID_PLAY", SHIM_DATA(g_sl_iid_play) },
+    { "SL_IID_RECORD", SHIM_DATA(g_sl_iid_record) },
+    { "SL_IID_VOLUME", SHIM_DATA(g_sl_iid_volume) },
+    { "eglChooseConfig", SHIM_FN(shim_unavail_zero) },
+    { "eglCreateContext", SHIM_FN(shim_unavail_zero) },
+    { "eglCreatePbufferSurface", SHIM_FN(shim_unavail_zero) },
+    { "eglCreateWindowSurface", SHIM_FN(shim_unavail_zero) },
+    { "eglDestroyContext", SHIM_FN(shim_unavail_zero) },
+    { "eglDestroySurface", SHIM_FN(shim_unavail_zero) },
+    { "eglGetConfigAttrib", SHIM_FN(shim_unavail_zero) },
+    { "eglGetCurrentContext", SHIM_FN(shim_unavail_zero) },
+    { "eglGetDisplay", SHIM_FN(shim_unavail_zero) },
+    { "eglGetError", SHIM_FN(shim_unavail_zero) },
+    { "eglGetProcAddress", SHIM_FN(shim_unavail_zero) },
+    { "eglInitialize", SHIM_FN(shim_unavail_zero) },
+    { "eglMakeCurrent", SHIM_FN(shim_unavail_zero) },
+    { "eglQueryString", SHIM_FN(shim_unavail_zero) },
+    { "eglQuerySurface", SHIM_FN(shim_unavail_zero) },
+    { "eglSwapBuffers", SHIM_FN(shim_unavail_zero) },
+    { "glActiveTexture", SHIM_FN(shim_unavail_zero) },
+    { "glAttachShader", SHIM_FN(shim_unavail_zero) },
+    { "glBindBuffer", SHIM_FN(shim_unavail_zero) },
+    { "glBindFramebuffer", SHIM_FN(shim_unavail_zero) },
+    { "glBindTexture", SHIM_FN(shim_unavail_zero) },
+    { "glBufferData", SHIM_FN(shim_unavail_zero) },
+    { "glCheckFramebufferStatus", SHIM_FN(shim_unavail_zero) },
+    { "glClear", SHIM_FN(shim_unavail_zero) },
+    { "glClearColor", SHIM_FN(shim_unavail_zero) },
+    { "glClientWaitSync", SHIM_FN(shim_unavail_zero) },
+    { "glCompileShader", SHIM_FN(shim_unavail_zero) },
+    { "glCreateProgram", SHIM_FN(shim_unavail_zero) },
+    { "glCreateShader", SHIM_FN(shim_unavail_zero) },
+    { "glDeleteBuffers", SHIM_FN(shim_unavail_zero) },
+    { "glDeleteFramebuffers", SHIM_FN(shim_unavail_zero) },
+    { "glDeleteProgram", SHIM_FN(shim_unavail_zero) },
+    { "glDeleteShader", SHIM_FN(shim_unavail_zero) },
+    { "glDeleteSync", SHIM_FN(shim_unavail_zero) },
+    { "glDeleteTextures", SHIM_FN(shim_unavail_zero) },
+    { "glDetachShader", SHIM_FN(shim_unavail_zero) },
+    { "glDrawArrays", SHIM_FN(shim_unavail_zero) },
+    { "glEnableVertexAttribArray", SHIM_FN(shim_unavail_zero) },
+    { "glFenceSync", SHIM_FN(shim_unavail_zero) },
+    { "glFinish", SHIM_FN(shim_unavail_zero) },
+    { "glFlush", SHIM_FN(shim_unavail_zero) },
+    { "glFramebufferTexture2D", SHIM_FN(shim_unavail_zero) },
+    { "glGenBuffers", SHIM_FN(shim_unavail_zero) },
+    { "glGenFramebuffers", SHIM_FN(shim_unavail_zero) },
+    { "glGenTextures", SHIM_FN(shim_unavail_zero) },
+    { "glGetAttribLocation", SHIM_FN(shim_unavail_zero) },
+    { "glGetError", SHIM_FN(shim_unavail_zero) },
+    { "glGetIntegerv", SHIM_FN(shim_unavail_zero) },
+    { "glGetProgramBinary", SHIM_FN(shim_unavail_zero) },
+    { "glGetProgramInfoLog", SHIM_FN(shim_unavail_zero) },
+    { "glGetProgramiv", SHIM_FN(shim_unavail_zero) },
+    { "glGetShaderInfoLog", SHIM_FN(shim_unavail_zero) },
+    { "glGetShaderiv", SHIM_FN(shim_unavail_zero) },
+    { "glGetString", SHIM_FN(shim_unavail_zero) },
+    { "glGetUniformLocation", SHIM_FN(shim_unavail_zero) },
+    { "glIsProgram", SHIM_FN(shim_unavail_zero) },
+    { "glIsShader", SHIM_FN(shim_unavail_zero) },
+    { "glLinkProgram", SHIM_FN(shim_unavail_zero) },
+    { "glMapBufferRange", SHIM_FN(shim_unavail_zero) },
+    { "glPixelStorei", SHIM_FN(shim_unavail_zero) },
+    { "glProgramBinary", SHIM_FN(shim_unavail_zero) },
+    { "glShaderSource", SHIM_FN(shim_unavail_zero) },
+    { "glTexImage2D", SHIM_FN(shim_unavail_zero) },
+    { "glTexParameteri", SHIM_FN(shim_unavail_zero) },
+    { "glTexSubImage2D", SHIM_FN(shim_unavail_zero) },
+    { "glUniform1f", SHIM_FN(shim_unavail_zero) },
+    { "glUniform1fv", SHIM_FN(shim_unavail_zero) },
+    { "glUniform1i", SHIM_FN(shim_unavail_zero) },
+    { "glUniform2f", SHIM_FN(shim_unavail_zero) },
+    { "glUniform3fv", SHIM_FN(shim_unavail_zero) },
+    { "glUniformMatrix3fv", SHIM_FN(shim_unavail_zero) },
+    { "glUnmapBuffer", SHIM_FN(shim_unavail_zero) },
+    { "glUseProgram", SHIM_FN(shim_unavail_zero) },
+    { "glVertexAttribPointer", SHIM_FN(shim_unavail_zero) },
+    { "glViewport", SHIM_FN(shim_unavail_zero) },
 };
 
 void *bionic_resolve_shim(const char *symbol) {

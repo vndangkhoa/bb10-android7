@@ -75,6 +75,7 @@ BIONIC_SRCS=(
     src/bionic_loader/bionic_elf.c
     src/bionic_loader/bionic_shims.c
     src/bionic_loader/bionic_linux_compat.c
+    src/bionic_loader/bionic_net_compat.c
 )
 APK_ART_SRCS=(
     src/apk/apk_reader.c
@@ -134,7 +135,7 @@ echo "[5/6] Cross-compiling QNX ARMv7 & x86 binaries inside BB10 NDK container..
 set -e
 mkdir -p build/qnx build/qnx-x86 dist
 
-BIONIC_SRCS="src/bionic_loader/bionic_elf.c src/bionic_loader/bionic_shims.c src/bionic_loader/bionic_linux_compat.c"
+BIONIC_SRCS="src/bionic_loader/bionic_elf.c src/bionic_loader/bionic_shims.c src/bionic_loader/bionic_linux_compat.c src/bionic_loader/bionic_net_compat.c"
 APK_ART_SRCS="src/apk/apk_reader.c src/apk/axml_parser.c src/apk/axml_layout.c src/dalvik_art/dex_parser.c src/dalvik_art/art_vm.c src/dalvik_art/art_libcore.c src/dalvik_art/art_jni.c src/dalvik_art/art_net_io.c src/dalvik_art/art_graphics.c"
 FRAMEWORK_SRCS="src/render/gl_canvas.c src/framework/android_canvas.c src/framework/android_views.c src/framework/android_inflater.c src/framework/android_framework.c src/framework/android_m5_bridges.c"
 
@@ -144,6 +145,7 @@ ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
     -lz -lm -o build/qnx/bionic_loader_test
 
 ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
+    -Wl,-z,stacksize=4194304 \
     $BIONIC_SRCS \
     $APK_ART_SRCS \
     $FRAMEWORK_SRCS \
@@ -152,6 +154,7 @@ ntoarmv7-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
     -o build/qnx/bb10-android7-host
 
 ntox86-gcc -std=c99 -D_QNX_SOURCE -DHAVE_ZLIB -Wall -Wextra -Werror -O2 \
+    -Wl,-z,stacksize=4194304 \
     $BIONIC_SRCS \
     $APK_ART_SRCS \
     $FRAMEWORK_SRCS \
@@ -167,8 +170,18 @@ cp build/qnx-x86/bb10-android7-host dist/bb10-android7-host-x86
 echo "[6/6] Packaging BB10 Passport (ARMv7) & Simulator (x86) .bar packages (devMode)..."
 ./scripts/bbndk-run.sh '
 set -e
-blackberry-nativepackager -package dist/bb10-android7-m1.bar -devMode bar-descriptor.xml
-blackberry-nativepackager -package dist/bb10-android7-m1-x86.bar -devMode bar-descriptor-x86.xml
+cleanup_desc() { rm -f .bar-descriptor-tmp.xml .bar-descriptor-x86-tmp.xml; }
+trap cleanup_desc EXIT
+DESC_ARM=bar-descriptor.xml
+DESC_X86=bar-descriptor-x86.xml
+if [ -f simulator/aosp30/aosp30-boot.jar ]; then
+    sed "s|</qnx>|    <asset path=\"simulator/aosp30/aosp30-boot.jar\">assets/aosp30-boot.jar</asset>\n</qnx>|" bar-descriptor.xml > .bar-descriptor-tmp.xml
+    sed "s|</qnx>|    <asset path=\"simulator/aosp30/aosp30-boot.jar\">assets/aosp30-boot.jar</asset>\n</qnx>|" bar-descriptor-x86.xml > .bar-descriptor-x86-tmp.xml
+    DESC_ARM=.bar-descriptor-tmp.xml
+    DESC_X86=.bar-descriptor-x86-tmp.xml
+fi
+blackberry-nativepackager -package dist/bb10-android7-m1.bar -devMode "$DESC_ARM"
+blackberry-nativepackager -package dist/bb10-android7-m1-x86.bar -devMode "$DESC_X86"
 cp dist/bb10-android7-m1.bar dist/bb10-android7.bar
 '
 

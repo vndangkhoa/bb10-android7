@@ -1,0 +1,14 @@
+--- a/frameworks/native/libs/binder/ProcessState.cpp
++++ b/frameworks/native/libs/binder/ProcessState.cpp
+@@ -352,7 +352,11 @@ ProcessState::ProcessState()
+ {
+     if (mDriverFD >= 0) {
+         // mmap the binder, providing a chunk of virtual address space to receive transactions.
++#ifdef __QNXNTO__
++        mVMStart = qnx_binder_mmap(mDriverFD, BINDER_VM_SIZE);
++#else
+         mVMStart = mmap(0, BINDER_VM_SIZE, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, mDriverFD, 0);
++#endif
+         if (mVMStart == MAP_FAILED) {
+             // *sigh*
+             ALOGE("Using /dev/binder failed: unable to mmap transaction memory.\n");

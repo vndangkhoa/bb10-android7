@@ -321,6 +321,11 @@ static void aview_measure(android_view_t *v, int avail_w, int avail_h, int ui_sc
             break;
         }
         case AVIEW_SURFACE_VIEW: {
+            for (size_t i = 0; i < v->child_count; i++) {
+                android_view_t *ch = v->children[i];
+                if (!ch || ch->visibility == AVIEW_GONE) continue;
+                aview_measure(ch, inner_w, avail_h - pt - pb, s);
+            }
             v->measured_w = avail_w;
             v->measured_h = avail_h > 0 ? avail_h : (200 * s);
             break;
@@ -348,7 +353,10 @@ static void aview_measure(android_view_t *v, int avail_w, int avail_h, int ui_sc
             }
             v->measured_w = avail_w;
             v->measured_h = pt + pb + max_h;
-            if (v->parent == NULL && v->measured_h < avail_h) v->measured_h = avail_h;
+            if ((v->parent == NULL || view_contains_surface(v) || max_h == 0) &&
+                avail_h > 0 && v->measured_h < avail_h) {
+                v->measured_h = avail_h;
+            }
             break;
         }
         case AVIEW_GRID_LAYOUT: {
@@ -429,7 +437,10 @@ static void aview_measure(android_view_t *v, int avail_w, int avail_h, int ui_sc
                 v->content_h = total_h;
                 v->measured_w = avail_w;
                 v->measured_h = total_h;
-                if (v->parent == NULL && v->measured_h < avail_h) v->measured_h = avail_h;
+                if ((v->parent == NULL || view_contains_surface(v)) &&
+                    avail_h > 0 && v->measured_h < avail_h) {
+                    v->measured_h = avail_h;
+                }
             }
             break;
         }
@@ -476,13 +487,18 @@ static void aview_layout(android_view_t *v, int x, int y, int w, int h, int ui_s
             aview_layout(ch, inner_x, cy, inner_w, ch->measured_h, s);
             cy += ch->measured_h;
         }
-    } else if (v->kind == AVIEW_FRAME_LAYOUT) {
+    } else if (v->kind == AVIEW_FRAME_LAYOUT || v->kind == AVIEW_SURFACE_VIEW) {
         for (size_t i = 0; i < v->child_count; i++) {
             android_view_t *ch = v->children[i];
             if (!ch || ch->visibility == AVIEW_GONE) continue;
-            int ch_h = (ch->kind == AVIEW_SURFACE_VIEW)
+            int is_fill_child = (ch->kind == AVIEW_SURFACE_VIEW ||
+                                 ch->kind == AVIEW_FRAME_LAYOUT ||
+                                 ch->kind == AVIEW_LINEAR_LAYOUT ||
+                                 ch->kind == AVIEW_RELATIVE_LAYOUT ||
+                                 ch->kind == AVIEW_SCROLL_VIEW);
+            int ch_h = is_fill_child
                 ? inner_h
-                : (ch->measured_h < inner_h ? ch->measured_h : inner_h);
+                : ((ch->measured_h > 0 && ch->measured_h < inner_h) ? ch->measured_h : inner_h);
             aview_layout(ch, inner_x, inner_y, inner_w, ch_h, s);
         }
     } else if (v->kind == AVIEW_GRID_LAYOUT) {
@@ -736,16 +752,17 @@ void aview_render_tree(canvas_t *c, const android_view_t *v, int ui_scale, unsig
             break;
         }
         case AVIEW_SURFACE_VIEW: {
+            canvas_clip_push(c, v->x, v->y, v->w, v->h);
             if (v->surface_has_content && v->surface_initialized && v->surface_buf.pixels) {
-                canvas_clip_push(c, v->x, v->y, v->w, v->h);
                 canvas_blit(c, &v->surface_buf, 0, 0, v->surface_buf.width, v->surface_buf.height,
                             v->x, v->y, v->w, v->h, 255);
-                canvas_clip_pop(c);
             } else if (v->surface_draw_fn) {
-                canvas_clip_push(c, v->x, v->y, v->w, v->h);
                 v->surface_draw_fn(c, v, v->surface_ud);
-                canvas_clip_pop(c);
             }
+            for (size_t i = 0; i < v->child_count; i++) {
+                aview_render_tree(c, v->children[i], s, frame);
+            }
+            canvas_clip_pop(c);
             break;
         }
         case AVIEW_SCROLL_VIEW:

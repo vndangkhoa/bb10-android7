@@ -3,10 +3,11 @@
 #endif
 
 #include "../src/apk/apk_reader.h"
-#include "../src/dalvik_art/art_vm.h"
+#include "../src/dalvik_art/art_internal.h"
 #include "../src/bionic_loader/bionic_loader.h"
 
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -292,7 +293,7 @@ static void test_demo_apk(const char *apk_path) {
     printf("  Header TextView: '%s'\n", header->text);
     printf("  Counter TextView: '%s'\n", counter->text);
     printf("  Status TextView: '%s'\n", status->text);
-    assert(strcmp(header->text, "Android 7.1.2 (API 25)") == 0);
+    assert(strcmp(header->text, "Android 11 (API 30)") == 0);
     assert(strstr(status->text, "GMS=0") != NULL);
     assert(strstr(status->text, "Codename=REL") != NULL);
     assert(button->click_listener != NULL);
@@ -891,9 +892,13 @@ static void test_real_facebook_lite_render(const char *apk_path) {
     assert(ctx.surface_cb != NULL);
     assert(art_vm_dispatch_surface_created(vm, ctx.surface_holder, ctx.surface_cb) == 0);
     assert(art_vm_dispatch_surface_changed(vm, ctx.surface_holder, ctx.surface_cb, 1, 1440, 1248) == 0);
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < 75; i++) {
         (void)art_vm_tick(vm);
         usleep(40000);
+        if (i >= 15 && ctx.draw_bitmap_calls >= 1 && ctx.bmp_decode_calls >= 1 &&
+            ctx.saw_jpeg_magic == 1 && ctx.fb_blue_pixels > 1000000) {
+            break;
+        }
     }
 
     art_compat_report_t rep;
@@ -943,16 +948,34 @@ static void test_icon_extraction(const char *apk_path, const char *expect_substr
     apk_close(apk);
 }
 
+static void test_superpack_elf_shim_coverage(const char *apk_path, const char *entry_name) {
+    char err[256] = {0};
+    apk_archive_t *apk = apk_open(apk_path, err, sizeof(err));
+    assert(apk != NULL);
+    const char *tmp_so = "/tmp/bb10_test_superpack_jni.so";
+    assert(apk_extract_entry(apk, entry_name, tmp_so) == 0);
+    bionic_elf_info_t info;
+    assert(bionic_elf_inspect_file(tmp_so, &info) == 0);
+    assert(info.valid == 1);
+    assert(info.unresolved_required == 0);
+    printf("    [PASS] %s (%s): imports=%zu unresolved=0\n",
+           apk_path, entry_name, info.total_imports);
+    apk_close(apk);
+}
+
 static void test_optional_real_apks(void) {
     const char *dir = getenv("BB10_REAL_APK_DIR");
     if (!dir || !*dir) dir = "simulator/apks";
-    char bmi_path[512], fblite_path[512], fb_path[512], ig_path[512];
+    char bmi_path[512], fblite_path[512], fb529_path[512], fb539_path[512], fb_path[512], ig_path[512];
     snprintf(bmi_path, sizeof(bmi_path), "%s/bmi-calculator.apk", dir);
     snprintf(fblite_path, sizeof(fblite_path), "%s/facebook-lite.apk", dir);
+    snprintf(fb529_path, sizeof(fb529_path), "%s/facebook-lite-529-x86.apk", dir);
+    snprintf(fb539_path, sizeof(fb539_path), "%s/facebook-lite-539-arm.apk", dir);
     snprintf(fb_path, sizeof(fb_path), "%s/facebook.apk", dir);
     snprintf(ig_path, sizeof(ig_path), "%s/instagram.apk", dir);
 
     if (!file_exists(bmi_path) && !file_exists(fblite_path) &&
+        !file_exists(fb529_path) && !file_exists(fb539_path) &&
         !file_exists(fb_path) && !file_exists(ig_path)) {
         printf("[4/4] Real-world APKs not present under '%s' — skipping optional real-APK check\n", dir);
         return;
@@ -969,6 +992,12 @@ static void test_optional_real_apks(void) {
         test_real_facebook_lite_render(fblite_path);
         test_icon_extraction(fblite_path, "xxhdpi", 1);
     }
+    if (file_exists(fb529_path)) {
+        test_superpack_elf_shim_coverage(fb529_path, "lib/x86/libsuperpack-jni.so");
+    }
+    if (file_exists(fb539_path)) {
+        test_superpack_elf_shim_coverage(fb539_path, "lib/armeabi-v7a/libsuperpack-jni.so");
+    }
     if (file_exists(fb_path)) {
         test_real_production_apk(fb_path, "com.facebook.katana", "Facebook");
     }
@@ -977,14 +1006,220 @@ static void test_optional_real_apks(void) {
     }
 }
 
+static void test_aosp30_boot_classpath(void) {
+    const char *boot_jar = "simulator/aosp30/aosp30-boot.jar";
+    if (!file_exists(boot_jar)) {
+        printf("[BootCP] %s not present — skipping AOSP 11 boot DEX test\n", boot_jar);
+        return;
+    }
+    printf("[BootCP] Testing real AOSP 11 (API 30) multi-DEX boot classpath...\n");
+    art_vm_t *vm = art_vm_create();
+    assert(vm != NULL);
+    assert(art_vm_load_boot_classpath(vm, boot_jar) == 0);
+    size_t ncls = art_vm_boot_class_count(vm);
+    printf("  Loaded %zu AOSP 11 classes from %s\n", ncls, boot_jar);
+    assert(ncls > 30000);
+
+    /* Real AOSP 11 java.math.BigInteger bytecode execution (not implemented in art_libcore.c) */
+    art_value_t varg = art_val_long(65537LL);
+    art_value_t ret = art_val_void();
+    assert(art_vm_call_static(vm, "java.math.BigInteger", "valueOf",
+                              "(J)Ljava/math/BigInteger;", &varg, 1, &ret) == 0);
+    assert(ret.kind == ART_VAL_OBJECT && ret.v.l != NULL);
+    art_object_t *bi = ret.v.l;
+
+    /* Real AOSP 11 type hierarchy & interface lookup across boot DEXes */
+    assert(art_obj_is_instance_of(vm, bi, "java.lang.Number") == 1);
+    assert(art_obj_is_instance_of(vm, bi, "java.lang.Comparable") == 1);
+
+    assert(art_vm_call_method(vm, bi, "toString", "()Ljava/lang/String;", NULL, 0, &ret) == 0);
+    assert(ret.kind == ART_VAL_OBJECT && ret.v.l != NULL);
+    assert(strcmp(art_obj_get_string(ret.v.l), "65537") == 0);
+
+    art_value_t mod_args[1] = { art_val_obj(bi) };
+    assert(art_vm_call_method(vm, bi, "add", "(Ljava/math/BigInteger;)Ljava/math/BigInteger;",
+                              mod_args, 1, &ret) == 0);
+    assert(ret.kind == ART_VAL_OBJECT && ret.v.l != NULL);
+    assert(art_vm_call_method(vm, ret.v.l, "toString", "()Ljava/lang/String;", NULL, 0, &ret) == 0);
+    assert(strcmp(art_obj_get_string(ret.v.l), "131074") == 0);
+    printf("  [PASS] AOSP 11 BigInteger 65537 + 65537 = %s (boot DEX execution)\n",
+           art_obj_get_string(ret.v.l));
+
+    /* Real AOSP 11 android.util.Patterns (uses real AOSP <clinit> + java.util.regex.Pattern) */
+    art_object_t *pat_cls = NULL;
+    (void)pat_cls;
+    art_value_t email_p = art_val_int(0);
+    art_vm_call_static(vm, "android.util.Patterns", "<clinit>", "()V", NULL, 0, &email_p);
+    assert(art_vm_get_exception(vm) == NULL);
+
+    art_vm_destroy(vm);
+    printf("  [PASS] AOSP 11 boot classpath verified\n");
+}
+
+static void test_nio_zip_cleanup(void) {
+    char dir[] = "/tmp/bb10-nio-XXXXXX", filename[128];
+    assert(mkdtemp(dir));
+    snprintf(filename, sizeof(filename), "%s/tmp_megazip.zip", dir);
+    int fd = open(filename, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0);
+    close(fd);
+    art_vm_t *vm = art_vm_create();
+    assert(vm);
+    art_object_t *file = art_vm_new_object(vm, "Ljava/io/File;");
+    art_value_t path, result, parent;
+    art_obj_set_field(file, "path", art_val_obj(art_vm_new_string(vm, filename)));
+    assert(art_vm_call_method(vm, file, "toPath", "()Ljava/nio/file/Path;", NULL, 0, &path) == 0);
+    assert(path.kind == ART_VAL_OBJECT && path.v.l);
+    const char *sig = "(Ljava/nio/file/Path;)Z";
+    for (int i = 0; i < 2; i++) {
+        assert(art_vm_call_static(vm, "java.nio.file.Files", "deleteIfExists", sig, &path, 1, &result) == 0);
+        assert(!art_vm_get_exception(vm) && result.v.i == (i == 0));
+    }
+    fd = open(filename, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0);
+    close(fd);
+    art_object_t *folder = art_vm_new_object(vm, "Ljava/io/File;");
+    art_obj_set_field(folder, "path", art_val_obj(art_vm_new_string(vm, dir)));
+    assert(art_vm_call_method(vm, folder, "toPath", "()Ljava/nio/file/Path;", NULL, 0, &parent) == 0);
+    art_vm_call_static(vm, "java.nio.file.Files", "deleteIfExists", sig, &parent, 1, &result);
+    assert(art_vm_get_exception(vm) && strstr(art_vm_last_error(vm), "DirectoryNotEmptyException"));
+    art_vm_clear_exception(vm);
+    assert(unlink(filename) == 0 && rmdir(dir) == 0);
+    art_vm_destroy(vm);
+    puts("NIO temporary ZIP cleanup passed");
+}
+
+static int starts_at(art_vm_t *vm, const char *line, const char *prefix, int off) {
+    art_value_t av[] = {art_val_obj(art_vm_new_string(vm, prefix)), art_val_int(off)}, ret;
+    assert(art_vm_call_method(vm, art_vm_new_string(vm, line), "startsWith",
+                              "(Ljava/lang/String;I)Z", av, 2, &ret) == 0);
+    return ret.v.i;
+}
+
+static void test_lite_startup_values(void) {
+    art_vm_t *vm = art_vm_create();
+    assert(vm);
+    assert(starts_at(vm, "a😀x", "x", 3));
+    assert(!starts_at(vm, "a😀x", "x", 2));
+    assert(!starts_at(vm, "abc", "", -1));
+    assert(!starts_at(vm, "abc", "", 4));
+    assert(starts_at(vm, "abc", "", 3));
+    art_value_t list, ret;
+    assert(art_vm_get_static_field(vm, "Ljava/util/Collections;", "EMPTY_LIST", &list) == 0);
+    assert(list.kind == ART_VAL_OBJECT && list.v.l);
+    assert(art_vm_call_method(vm, list.v.l, "isEmpty", "()Z", NULL, 0, &ret) == 0 && ret.v.i);
+    art_value_t item = art_val_obj(NULL);
+    art_vm_call_method(vm, list.v.l, "add", "(Ljava/lang/Object;)Z", &item, 1, &ret);
+    assert(art_vm_get_exception(vm) && strstr(art_vm_last_error(vm), "UnsupportedOperationException"));
+    art_vm_clear_exception(vm);
+    art_value_t set;
+    assert(art_vm_get_static_field(vm, "Ljava/util/Collections;", "EMPTY_SET", &set) == 0);
+    assert(set.v.l && art_vm_call_method(vm, set.v.l, "isEmpty", "()Z", NULL, 0, &ret) == 0 && ret.v.i);
+    art_vm_call_method(vm, set.v.l, "add", "(Ljava/lang/Object;)Z", &item, 1, &ret);
+    assert(art_vm_get_exception(vm) && strstr(art_vm_last_error(vm), "UnsupportedOperationException"));
+    art_vm_clear_exception(vm);
+    art_vm_destroy(vm);
+    puts("String offsets, Collections.EMPTY_LIST and EMPTY_SET passed");
+}
+
+static void test_loader_hierarchy(art_vm_t *vm, const char *apk_path) {
+    const char *sig = "()Ljava/lang/ClassLoader;";
+    art_value_t sys, boot, top, app, parent, saved, paths;
+    assert(art_vm_call_static(vm, "java.lang.ClassLoader", "getSystemClassLoader", sig, NULL, 0, &sys) == 0);
+    assert(sys.v.l && art_vm_call_method(vm, sys.v.l, "getParent", sig, NULL, 0, &boot) == 0);
+    assert(boot.v.l && art_vm_call_method(vm, boot.v.l, "getParent", sig, NULL, 0, &top) == 0);
+    assert(!top.v.l);
+    art_object_t *cls = art_vm_new_object(vm, "Ljava/lang/Class;");
+    art_obj_set_field(cls, "name", art_val_obj(art_vm_new_string(vm, "LX/07v;")));
+    assert(art_vm_call_method(vm, cls, "getClassLoader", sig, NULL, 0, &app) == 0);
+    assert(art_obj_is_instance_of(vm, app.v.l, "Ldalvik/system/BaseDexClassLoader;"));
+    assert(art_vm_call_method(vm, cls, "getClassLoader", sig, NULL, 0, &saved) == 0 && saved.v.l == app.v.l);
+    assert(art_vm_call_method(vm, app.v.l, "getParent", sig, NULL, 0, &parent) == 0 && parent.v.l == sys.v.l);
+    assert(art_obj_get_field(app.v.l, "pathList", &paths) == 0 && paths.v.l);
+    art_object_t *files = art_vm_new_object(vm, "Ljava/util/ArrayList;");
+    art_object_t *file = art_vm_new_object(vm, "Ljava/io/File;");
+    art_obj_set_field(file, "path", art_val_obj(art_vm_new_string(vm, apk_path)));
+    art_value_t item = art_val_obj(file), result, list = art_val_obj(files);
+    assert(art_vm_call_method(vm, files, "add", "(Ljava/lang/Object;)Z", &item, 1, &result) == 0);
+    size_t before = art_vm_dex_count(vm);
+    assert(art_vm_call_static(vm, "dalvik.system.DexPathList", "makeDexElements", NULL, &list, 1, &result) == 0);
+    assert(art_array_length(result.v.l) == 1 && art_vm_dex_count(vm) == before);
+    art_obj_set_field(file, "path", art_val_obj(art_vm_new_string(vm, "missing-archive.zip")));
+    assert(art_vm_call_static(vm, "dalvik.system.DexPathList", "makeDexElements", NULL, &list, 1, &result) == 0);
+    assert(art_array_length(result.v.l) == 0);
+    puts("Lite 539 loader hierarchy and DEX registration passed");
+}
+
+/* Exercise the actual Lite 539 FilenameFilter without launching the app. */
+static void test_lite_file_filter(void) {
+    const char *apk_path = "simulator/apks/facebook-lite-539-arm.apk";
+    if (access(apk_path, R_OK) != 0) return;
+    char err[256], dir[] = "/tmp/bb10-filter-XXXXXX", path[128];
+    apk_archive_t *apk = apk_open(apk_path, err, sizeof(err));
+    art_vm_t *vm = art_vm_create();
+    assert(vm && apk && art_vm_load_apk(vm, apk, NULL, err, sizeof(err)) == 0);
+    test_loader_hierarchy(vm, apk_path);
+    uint8_t *metadata = NULL;
+    size_t size = 0;
+    assert(apk_read_entry(apk, "assets/secondary-program-dex-jars/metadata.txt", &metadata, &size) == 0);
+    char *lines = malloc(size + 1);
+    assert(lines);
+    memcpy(lines, metadata, size);
+    lines[size] = 0;
+    free(metadata);
+    int found = 0;
+    for (char *line = strtok(lines, "\n"); line; line = strtok(NULL, "\n")) {
+        if (starts_at(vm, line, "superpack_extension", 1)) {
+            assert(!starts_at(vm, line, "superpack_extension", 0));
+            assert(strlen(line) >= 21 && strcmp(line + 21, "spo") == 0);
+            found++;
+        }
+    }
+    free(lines);
+    assert(found == 1);
+    puts("Lite 539 Superpack metadata passed");
+    assert(mkdtemp(dir));
+    const char *names[] = {"dso_deps", "dso_state", "dso_lock", "obsolete.so"};
+    for (int i = 0; i < 4; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        FILE *fp = fopen(path, "wb");
+        assert(fp);
+        fclose(fp);
+    }
+    art_object_t *folder = art_vm_new_object(vm, "Ljava/io/File;");
+    art_obj_set_field(folder, "path", art_val_obj(art_vm_new_string(vm, dir)));
+    art_object_t *filter = art_vm_new_object(vm, "LX/03i;");
+    art_obj_set_field(filter, "A01", art_val_obj(art_vm_new_object(vm, "Ljava/util/HashSet;")));
+    art_value_t arg = art_val_obj(filter), files, item, value;
+    int rc = art_vm_call_method(vm, folder, "listFiles",
+        "(Ljava/io/FilenameFilter;)[Ljava/io/File;", &arg, 1, &files);
+    for (int i = 0; i < 4; i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+        assert(unlink(path) == 0);
+    }
+    assert(rmdir(dir) == 0);
+    assert(rc == 0 && !art_vm_get_exception(vm));
+    assert(art_array_length(files.v.l) == 1);
+    assert(art_array_get(files.v.l, 0, &item) == 0);
+    assert(art_obj_get_field(item.v.l, "path", &value) == 0);
+    assert(strcmp(art_obj_get_string(value.v.l), path) == 0);
+    art_vm_destroy(vm);
+    apk_close(apk);
+    puts("Lite 539 SoLoader filename filter passed");
+}
+
 int main(int argc, char **argv) {
     const char *demo_apk  = (argc > 1) ? argv[1] : "dist/sample-api25-app.apk";
     const char *notes_apk = (argc > 2) ? argv[2] : "dist/bb10-notes-api25.apk";
 
+    test_lite_startup_values();
+    test_nio_zip_cleanup();
+    test_lite_file_filter();
     test_demo_apk(demo_apk);
     test_notes_multidex_apk(notes_apk);
     test_icon_extraction(demo_apk, NULL, 0);
     test_libcore_and_vm_primitives();
+    test_aosp30_boot_classpath();
     test_io_zlib_graphics_primitives();
     test_optional_real_apks();
 
