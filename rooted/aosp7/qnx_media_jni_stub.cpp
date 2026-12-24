@@ -6,12 +6,15 @@
 #endif
 
 #include <jni.h>
+#include <dlfcn.h>
+#include "qnx_yuv.h"
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static int64_t monotonicMs() {
     struct timespec ts;
@@ -98,6 +101,17 @@ static const CodecDescriptor kCodecs[] = {
     { "OMX.bb10.vp9.decoder",  "video/x-vnd.on2.vp9", true,  AV_CODEC_ID_VP9 },
 };
 
+static bool isCompactVideoDevice() {
+    long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus > 0 && ncpus <= 2) return true;
+    const char* sw = getenv("AOSP7_SCREEN_W");
+    if (sw && sw[0]) {
+        int w = atoi(sw);
+        if (w > 0 && w <= 720) return true;
+    }
+    return false;
+}
+
 static const CodecDescriptor* findByName(const char* name) {
     if (!name) return nullptr;
     for (const auto& c : kCodecs) {
@@ -117,6 +131,22 @@ static const CodecDescriptor* findByMime(const char* mime) {
 static jfieldID gMcNativeCtx = nullptr;
 static jclass gSurfaceCls = nullptr;
 static jmethodID gSurfaceOnVideoFrame = nullptr;
+static jmethodID gSurfaceGetFrame = nullptr;
+
+// Resolve lazily: a headless preload may start the decoder before EGL exists.
+struct YuvSink {
+    decltype(&bb10_yuv_enabled) ready = nullptr;
+    decltype(&bb10_yuv_queue) queue = nullptr;
+    YuvSink() {
+        // Keep the bridge loaded for the lifetime of these function pointers.
+        void* h = dlopen("libbb10screen_bridge.so", RTLD_LAZY);
+        if (h) {
+            ready = reinterpret_cast<decltype(ready)>(dlsym(h, "bb10_yuv_enabled"));
+            queue = reinterpret_cast<decltype(queue)>(dlsym(h, "bb10_yuv_queue"));
+        }
+    }
+    bool available() const { return ready && queue && ready(); }
+};
 static jclass gBufferInfoCls = nullptr;
 static jmethodID gBufferInfoSet = nullptr;
 static jmethodID gByteBufferOrder = nullptr;
@@ -231,9 +261,11 @@ struct Bb10MediaCodec {
         if (isVideo) {
             codecCtx->width = width;
             codecCtx->height = height;
-            codecCtx->thread_count = 4;
+            long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+            codecCtx->thread_count = (ncpus >= 1 && ncpus <= 4) ? static_cast<int>(ncpus) : 2;
             codecCtx->flags2 |= AV_CODEC_FLAG2_FAST;
-            codecCtx->skip_loop_filter = AVDISCARD_NONREF;
+            codecCtx->skip_loop_filter = (isCompactVideoDevice() || desc->codecId == AV_CODEC_ID_VP9)
+                    ? AVDISCARD_ALL : AVDISCARD_NONREF;
         } else {
             codecCtx->sample_rate = sampleRate > 0 ? sampleRate : 48000;
 #if LIBAVCODEC_VERSION_MAJOR >= 59
@@ -345,7 +377,9 @@ static void mapPutInt(JNIEnv* env, jobject mapObj, jmethodID putM, const char* k
 // =========================================================================
 
 static jint mcl_getCodecCount(JNIEnv*, jclass) {
-    return NELEM(kCodecs);
+    // Hide the trailing VP9 entry from MediaCodecList enumeration so DASH ABR
+    // selects faster H.264/AVC; explicit findByName/createDecoderByType still finds VP9.
+    return NELEM(kCodecs) - 1;
 }
 
 static jstring mcl_getCodecName(JNIEnv* env, jclass, jint idx) {
@@ -407,21 +441,24 @@ static jobject mcl_getCodecCapabilities(JNIEnv* env, jclass, jint idx, jstring j
 
     jobjectArray plArr = nullptr;
     jintArray colArr = nullptr;
+    const bool compact = isCompactVideoDevice();
     if (cd.codecId == AV_CODEC_ID_H264) {
         const int profiles[3] = { 1, 2, 8 }; // Baseline, Main, High
+        const int h264Level = compact ? 0x100 : 0x1000; // AVCLevel3 (480p) on dual-core Q20, AVCLevel41 on Passport
         plArr = env->NewObjectArray(3, plCls, nullptr);
         for (int i = 0; i < 3; i++) {
             jobject pl = env->NewObject(plCls, plCtor);
             env->SetIntField(pl, fProfile, profiles[i]);
-            env->SetIntField(pl, fLevel, 0x1000); // AVCLevel41
+            env->SetIntField(pl, fLevel, h264Level);
             env->SetObjectArrayElement(plArr, i, pl);
             env->DeleteLocalRef(pl);
         }
     } else if (cd.codecId == AV_CODEC_ID_VP9) {
+        const int vp9Level = compact ? 0x04 : 0x40; // VP9Level2 (360p) on dual-core Q20, VP9Level4 on Passport
         plArr = env->NewObjectArray(1, plCls, nullptr);
         jobject pl = env->NewObject(plCls, plCtor);
         env->SetIntField(pl, fProfile, 1); // VP9Profile0
-        env->SetIntField(pl, fLevel, 0x40); // VP9Level4
+        env->SetIntField(pl, fLevel, vp9Level);
         env->SetObjectArrayElement(plArr, 0, pl);
         env->DeleteLocalRef(pl);
     } else {
@@ -449,13 +486,33 @@ static jobject mcl_getCodecCapabilities(JNIEnv* env, jclass, jint idx, jstring j
 
     if (cd.isVideo) {
         const bool isAvc = (strcmp(cd.mime, "video/avc") == 0);
+        const bool isVp9 = (strcmp(cd.mime, "video/x-vnd.on2.vp9") == 0);
         mapPutStr(env, capMap, putM, "alignment", "2x2");
         mapPutStr(env, capMap, putM, "block-size", "16x16");
-        mapPutStr(env, capMap, putM, "size-range", isAvc ? "16x16-640x640" : "16x16-480x480");
-        mapPutStr(env, capMap, putM, "block-count-range", isAvc ? "1-1600" : "1-900");
-        mapPutStr(env, capMap, putM, "blocks-per-second-range", isAvc ? "1-48000" : "1-27000");
+        if (compact) {
+            if (isAvc) {
+                mapPutStr(env, capMap, putM, "size-range", "16x16-480x640");
+                mapPutStr(env, capMap, putM, "block-count-range", "1-1200");
+                mapPutStr(env, capMap, putM, "blocks-per-second-range", "1-36000");
+                mapPutStr(env, capMap, putM, "bitrate-range", "1-1000000");
+            } else if (isVp9) {
+                mapPutStr(env, capMap, putM, "size-range", "16x16-360x480");
+                mapPutStr(env, capMap, putM, "block-count-range", "1-675");
+                mapPutStr(env, capMap, putM, "blocks-per-second-range", "1-20250");
+                mapPutStr(env, capMap, putM, "bitrate-range", "1-500000");
+            } else {
+                mapPutStr(env, capMap, putM, "size-range", "16x16-480x480");
+                mapPutStr(env, capMap, putM, "block-count-range", "1-900");
+                mapPutStr(env, capMap, putM, "blocks-per-second-range", "1-27000");
+                mapPutStr(env, capMap, putM, "bitrate-range", "1-800000");
+            }
+        } else {
+            mapPutStr(env, capMap, putM, "size-range", isAvc ? "16x16-640x640" : "16x16-480x480");
+            mapPutStr(env, capMap, putM, "block-count-range", isAvc ? "1-1600" : "1-900");
+            mapPutStr(env, capMap, putM, "blocks-per-second-range", isAvc ? "1-48000" : "1-27000");
+            mapPutStr(env, capMap, putM, "bitrate-range", isAvc ? "1-1500000" : "1-800000");
+        }
         mapPutStr(env, capMap, putM, "frame-rate-range", "1-30");
-        mapPutStr(env, capMap, putM, "bitrate-range", isAvc ? "1-1500000" : "1-800000");
     } else {
         mapPutStr(env, capMap, putM, "sample-rate-ranges", "8000-48000");
         mapPutStr(env, capMap, putM, "max-channel-count", "2");
@@ -500,6 +557,8 @@ static void mc_native_init(JNIEnv* env, jclass) {
         gSurfaceOnVideoFrame = env->GetStaticMethodID(
                 gSurfaceCls, "bb10OnVideoFrame",
                 "(Landroid/view/Surface;Ljava/nio/ByteBuffer;II)V");
+        gSurfaceGetFrame = env->GetStaticMethodID(gSurfaceCls, "bb10GetFrameBitmap",
+                "(Landroid/view/Surface;)Landroid/graphics/Bitmap;");
         env->DeleteLocalRef(sCls);
     }
     jclass biCls = env->FindClass("android/media/MediaCodec$BufferInfo");
@@ -663,6 +722,11 @@ static void mc_native_configure(JNIEnv* env, jobject thiz, jobjectArray jkeys, j
 
     if (!mc->openCodecLocked()) {
         throwCodecError(env, "java/lang/IllegalStateException", "FFmpeg avcodec_open2 failed");
+    } else if (mc->isVideo && mc->codecCtx) {
+        fprintf(stderr, "MEDIA_JNI open %s thr=%d skip_loop=%d compact=%d\n",
+                mc->codecName.c_str(), mc->codecCtx->thread_count,
+                static_cast<int>(mc->codecCtx->skip_loop_filter),
+                isCompactVideoDevice() ? 1 : 0);
     }
 }
 
@@ -1212,7 +1276,13 @@ static void mc_releaseOutputBuffer(JNIEnv* env, jobject thiz, jint index,
         if (srcW > 0 && srcH > 0) {
             int dstW = srcW;
             int dstH = srcH;
-            constexpr int kMaxDim = 540;
+            // Keep a small real preview for offscreen draws and texture snapshots.
+            // Full-resolution YUV bypasses Java and is consumed on the EGL thread.
+            static const YuvSink yuv;
+            const bool gpu = gSurfaceGetFrame && bb10_yuv_size(srcW, srcH,
+                    frameToRender->data, frameToRender->linesize) != 0
+                    && std::max(srcW, srcH) >= kPreviewEdge && yuv.available();
+            const int kMaxDim = gpu ? kPreviewEdge : 540;
             if (dstW > kMaxDim || dstH > kMaxDim) {
                 if (dstW >= dstH) {
                     dstH = std::max(2, (dstH * kMaxDim / dstW) & ~1);
@@ -1244,6 +1314,17 @@ static void mc_releaseOutputBuffer(JNIEnv* env, jobject thiz, jint index,
             if (dbb) {
                 env->CallStaticVoidMethod(gSurfaceCls, gSurfaceOnVideoFrame,
                         surfLocal, dbb, static_cast<jint>(dstW), static_cast<jint>(dstH));
+                if (gpu && !env->ExceptionCheck()) {
+                    jobject preview = env->CallStaticObjectMethod(gSurfaceCls, gSurfaceGetFrame, surfLocal);
+                    if (preview) {
+                        BbVideoRange range = frameToRender->color_range == AVCOL_RANGE_JPEG ||
+                                frameToRender->format == AV_PIX_FMT_YUVJ420P ? BB_FULL :
+                                frameToRender->colorspace == AVCOL_SPC_BT709 ? BB_709 : BB_601;
+                        yuv.queue(env, preview, srcW, srcH, range,
+                                      frameToRender->data, frameToRender->linesize);
+                        env->DeleteLocalRef(preview);
+                    }
+                }
                 if (env->ExceptionCheck()) {
                     env->ExceptionDescribe();
                     env->ExceptionClear();

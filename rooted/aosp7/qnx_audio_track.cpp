@@ -879,6 +879,11 @@ static jint as_setParameters(JNIEnv*, jclass, jstring) { return 0; }
 static jstring as_getParameters(JNIEnv* env, jclass, jstring) { return env->NewStringUTF(""); }
 static jboolean as_isStreamActive(JNIEnv*, jclass, jint, jint) { return JNI_FALSE; }
 static jint as_getDevicesForStream(JNIEnv*, jclass, jint) { return 2; } // DEVICE_OUT_SPEAKER
+// The QNX mixer handles headset routing. Only the default speaker is
+// exposed as an Android endpoint, matching getDevicesForStream above.
+static jint as_getDeviceConnectionState(JNIEnv*, jclass, jint device, jstring) {
+    return device == 2 ? 1 : 0;
+}
 static jint as_getAudioHwSyncForSession(JNIEnv*, jclass, jint) { return 0; }
 static void as_noop_void(JNIEnv*, jclass) {}
 
@@ -891,6 +896,7 @@ static const JNINativeMethod gAudioSystemMethods[] = {
     { "setParameters", "(Ljava/lang/String;)I", reinterpret_cast<void*>(&as_setParameters) },
     { "getParameters", "(Ljava/lang/String;)Ljava/lang/String;", reinterpret_cast<void*>(&as_getParameters) },
     { "isStreamActive", "(II)Z", reinterpret_cast<void*>(&as_isStreamActive) },
+    { "getDeviceConnectionState", "(ILjava/lang/String;)I", reinterpret_cast<void*>(&as_getDeviceConnectionState) },
     { "getDevicesForStream", "(I)I", reinterpret_cast<void*>(&as_getDevicesForStream) },
     { "getAudioHwSyncForSession", "(I)I", reinterpret_cast<void*>(&as_getAudioHwSyncForSession) },
     { "native_register_dynamic_policy_callback", "()V", reinterpret_cast<void*>(&as_noop_void) },

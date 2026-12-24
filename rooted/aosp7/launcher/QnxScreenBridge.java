@@ -11,6 +11,8 @@ public final class QnxScreenBridge {
 
     public static final int SCREEN_EVENT_NONE = 0;
     public static final int SCREEN_EVENT_CLOSE = 3;
+    public static final int SCREEN_EVENT_JOG = 5;
+    public static final int SCREEN_EVENT_GESTURE = 18;
     public static final int SCREEN_EVENT_POINTER = 6;
     public static final int SCREEN_EVENT_KEYBOARD = 7;
     public static final int SCREEN_EVENT_MTOUCH_TOUCH = 100;
@@ -60,6 +62,16 @@ public final class QnxScreenBridge {
 
     public boolean isGpuEnabled() {
         return getGpuCanvasWrapper() != 0;
+    }
+
+    static native int nativeHub(String id, String label, byte[] body, String uri);
+    static native void nativeEnableVideo();
+    private static native boolean nativeDrawVideo(long handle, Bitmap preview, int left,
+            int top, int right, int bottom, long paint);
+
+    boolean drawVideo(Bitmap preview, Rect dst, android.graphics.Paint paint) {
+        return nativeDrawVideo(handle, preview, dst.left, dst.top, dst.right, dst.bottom,
+                paint == null ? 0 : paint.getNativeInstance());
     }
 
     public int gpuSwap() {
@@ -179,10 +191,25 @@ public final class QnxScreenBridge {
         nativeSetVirtualKeyboardVisible(show);
     }
 
+    public static int openUrl(String url) {
+        return (url == null || url.isEmpty()) ? -1 : nativeOpenUrl(url);
+    }
+
+    public static int[] getDisplaySize() {
+        try {
+            int[] out = new int[2];
+            if (nativeGetDisplaySize(out) && out[0] > 0 && out[1] > 0) {
+                return out;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     public static void fastExit(int code) {
         nativeFastExit(code);
     }
 
+    private static native boolean nativeGetDisplaySize(int[] out2);
     private static native long nativeCreateWindow(int reqWidth, int reqHeight, String title);
     private static native int nativeGetWidth(long handle);
     private static native int nativeGetHeight(long handle);
@@ -196,5 +223,6 @@ public final class QnxScreenBridge {
     private static native int nativeGpuSwap(long handle);
     private static native void nativeDestroyWindow(long handle);
     private static native void nativeSetVirtualKeyboardVisible(boolean show);
+    private static native int nativeOpenUrl(String url);
     private static native void nativeFastExit(int code);
 }

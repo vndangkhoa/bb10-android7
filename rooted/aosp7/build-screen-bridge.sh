@@ -13,12 +13,13 @@ mkdir -p "$OBJ" "$LIB" "$STRIP"
 ln -sf libscreen.so.1 "$OUT/bb10-egl/libscreen.so"
 
 CXX="$REPO_ROOT/rooted/toolchain/qnx-armv7-clang++.sh"
-SRC="$REPO_ROOT/rooted/aosp7/qnx_screen_bridge.cpp"
+SRC="$REPO_ROOT/rooted/aosp7"
 AOSP="$REPO_ROOT/build/aosp7"
 SKIA="$AOSP/external/skia"
 COMPAT_INC="$REPO_ROOT/rooted/qnx_compat/include"
 COMPAT_HDR="$COMPAT_INC/qnx_aosp_compat.h"
 
+for unit in qnx_screen_bridge qnx_yuv; do
 "$CXX" -std=c++14 -fPIC -O3 -mfpu=neon -g -fno-rtti \
     -U__ANDROID__ -D__QNXNTO__=1 -DSK_RELEASE -DNDEBUG \
     -Wno-unused-parameter -Wno-inconsistent-missing-override \
@@ -36,16 +37,17 @@ COMPAT_HDR="$COMPAT_INC/qnx_aosp_compat.h"
     -I"$SKIA/include/utils" \
     -I"$AOSP/libnativehelper/include/nativehelper" \
     -I"$AOSP/system/core/include" \
-    -c "$SRC" -o "$OBJ/qnx_screen_bridge.o"
+    -c "$SRC/$unit.cpp" -o "$OBJ/$unit.o"
+done
 
 "$CXX" -shared \
-    "$OBJ/qnx_screen_bridge.o" \
+    "$OBJ/qnx_screen_bridge.o" "$OBJ/qnx_yuv.o" \
     -Wl,-soname,libbb10screen_bridge.so \
     -Wl,--enable-new-dtags \
     -Wl,-rpath,'$ORIGIN:/usr/lib:/system/lib' \
     "$OUT/bb10-egl/libEGL.so.1" "$OUT/bb10-egl/libGLESv2.so.1" \
     -L"$OUT/bb10-egl" -L"$LIB" \
-    -lhwui -lskia -lscreen -llog \
+    -lhwui -lskia -lscreen -lbps -llog \
     -o "$LIB/libbb10screen_bridge.so"
 
 "$REPO_ROOT/scripts/bbndk-run.sh" 'ntoarmv7-strip -s build/aosp7-out/lib/libbb10screen_bridge.so -o build/aosp7-out/stripped/libbb10screen_bridge.so'

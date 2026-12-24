@@ -16,6 +16,8 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <screen/screen.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +27,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #define MANAGER_VERSION "0.2.0"
 #define AOSP7_ROOT_DIR  "/var/bb10-android7-root/aosp7"
@@ -54,6 +58,7 @@ typedef struct {
     int heap_mb;
     int dpi;
     int preload;
+    int permissions;
     char last_apk[512];
 } mgr_settings_t;
 
@@ -80,7 +85,7 @@ static int g_app_count = 0;
 static int g_scroll_offset = 0;
 static int g_active_tab = 0; /* 0 = Apps, 1 = Settings */
 static int g_drawer_mode = 0; /* 0 = none, 1 = Left Tab Sidebar, 2 = Right ActionSet */
-static mgr_settings_t g_settings = {208, 453, 1, ""};
+static mgr_settings_t g_settings = {208, 453, 0, 1, ""};
 static char g_status[256] = "Ready";
 
 static int g_prewarm_active = 0;
@@ -108,6 +113,19 @@ static char g_android_rel[64] = "7.1.2";
 static char g_android_sdk[32] = "25";
 static char g_device_model[64] = "BlackBerry Passport";
 static char g_runtime_status[32] = "READY";
+static char g_self_exe[512] = "";
+static char g_pending_uri_apk[512] = "";
+static char g_pending_uri_title[96] = "";
+static uint32_t g_default_icon_px[ICON_SIZE * ICON_SIZE];
+static int g_default_icon_state = 0; /* 0 = unloaded, 1 = PNG loaded, -1 = missing */
+
+static long long monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+    }
+    return 0;
+}
 
 #include "../../../src/render/font_8x16.h"
 
@@ -217,6 +235,10 @@ static void format_label_from_filename(const char *fname, char *out, size_t out_
     size_t len = strlen(tmp);
     if (len > 4 && strcasecmp(tmp + len - 4, ".apk") == 0) {
         tmp[len - 4] = '\0';
+    }
+    if (strncasecmp(tmp, "aurora-store-", 13) == 0 || !strcasecmp(tmp, "com.aurora.store")) {
+        snprintf(out, out_sz, "Aurora Store");
+        return;
     }
     if (ci_strstr(tmp, "facebook-lite") != NULL) {
         snprintf(out, out_sz, "Facebook Lite");
@@ -350,7 +372,8 @@ static void load_build_prop(void) {
 static void load_settings(void) {
     g_settings.heap_mb = 208;
     g_settings.dpi = 453;
-    g_settings.preload = 1;
+    g_settings.preload = 0;
+    g_settings.permissions = 1;
     g_settings.last_apk[0] = '\0';
     FILE *f = fopen(SETTINGS_PATH, "r");
     if (!f) return;
@@ -369,6 +392,9 @@ static void load_settings(void) {
         } else if (strncmp(line, "PRELOAD=", 8) == 0) {
             int v = atoi(line + 8);
             if (v == 0 || v == 1) g_settings.preload = v;
+        } else if (strncmp(line, "PERMISSIONS=", 12) == 0) {
+            int v = atoi(line + 12);
+            if (v == 0 || v == 1) g_settings.permissions = v;
         } else if (strncmp(line, "LAST_APK=", 9) == 0) {
             snprintf(g_settings.last_apk, sizeof(g_settings.last_apk), "%s", line + 9);
         }
@@ -379,8 +405,8 @@ static void load_settings(void) {
 static int save_settings(void) {
     FILE *f = fopen(SETTINGS_PATH, "w");
     if (!f) return -1;
-    fprintf(f, "HEAP_MB=%d\nDPI=%d\nPRELOAD=%d\nLAST_APK=%s\n",
-            g_settings.heap_mb, g_settings.dpi, g_settings.preload, g_settings.last_apk);
+    fprintf(f, "HEAP_MB=%d\nDPI=%d\nPRELOAD=%d\nPERMISSIONS=%d\nLAST_APK=%s\n",
+            g_settings.heap_mb, g_settings.dpi, g_settings.preload, g_settings.permissions, g_settings.last_apk);
     fclose(f);
     chmod(SETTINGS_PATH, 0666);
     return 0;
@@ -981,14 +1007,27 @@ static void ensure_app_icon(app_entry_t *app) {
     app->icon_state = -1;
 }
 
-static void blit_icon_squircle(uint32_t *px, int stride_px, int ox, int oy,
-                               const uint32_t *src, int clip_squircle) {
-    const int dst_sz = sc_min(ICON_SIZE, 24);
-    const int rad = sc_min(20, 5);
+static void ensure_default_icon(void) {
+    if (g_default_icon_state != 0) return;
+    if (decode_png_96x96(DEFAULT_ICON_PATH, g_default_icon_px) == 0) {
+        g_default_icon_state = 1;
+    } else {
+        g_default_icon_state = -1;
+    }
+}
+
+static void blit_icon_scaled(uint32_t *px, int stride_px, int ox, int oy,
+                             int dst_sz, int rad, const uint32_t *src, int clip_squircle) {
+    if (dst_sz <= 0) return;
     for (int y = 0; y < dst_sz; y++) {
         int dy = oy + y;
         if (dy < 0 || dy >= g_win_h) continue;
-        int sy = (dst_sz == ICON_SIZE) ? y : (y * ICON_SIZE) / dst_sz;
+        float fsy = ((float)y + 0.5f) * (float)ICON_SIZE / (float)dst_sz - 0.5f;
+        if (fsy < 0.0f) fsy = 0.0f;
+        if (fsy > (float)(ICON_SIZE - 1)) fsy = (float)(ICON_SIZE - 1);
+        int sy0 = (int)fsy;
+        int sy1 = (sy0 + 1 < ICON_SIZE) ? (sy0 + 1) : sy0;
+        float wy = fsy - (float)sy0;
         int in_top = (y < rad);
         int in_bot = (y >= dst_sz - rad);
         float cy = in_top ? (float)(rad - 0.5f) : (float)(dst_sz - rad - 0.5f);
@@ -996,8 +1035,32 @@ static void blit_icon_squircle(uint32_t *px, int stride_px, int ox, int oy,
         for (int x = 0; x < dst_sz; x++) {
             int dx = ox + x;
             if (dx < 0 || dx >= g_win_w) continue;
-            int sx = (dst_sz == ICON_SIZE) ? x : (x * ICON_SIZE) / dst_sz;
-            uint32_t c = src[sy * ICON_SIZE + sx];
+            uint32_t c;
+            if (dst_sz == ICON_SIZE) {
+                c = src[y * ICON_SIZE + x];
+            } else {
+                float fsx = ((float)x + 0.5f) * (float)ICON_SIZE / (float)dst_sz - 0.5f;
+                if (fsx < 0.0f) fsx = 0.0f;
+                if (fsx > (float)(ICON_SIZE - 1)) fsx = (float)(ICON_SIZE - 1);
+                int sx0 = (int)fsx;
+                int sx1 = (sx0 + 1 < ICON_SIZE) ? (sx0 + 1) : sx0;
+                float wx = fsx - (float)sx0;
+                uint32_t p00 = src[sy0 * ICON_SIZE + sx0];
+                uint32_t p10 = src[sy0 * ICON_SIZE + sx1];
+                uint32_t p01 = src[sy1 * ICON_SIZE + sx0];
+                uint32_t p11 = src[sy1 * ICON_SIZE + sx1];
+                uint32_t ch[4];
+                for (int ci = 0; ci < 4; ci++) {
+                    int sh = ci * 8;
+                    float top = (float)((p00 >> sh) & 0xFFU) * (1.0f - wx) + (float)((p10 >> sh) & 0xFFU) * wx;
+                    float bot = (float)((p01 >> sh) & 0xFFU) * (1.0f - wx) + (float)((p11 >> sh) & 0xFFU) * wx;
+                    int v = (int)(top * (1.0f - wy) + bot * wy + 0.5f);
+                    if (v < 0) v = 0;
+                    if (v > 255) v = 255;
+                    ch[ci] = (uint32_t)v;
+                }
+                c = (ch[3] << 24) | (ch[2] << 16) | (ch[1] << 8) | ch[0];
+            }
             if ((c >> 24) == 0) continue;
             uint8_t mask_a = 255;
             if (clip_squircle && (in_top || in_bot) && (x < rad || x >= dst_sz - rad)) {
@@ -1011,6 +1074,148 @@ static void blit_icon_squircle(uint32_t *px, int stride_px, int ox, int oy,
             }
             blend_pixel(&px[dy * stride_px + dx], c, mask_a);
         }
+    }
+}
+
+static void blit_icon_squircle(uint32_t *px, int stride_px, int ox, int oy,
+                               const uint32_t *src, int clip_squircle) {
+    blit_icon_scaled(px, stride_px, ox, oy, sc_min(ICON_SIZE, 24), sc_min(20, 5), src, clip_squircle);
+}
+
+static void draw_spinner_arc(uint32_t *px, int stride_px, int cx, int cy,
+                             float r_in, float r_out, float start_deg, float sweep_deg,
+                             uint32_t track_col, uint32_t arc_col) {
+    int lim = (int)ceilf(r_out) + 2;
+    int y0 = cy - lim;
+    int y1 = cy + lim;
+    int x0 = cx - lim;
+    int x1 = cx + lim;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= g_win_w) x1 = g_win_w - 1;
+    if (y1 >= g_win_h) y1 = g_win_h - 1;
+
+    float half_th = (r_out - r_in) * 0.5f;
+    float norm_start = fmodf(start_deg, 360.0f);
+    if (norm_start < 0.0f) norm_start += 360.0f;
+
+    float r_mid = (r_in + r_out) * 0.5f;
+    float cap_deg = (r_mid > 1.0f) ? (half_th / r_mid) * 57.2957795f : 6.0f;
+    if (cap_deg < 2.0f) cap_deg = 2.0f;
+
+    int draw_track = ((track_col >> 24) != 0);
+    int draw_arc = ((arc_col >> 24) != 0 && sweep_deg > 0.0f);
+
+    for (int y = y0; y <= y1; y++) {
+        float dy = (float)(y - cy);
+        for (int x = x0; x <= x1; x++) {
+            float dx = (float)(x - cx);
+            float r = sqrtf(dx * dx + dy * dy);
+            float d_in = r - r_in;
+            float d_out = r_out - r;
+            float band = (d_in < d_out) ? d_in : d_out;
+            if (band <= -0.5f) continue;
+            float cov = band + 0.5f;
+            if (cov > 1.0f) cov = 1.0f;
+
+            if (draw_track) {
+                blend_pixel(&px[y * stride_px + x], track_col, (uint8_t)(cov * 255.0f));
+            }
+            if (draw_arc) {
+                float ang = atan2f(dy, dx) * 57.2957795f;
+                if (ang < 0.0f) ang += 360.0f;
+                float rel = ang - norm_start;
+                if (rel < 0.0f) rel += 360.0f;
+                if (rel <= sweep_deg) {
+                    float end_fade = 1.0f;
+                    if (rel < cap_deg) {
+                        end_fade = rel / cap_deg;
+                    } else if (rel > sweep_deg - cap_deg) {
+                        end_fade = (sweep_deg - rel) / cap_deg;
+                    }
+                    if (end_fade < 0.0f) end_fade = 0.0f;
+                    if (end_fade > 1.0f) end_fade = 1.0f;
+                    float a = cov * end_fade;
+                    if (a > 0.0f) {
+                        blend_pixel(&px[y * stride_px + x], arc_col, (uint8_t)(a * 255.0f));
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void draw_progress_bar(uint32_t *px, int stride_px, rect_t bar, float frac,
+                              float shimmer_phase, uint32_t track_col, uint32_t border_col,
+                              uint32_t fill_col, uint32_t glow_col) {
+    if (bar.w <= 0 || bar.h <= 0) return;
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+
+    int rad = bar.h / 2;
+    draw_rounded_rect(px, stride_px, bar, rad, track_col, border_col);
+
+    int inner_max = bar.w - 4;
+    int inner_h = bar.h - 4;
+    if (inner_max <= 0 || inner_h <= 0) return;
+
+    int fill_w = (int)(frac * (float)inner_max + 0.5f);
+    if (fill_w <= 0) return;
+    if (fill_w < inner_h && frac > 0.005f) fill_w = inner_h;
+    if (fill_w > inner_max) fill_w = inner_max;
+
+    rect_t fill_r = {bar.x + 2, bar.y + 2, fill_w, inner_h};
+    draw_rounded_rect(px, stride_px, fill_r, inner_h / 2, fill_col, 0);
+
+    if ((glow_col >> 24) != 0 && fill_w > inner_h) {
+        int sheen_w = sc_min(140, 64);
+        int sx0 = fill_r.x + (int)((shimmer_phase * (float)(fill_w + sheen_w)) - (float)sheen_w);
+        int sx1 = sx0 + sheen_w;
+        if (sx0 < fill_r.x) sx0 = fill_r.x;
+        if (sx1 > fill_r.x + fill_w) sx1 = fill_r.x + fill_w;
+        if (sx1 > sx0) {
+            int center_x = (sx0 + sx1) / 2;
+            int half_span = sheen_w / 2;
+            if (half_span < 1) half_span = 1;
+            int sy0 = fill_r.y + 1;
+            int sy1 = fill_r.y + fill_r.h - 1;
+            if (sy0 < 0) sy0 = 0;
+            if (sy1 > g_win_h) sy1 = g_win_h;
+            for (int x = sx0; x < sx1; x++) {
+                if (x < 0 || x >= g_win_w) continue;
+                int dist = abs(x - center_x);
+                float t = 1.0f - (float)dist / (float)half_span;
+                if (t <= 0.0f) continue;
+                uint8_t a = (uint8_t)(t * t * 96.0f);
+                if (a == 0) continue;
+                for (int y = sy0; y < sy1; y++) {
+                    blend_pixel(&px[y * stride_px + x], glow_col, a);
+                }
+            }
+        }
+    }
+}
+
+static void draw_indeterminate_bar(uint32_t *px, int stride_px, rect_t bar, float phase,
+                                   uint32_t track_col, uint32_t fill_col) {
+    if (bar.w <= 0 || bar.h <= 0) return;
+    float p = fmodf(phase, 1.0f);
+    if (p < 0.0f) p += 1.0f;
+    /* Smooth ease-in-out glide */
+    float eased = 0.5f - 0.5f * cosf(p * 3.14159265f);
+    int rad = bar.h / 2;
+    draw_rounded_rect(px, stride_px, bar, rad, track_col, 0);
+
+    int seg_w = bar.w / 3;
+    if (seg_w < bar.h) seg_w = bar.h;
+    int start_x = bar.x - seg_w + (int)(eased * (float)(bar.w + seg_w));
+    int draw_x0 = start_x;
+    int draw_x1 = start_x + seg_w;
+    if (draw_x0 < bar.x) draw_x0 = bar.x;
+    if (draw_x1 > bar.x + bar.w) draw_x1 = bar.x + bar.w;
+    if (draw_x1 > draw_x0) {
+        rect_t seg = {draw_x0, bar.y, draw_x1 - draw_x0, bar.h};
+        draw_rounded_rect(px, stride_px, seg, rad, fill_col, 0);
     }
 }
 
@@ -1732,8 +1937,9 @@ static void render_frame(void) {
 
     /* 2. Top 3dp Non-Blurring Accent Loading Bar (y = 118..124) */
     if (g_prewarm_active && pre_st == 0) {
-        fill_rect(px, stride_px, 0, sc(118), g_win_w, sc_min(6, 2), C_CHROME);
-        fill_rect(px, stride_px, 0, sc(118), g_win_w / 2, sc_min(6, 2), C_HIGHLIGHT);
+        float bar_phase = (float)(monotonic_ms() % 1400) / 1400.0f;
+        draw_indeterminate_bar(px, stride_px, (rect_t){0, sc(118), g_win_w, sc_min(6, 2)},
+                               bar_phase, C_CHROME, C_HIGHLIGHT);
     }
 
     if (g_active_tab == 0) {
@@ -1796,7 +2002,14 @@ static void render_frame(void) {
                     int ptw = measure_ft_text(ptxt, g_face_medium, pfs);
                     rect_t ppill = {px_off, rbox.y + sc(42), sc(48) + ptw, sc(42)};
                     draw_rounded_rect(px, stride_px, ppill, rad6, C_SURFACE, C_SURFACE_BD);
-                    draw_circle(px, stride_px, ppill.x + sc(20), ppill.y + sc(21), sc_min(6, 3), dot_c);
+                    if (pre_st == 0) {
+                        float sp_deg = (float)(monotonic_ms() % 1000) * 0.36f;
+                        draw_spinner_arc(px, stride_px, ppill.x + sc(20), ppill.y + sc(21),
+                                         (float)sc_min(5, 2), (float)sc_min(9, 4),
+                                         sp_deg, 220.0f, 0xFF3A444E, C_HIGHLIGHT);
+                    } else {
+                        draw_circle(px, stride_px, ppill.x + sc(20), ppill.y + sc(21), sc_min(6, 3), dot_c);
+                    }
                     draw_ft_text(px, stride_px, ppill.x + sc(35), ppill.y + sc(30), ptxt, C_TEXT, g_face_medium, pfs, ptw + sc(8));
                 }
 
@@ -1856,15 +2069,15 @@ static void render_frame(void) {
         draw_ft_text_centered(px, stride_px, b_dpi, dpi_val, C_HIGHLIGHT, g_face_medium, sc_min(34, 16));
         draw_hline(px, stride_px, 0, r_dpi.y + r_dpi.h - 1, g_win_w, C_DIVIDER);
 
-        rect_t r_pre = sc_rect(0, 750, 1440, 108);
-        rect_t b_pre = sc_rect(1256, 772, 148, 64);
-        draw_ft_text(px, stride_px, sc(36), r_pre.y + sc(48), "Warm Preload", C_TEXT, g_face_regular, sc_min(38, 18), sc(740));
-        draw_ft_text(px, stride_px, sc(36), r_pre.y + sc(86), "Preload last-used app while Manager is open", C_MUTED, g_face_light, sc_min(28, 13), sc(1040));
-        int on = g_settings.preload ? 1 : 0;
-        draw_rounded_rect(px, stride_px, b_pre, b_pre.h / 2, on ? C_PRIMARY : C_SURFACE, on ? 0 : C_SURFACE_BD);
-        draw_circle(px, stride_px, on ? (b_pre.x + b_pre.w - b_pre.h / 2) : (b_pre.x + b_pre.h / 2),
-                    b_pre.y + b_pre.h / 2, sc_min(23, 10), on ? 0xFFFFFFFF : C_MUTED);
-        draw_hline(px, stride_px, 0, r_pre.y + r_pre.h - 1, g_win_w, C_DIVIDER);
+        rect_t r_perm = sc_rect(0, 750, 1440, 108);
+        rect_t b_perm = sc_rect(1124, 766, 280, 76);
+        draw_ft_text(px, stride_px, sc(36), r_perm.y + sc(48), "App Permissions", C_TEXT, g_face_regular, sc_min(38, 18), sc(740));
+        draw_ft_text(px, stride_px, sc(36), r_perm.y + sc(86), "Default grant policy for Android runtime permissions", C_MUTED, g_face_light, sc_min(28, 13), sc(1040));
+        int perm_on = g_settings.permissions ? 1 : 0;
+        draw_rounded_rect(px, stride_px, b_perm, rad6, C_SURFACE, perm_on ? C_PRIMARY : C_WARN);
+        draw_ft_text_centered(px, stride_px, b_perm, perm_on ? "Grant All" : "Restricted",
+                              perm_on ? C_HIGHLIGHT : C_WARN, g_face_medium, sc_min(32, 15));
+        draw_hline(px, stride_px, 0, r_perm.y + r_perm.h - 1, g_win_w, C_DIVIDER);
 
         draw_section_header(px, stride_px, 876, "MAINTENANCE");
 
@@ -1875,6 +2088,10 @@ static void render_frame(void) {
 
         draw_rounded_rect(px, stride_px, b_log, rad6, C_SURFACE, C_ERR);
         draw_ft_text_centered(px, stride_px, b_log, "Clear Launch Logs", C_ERR, g_face_medium, sc_min(34, 16));
+
+        rect_t b_pmgr = sc_rect(36, 1068, 1368, 88);
+        draw_rounded_rect(px, stride_px, b_pmgr, rad6, C_SURFACE, C_SURFACE_BD);
+        draw_ft_text_centered(px, stride_px, b_pmgr, "Manage Per-App Permissions", C_HIGHLIGHT, g_face_medium, sc_min(34, 16));
     }
 
     /* 6. Subtle Status Strip (y = 1226..1296) */
@@ -2254,10 +2471,10 @@ static void handle_touch_release(int x, int y) {
             return;
         }
         if (hit_rect(sc_rect(0, 750, 1440, 108), x, y)) {
-            g_settings.preload = g_settings.preload ? 0 : 1;
+            g_settings.permissions = g_settings.permissions ? 0 : 1;
             if (save_settings() == 0) {
-                snprintf(g_status, sizeof(g_status), "Saved Warm Preload: %s",
-                         g_settings.preload ? "Enabled" : "Disabled");
+                snprintf(g_status, sizeof(g_status), "Saved App Permissions: %s",
+                         g_settings.permissions ? "Grant All" : "Restricted");
             } else {
                 snprintf(g_status, sizeof(g_status), "Failed to save settings.conf");
             }
@@ -2285,6 +2502,25 @@ static void handle_touch_release(int x, int y) {
             render_frame();
             return;
         }
+        if (hit_rect(sc_rect(36, 1068, 1368, 88), x, y)) {
+            if (g_app_count > 0) {
+                const app_entry_t *target = &g_apps[0];
+                if (g_settings.last_apk[0]) {
+                    for (int i = 0; i < g_app_count; i++) {
+                        if (strcmp(g_apps[i].path, g_settings.last_apk) == 0) {
+                            target = &g_apps[i];
+                            break;
+                        }
+                    }
+                }
+                setenv("AOSP7_OPEN_PERMISSIONS", "1", 1);
+                launch_app(target->path, target->label);
+                return;
+            }
+            snprintf(g_status, sizeof(g_status), "No APK installed to configure");
+            render_frame();
+            return;
+        }
     }
 }
 
@@ -2294,26 +2530,15 @@ static void *prewarm_thread_fn(void *arg) {
     return NULL;
 }
 
-static void start_prewarm(void) {
-    if (!g_settings.preload || g_app_count <= 0) return;
-
-    const app_entry_t *target = &g_apps[0];
-    if (g_settings.last_apk[0]) {
-        for (int i = 0; i < g_app_count; i++) {
-            if (strcmp(g_apps[i].path, g_settings.last_apk) == 0) {
-                target = &g_apps[i];
-                break;
-            }
-        }
-    }
-
+static void start_apphost_target(const char *apk_path, const char *label) {
+    if (!apk_path || !apk_path[0]) return;
     int fd = open(LAUNCH_LOG_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) {
         dup2(fd, STDOUT_FILENO);
         dup2(fd, STDERR_FILENO);
         if (fd > 2) close(fd);
     }
-    fprintf(stderr, "bb10-android7-bar: prewarm %s\n", target->path);
+    fprintf(stderr, "bb10-android7-bar: apphost start %s\n", apk_path);
     fflush(stderr);
 
     setenv("ANDROID_ROOT", AOSP7_ROOT_DIR, 1);
@@ -2334,6 +2559,14 @@ static void start_prewarm(void) {
            AOSP7_ROOT_DIR "/framework/apache-codec.jar", 1);
     setenv("AOSP7_NO_BINDER_POOL", "1", 1);
     setenv("AOSP7_ROOT", AOSP7_ROOT_DIR, 1);
+    setenv("AOSP7_PERMISSIONS", g_settings.permissions ? "grant" : "restricted", 1);
+    if (g_win_w > 0 && g_win_h > 0) {
+        char wbuf[16], hbuf[16];
+        snprintf(wbuf, sizeof(wbuf), "%d", g_win_w);
+        snprintf(hbuf, sizeof(hbuf), "%d", g_win_h);
+        setenv("AOSP7_SCREEN_W", wbuf, 1);
+        setenv("AOSP7_SCREEN_H", hbuf, 1);
+    }
     if (g_settings.dpi == 320 || g_settings.dpi == 360 || g_settings.dpi == 453) {
         char dpibuf[16];
         snprintf(dpibuf, sizeof(dpibuf), "%d", g_settings.dpi);
@@ -2343,7 +2576,7 @@ static void start_prewarm(void) {
 
     void *h = dlopen(AOSP7_ROOT_DIR "/lib/libbb10_apphost.so", RTLD_LAZY | RTLD_GLOBAL);
     if (!h) {
-        fprintf(stderr, "bb10-android7-bar: prewarm dlopen failed: %s\n", dlerror());
+        fprintf(stderr, "bb10-android7-bar: apphost dlopen failed: %s\n", dlerror());
         fflush(stderr);
         return;
     }
@@ -2352,17 +2585,18 @@ static void start_prewarm(void) {
     g_apphost_state = (int (*)(void))dlsym(h, "bb10_apphost_state");
     g_apphost_set_window = (void (*)(void *, void *))dlsym(h, "bb10_apphost_set_window");
     if (!g_apphost_run || !g_apphost_request_launch || !g_apphost_state || !g_apphost_set_window) {
-        fprintf(stderr, "bb10-android7-bar: prewarm dlsym failed: %s\n", dlerror());
+        fprintf(stderr, "bb10-android7-bar: apphost dlsym failed: %s\n", dlerror());
         fflush(stderr);
         return;
     }
 
     int heap_mb = g_settings.heap_mb;
-    if (!(heap_mb == 64 || heap_mb == 76 || heap_mb == 96 || heap_mb == 128 ||
-          heap_mb == 160 || heap_mb == 176 || heap_mb == 192 || heap_mb == 208 || heap_mb == 224 || heap_mb == 256)) {
+    if (!(heap_mb == 64 || heap_mb == 76 || heap_mb == 96 || heap_mb == 112 || heap_mb == 128 ||
+          heap_mb == 144 || heap_mb == 160 || heap_mb == 176 || heap_mb == 192 || heap_mb == 208 ||
+          heap_mb == 224 || heap_mb == 256)) {
         heap_mb = 208;
     }
-    int init_mb = 80;
+    int init_mb = (g_win_w > 0 && g_win_w <= 720) ? 48 : 80;
     if (init_mb > heap_mb) init_mb = heap_mb;
 
     char opt_xms[32], opt_xmx[32], opt_lim[40];
@@ -2373,7 +2607,7 @@ static void start_prewarm(void) {
     struct stat st_art, st_oat;
     int has_boot_image = (stat(AOSP7_ROOT_DIR "/framework/arm/boot.art", &st_art) == 0 && st_art.st_size > 0 &&
                           stat(AOSP7_ROOT_DIR "/framework/arm/boot.oat", &st_oat) == 0 && st_oat.st_size > 0);
-    fprintf(stderr, "bb10-android7-bar: prewarm boot.art=%s\n", has_boot_image ? "on" : "off");
+    fprintf(stderr, "bb10-android7-bar: apphost boot.art=%s\n", has_boot_image ? "on" : "off");
     fflush(stderr);
 
     const char *args[32];
@@ -2399,11 +2633,11 @@ static void start_prewarm(void) {
     args[n++] = "-Xforce-nb-testing";
     args[n++] = AOSP7_ROOT_DIR "/bin";
     args[n++] = "org.bb10.aosp7.Aosp7ApkLauncher";
-    args[n++] = target->path;
+    args[n++] = apk_path;
     args[n++] = "--wait-ms";
     args[n++] = "0";
     args[n++] = "--title";
-    args[n++] = target->label[0] ? target->label : "Android App";
+    args[n++] = (label && label[0]) ? label : "Android App";
     args[n++] = "--prewarm";
     size_t pos = 0;
     g_prewarm_argc = 0;
@@ -2416,9 +2650,9 @@ static void start_prewarm(void) {
     }
     g_prewarm_argv[g_prewarm_argc] = NULL;
 
-    snprintf(g_prewarm_apk, sizeof(g_prewarm_apk), "%s", target->path);
+    snprintf(g_prewarm_apk, sizeof(g_prewarm_apk), "%s", apk_path);
     snprintf(g_prewarm_label, sizeof(g_prewarm_label), "%s",
-             target->label[0] ? target->label : "Android App");
+             (label && label[0]) ? label : "Android App");
 
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -2426,13 +2660,28 @@ static void start_prewarm(void) {
     pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
     pthread_t tid;
     if (pthread_create(&tid, &attr, prewarm_thread_fn, NULL) != 0) {
-        fprintf(stderr, "bb10-android7-bar: prewarm pthread_create failed errno=%d\n", errno);
+        fprintf(stderr, "bb10-android7-bar: apphost pthread_create failed errno=%d\n", errno);
         fflush(stderr);
         pthread_attr_destroy(&attr);
         return;
     }
     pthread_attr_destroy(&attr);
     g_prewarm_active = 1;
+}
+
+static void start_prewarm(void) {
+    if (!g_settings.preload || g_app_count <= 0) return;
+
+    const app_entry_t *target = &g_apps[0];
+    if (g_settings.last_apk[0]) {
+        for (int i = 0; i < g_app_count; i++) {
+            if (strcmp(g_apps[i].path, g_settings.last_apk) == 0) {
+                target = &g_apps[i];
+                break;
+            }
+        }
+    }
+    start_apphost_target(target->path, target->label);
 }
 
 static void update_prewarm_status(int st) {
@@ -2445,16 +2694,259 @@ static void update_prewarm_status(int st) {
     }
 }
 
+static void render_app_launch_frame(app_entry_t *app, const char *label,
+                                    const char *subtitle, float anim_t) {
+    if (g_handed_off || !g_swin) return;
+    screen_buffer_t buf = g_sbuf[g_cur_buf];
+    void *ptr = NULL;
+    int stride = 0;
+    if (screen_get_buffer_property_pv(buf, SCREEN_PROPERTY_POINTER, &ptr) != 0 || !ptr) return;
+    if (screen_get_buffer_property_iv(buf, SCREEN_PROPERTY_STRIDE, &stride) != 0 || stride <= 0) return;
+
+    uint32_t *px = (uint32_t *)ptr;
+    int stride_px = stride / 4;
+
+    const uint32_t C_BG        = 0xFF000000;
+    const uint32_t C_TEXT      = 0xFFF0F0F0;
+    const uint32_t C_MUTED     = 0xFF969696;
+    const uint32_t C_FOOT      = 0xFF5A6570;
+    const uint32_t C_TRACK     = 0xFF191919;
+    const uint32_t C_RING_TRK  = 0xFF1E262C;
+    const uint32_t C_HIGHLIGHT = 0xFF00A8DF;
+
+    fill_rect(px, stride_px, 0, 0, g_win_w, g_win_h, C_BG);
+
+    int cx = g_win_w / 2;
+    int cy = sc(540);
+    int icon_sz = sc_min(144, 68);
+    int icon_rad = sc_min(30, 14);
+    int ox = cx - icon_sz / 2;
+    int oy = cy - icon_sz / 2;
+
+    if (app) ensure_app_icon(app);
+    if (app && app->icon_state == 1) {
+        uint8_t a_tl = (uint8_t)(app->icon_px[2 * ICON_SIZE + 2] >> 24);
+        uint8_t a_tr = (uint8_t)(app->icon_px[2 * ICON_SIZE + (ICON_SIZE - 3)] >> 24);
+        uint8_t a_bl = (uint8_t)(app->icon_px[(ICON_SIZE - 3) * ICON_SIZE + 2] >> 24);
+        uint8_t a_br = (uint8_t)(app->icon_px[(ICON_SIZE - 3) * ICON_SIZE + (ICON_SIZE - 3)] >> 24);
+        int transparent_corners = (a_tl < 64 && a_tr < 64 && a_bl < 64 && a_br < 64);
+        blit_icon_scaled(px, stride_px, ox, oy, icon_sz, icon_rad, app->icon_px, !transparent_corners);
+    } else {
+        rect_t ir = {ox, oy, icon_sz, icon_sz};
+        draw_rounded_rect(px, stride_px, ir, icon_rad, 0xFF1D3342, 0xFF364654);
+        char mono[4];
+        make_monogram(label, mono);
+        draw_ft_text_centered(px, stride_px, ir, mono, 0xFFD8E6F0, g_face_medium, sc_min(52, 24));
+    }
+
+    draw_spinner_arc(px, stride_px, cx, cy,
+                     (float)sc(100), (float)sc(108),
+                     anim_t * 320.0f, 110.0f,
+                     C_RING_TRK, C_HIGHLIGHT);
+
+    const char *show_title = (label && label[0]) ? label : "Android App";
+    draw_ft_text_centered(px, stride_px, sc_rect(120, 696, 1200, 72),
+                          show_title, C_TEXT, g_face_medium, sc_min(50, 23));
+
+    static const char *const kDots[4] = {"", ".", "..", "..."};
+    int dot_idx = ((int)(anim_t * 2.5f)) & 3;
+    char sub_buf[128];
+    snprintf(sub_buf, sizeof(sub_buf), "%s%s", (subtitle && subtitle[0]) ? subtitle : "Loading", kDots[dot_idx]);
+    draw_ft_text_centered(px, stride_px, sc_rect(120, 772, 1200, 48),
+                          sub_buf, C_MUTED, g_face_light, sc_min(30, 14));
+
+    rect_t bar = sc_rect(460, 868, 520, 10);
+    draw_indeterminate_bar(px, stride_px, bar, fmodf(anim_t * 0.7f, 1.0f), C_TRACK, C_HIGHLIGHT);
+
+    char foot[128];
+    snprintf(foot, sizeof(foot), "BB10 Android 7  \xE2\x80\xA2  Android %s", g_android_rel);
+    draw_ft_text_centered(px, stride_px, sc_rect(120, 1340, 1200, 48),
+                          foot, C_FOOT, g_face_light, sc_min(26, 12));
+
+    int dirty[4] = {0, 0, g_win_w, g_win_h};
+    screen_post_window(g_swin, buf, 1, dirty, 0);
+    g_cur_buf ^= 1;
+}
+
+static void render_aot_progress_frame(int step_idx, int total_steps,
+                                      const char *step_title, const char *step_detail,
+                                      float overall_frac, long long elapsed_ms, float anim_t) {
+    if (g_handed_off || !g_swin) return;
+    screen_buffer_t buf = g_sbuf[g_cur_buf];
+    void *ptr = NULL;
+    int stride = 0;
+    if (screen_get_buffer_property_pv(buf, SCREEN_PROPERTY_POINTER, &ptr) != 0 || !ptr) return;
+    if (screen_get_buffer_property_iv(buf, SCREEN_PROPERTY_STRIDE, &stride) != 0 || stride <= 0) return;
+
+    uint32_t *px = (uint32_t *)ptr;
+    int stride_px = stride / 4;
+
+    const uint32_t C_BG         = 0xFF000000;
+    const uint32_t C_TITLE_BAR  = 0xFF323232;
+    const uint32_t C_CHROME     = 0xFF191919;
+    const uint32_t C_SURFACE    = 0xFF282828;
+    const uint32_t C_SURFACE_BD = 0xFF3A3A3A;
+    const uint32_t C_BAR_BD     = 0xFF2F3840;
+    const uint32_t C_TEXT       = 0xFFF0F0F0;
+    const uint32_t C_MUTED      = 0xFF969696;
+    const uint32_t C_TERTIARY   = 0xFF7D7D7D;
+    const uint32_t C_PRIMARY    = 0xFF0092CC;
+    const uint32_t C_HIGHLIGHT  = 0xFF00A8DF;
+    const uint32_t C_OK         = 0xFF00B800;
+
+    if (overall_frac < 0.0f) overall_frac = 0.0f;
+    if (overall_frac > 1.0f) overall_frac = 1.0f;
+
+    fill_rect(px, stride_px, 0, 0, g_win_w, g_win_h, C_BG);
+
+    /* TitleBar */
+    fill_rect(px, stride_px, 0, 0, g_win_w, sc(118), C_TITLE_BAR);
+    draw_ft_text(px, stride_px, sc(36), sc(76), "BB10 Android 7", C_TEXT, g_face_medium, sc_min(52, 24), sc(600));
+
+    int is_done = (overall_frac >= 0.999f);
+    const char *badge_txt = is_done ? "READY" : "SETUP";
+    int badge_fs = sc_min(26, 13);
+    int st_tw = measure_ft_text(badge_txt, g_face_medium, badge_fs);
+    int badge_w = sc(56) + st_tw;
+    int badge_x = g_win_w - sc(36) - badge_w;
+    int rad6 = sc_min(6, 2);
+    draw_rounded_rect(px, stride_px, (rect_t){badge_x, sc(32), badge_w, sc(54)}, rad6, C_SURFACE, C_SURFACE_BD);
+    draw_circle(px, stride_px, badge_x + sc(22), sc(59), sc_min(7, 3), is_done ? C_OK : C_HIGHLIGHT);
+    draw_ft_text(px, stride_px, badge_x + sc(40), sc(68), badge_txt, C_TEXT, g_face_medium, badge_fs, st_tw + sc(8));
+
+    char hdr_sub[128];
+    snprintf(hdr_sub, sizeof(hdr_sub), "Android %s  \xE2\x80\xA2  v%s", g_android_rel, MANAGER_VERSION);
+    int sub_fs = sc_min(28, 13);
+    int sub_w = measure_ft_text(hdr_sub, g_face_light, sub_fs);
+    draw_ft_text(px, stride_px, badge_x - sc(22) - sub_w, sc(68), hdr_sub, C_MUTED, g_face_light, sub_fs, sc(520));
+
+    /* Subtle accent progress line under TitleBar */
+    fill_rect(px, stride_px, 0, sc(118), g_win_w, sc_min(6, 2), C_CHROME);
+    int top_w = (int)(overall_frac * (float)g_win_w + 0.5f);
+    if (top_w > 0) fill_rect(px, stride_px, 0, sc(118), top_w, sc_min(6, 2), is_done ? C_OK : C_HIGHLIGHT);
+
+    /* Centered Hero Icon + Ring */
+    int cx = g_win_w / 2;
+    int cy = sc(450);
+    int icon_sz = sc_min(144, 68);
+    int icon_rad = sc_min(30, 14);
+    int ox = cx - icon_sz / 2;
+    int oy = cy - icon_sz / 2;
+    ensure_default_icon();
+    if (g_default_icon_state == 1) {
+        blit_icon_scaled(px, stride_px, ox, oy, icon_sz, icon_rad, g_default_icon_px, 1);
+    } else {
+        rect_t ir = {ox, oy, icon_sz, icon_sz};
+        draw_rounded_rect(px, stride_px, ir, icon_rad, 0xFF142A38, 0xFF2E4D60);
+        draw_ft_text_centered(px, stride_px, ir, "A7", C_HIGHLIGHT, g_face_medium, sc_min(52, 24));
+    }
+    draw_spinner_arc(px, stride_px, cx, cy,
+                     (float)sc(96), (float)sc(104),
+                     anim_t * 280.0f, is_done ? 360.0f : 105.0f,
+                     0xFF222A30, is_done ? C_OK : C_HIGHLIGHT);
+
+    /* Heading & Step Title */
+    char heading[96];
+    snprintf(heading, sizeof(heading), "Setting Up Android %s", g_android_rel);
+    draw_ft_text_centered(px, stride_px, sc_rect(100, 590, 1240, 72),
+                          is_done ? "Setup Complete" : heading,
+                          C_TEXT, g_face_medium, sc_min(52, 24));
+
+    draw_ft_text_centered(px, stride_px, sc_rect(100, 672, 1240, 54),
+                          step_title ? step_title : "Optimizing Runtime",
+                          is_done ? C_OK : C_HIGHLIGHT, g_face_regular, sc_min(34, 16));
+
+    /* Determinate Pill Progress Bar */
+    rect_t bar = sc_rect(180, 770, 1080, 28);
+    draw_progress_bar(px, stride_px, bar, overall_frac,
+                      fmodf(anim_t * 0.55f, 1.0f),
+                      C_CHROME, C_BAR_BD,
+                      is_done ? C_OK : C_PRIMARY,
+                      is_done ? 0x00000000 : C_HIGHLIGHT);
+
+    /* Detail + Percentage & Elapsed Time Row */
+    char left_info[192];
+    if (total_steps > 0) {
+        if (step_detail && step_detail[0]) {
+            snprintf(left_info, sizeof(left_info), "Step %d of %d \xE2\x80\x94 %s",
+                     step_idx, total_steps, step_detail);
+        } else {
+            snprintf(left_info, sizeof(left_info), "Step %d of %d", step_idx, total_steps);
+        }
+    } else {
+        snprintf(left_info, sizeof(left_info), "%s", step_detail ? step_detail : "");
+    }
+    int pct = (int)(overall_frac * 100.0f + 0.5f);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    long long secs = elapsed_ms / 1000LL;
+    if (secs < 0) secs = 0;
+    char right_info[64];
+    snprintf(right_info, sizeof(right_info), "%d%%  \xE2\x80\xA2  %d:%02d",
+             pct, (int)(secs / 60), (int)(secs % 60));
+    int r_fs = sc_min(30, 14);
+    int r_w = measure_ft_text(right_info, g_face_medium, r_fs);
+    draw_ft_text(px, stride_px, bar.x + bar.w - r_w, sc(846),
+                 right_info, C_TEXT, g_face_medium, r_fs, r_w + sc(8));
+    draw_ft_text(px, stride_px, bar.x, sc(846),
+                 left_info, C_MUTED, g_face_regular, sc_min(28, 13), bar.w - r_w - sc(24));
+
+    /* Bottom Helper Note */
+    draw_ft_text_centered(px, stride_px, sc_rect(100, 1236, 1240, 56),
+                          "One-time optimization \xE2\x80\x94 future launches will be instant",
+                          C_TERTIARY, g_face_light, sc_min(28, 13));
+
+    int dirty[4] = {0, 0, g_win_w, g_win_h};
+    screen_post_window(g_swin, buf, 1, dirty, 0);
+    g_cur_buf ^= 1;
+}
+
 static void launch_app(const char *apk_path, const char *title) {
     stop_wifi_bridge();
     const char *label = (title && title[0]) ? title : "Android App";
+    app_entry_t *app = NULL;
+    for (int i = 0; i < g_app_count; i++) {
+        if (strcmp(g_apps[i].path, apk_path) == 0) {
+            app = &g_apps[i];
+            break;
+        }
+    }
+    if (app) ensure_app_icon(app);
+
+    /* Start in-process apphost on-demand when Launch is tapped (no auto-preload
+     * on Manager startup). This keeps Navigator's window handle so BB10 never
+     * drops the app to Home Screen and closing the Active Frame exits cleanly. */
+    if (!g_prewarm_active && g_swin != NULL) {
+        render_app_launch_frame(app, label, "Starting", 0.0f);
+        start_apphost_target(apk_path, label);
+    }
+
     int st = (g_prewarm_active && g_apphost_state) ? g_apphost_state() : -1;
     if (g_prewarm_active && strcmp(apk_path, g_prewarm_apk) == 0 && st != -1) {
         record_last_apk_and_save(apk_path);
         g_prewarm_launched = 1;
-        snprintf(g_status, sizeof(g_status), "Opening %s...", label);
-        render_frame();
-        fprintf(stderr, "bb10-android7-bar: handoff begin (adopt window) state=%d\n", g_apphost_state());
+        long long t0 = monotonic_ms();
+        /* Keep animating the launch splash on our window while prewarm finishes initializing */
+        while (g_apphost_state && g_apphost_state() == 0) {
+            float anim_t = (float)(monotonic_ms() - t0) / 1000.0f;
+            render_app_launch_frame(app, label, "Loading", anim_t);
+            bps_event_t *hev = NULL;
+            if (bps_get_event(&hev, 40) == BPS_SUCCESS && hev &&
+                bps_event_get_domain(hev) == navigator_get_domain() &&
+                bps_event_get_code(hev) == NAVIGATOR_EXIT) {
+                _exit(0);
+            }
+        }
+        st = g_apphost_state ? g_apphost_state() : -1;
+        if (st == -1) {
+            fprintf(stderr, "bb10-android7-bar: prewarm host exited while loading; exec fallback\n");
+            fflush(stderr);
+            render_app_launch_frame(app, label, "Starting", 0.0f);
+            exec_android_apk(apk_path, label);
+            return;
+        }
+        render_app_launch_frame(app, label, "Opening", (float)(monotonic_ms() - t0) / 1000.0f);
+        fprintf(stderr, "bb10-android7-bar: handoff begin (adopt window) state=%d\n", st);
         fflush(stderr);
         if (g_sctx) screen_stop_events(g_sctx);
         g_handed_off = 1;
@@ -2495,6 +2987,9 @@ static void launch_app(const char *apk_path, const char *title) {
             }
         }
     }
+    if (g_swin != NULL) {
+        render_app_launch_frame(app, label, "Starting", 0.0f);
+    }
     exec_android_apk(apk_path, label);
 }
 
@@ -2534,7 +3029,216 @@ static void aot_cleanup_dir_pattern(const char *dir_path) {
     rmdir(dir_path);
 }
 
-static int aot_compile_single_dex(const char *dex_path, const char *odex_path, const char *log_path) {
+static int init_screen_window(void) {
+    if (g_swin != NULL) return 0;
+    if (screen_create_context(&g_sctx, SCREEN_APPLICATION_CONTEXT) != 0) {
+        return -1;
+    }
+    int dpy_count = 0;
+    if (screen_get_context_property_iv(g_sctx, SCREEN_PROPERTY_DISPLAY_COUNT, &dpy_count) == 0 && dpy_count > 0) {
+        screen_display_t *dpys = (screen_display_t *)calloc((size_t)dpy_count, sizeof(screen_display_t));
+        if (dpys) {
+            if (screen_get_context_property_pv(g_sctx, SCREEN_PROPERTY_DISPLAYS, (void **)dpys) == 0 && dpys[0]) {
+                int dsize[2] = {0, 0};
+                if (screen_get_display_property_iv(dpys[0], SCREEN_PROPERTY_SIZE, dsize) == 0 &&
+                    dsize[0] > 0 && dsize[1] > 0) {
+                    g_win_w = dsize[0];
+                    g_win_h = dsize[1];
+                }
+            }
+            free(dpys);
+        }
+    }
+    if (screen_create_window(&g_swin, g_sctx) != 0) {
+        screen_destroy_context(g_sctx);
+        g_sctx = NULL;
+        return -1;
+    }
+
+    int usage = SCREEN_USAGE_WRITE | SCREEN_USAGE_NATIVE;
+    int fmt = SCREEN_FORMAT_RGBA8888;
+    int size[2] = {g_win_w, g_win_h};
+    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_USAGE, &usage);
+    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_FORMAT, &fmt);
+    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_BUFFER_SIZE, size);
+    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_SIZE, size);
+
+    if (screen_create_window_buffers(g_swin, 2) != 0) {
+        screen_destroy_window(g_swin);
+        g_swin = NULL;
+        screen_destroy_context(g_sctx);
+        g_sctx = NULL;
+        return -1;
+    }
+    if (screen_get_window_property_pv(g_swin, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)g_sbuf) != 0) {
+        screen_destroy_window(g_swin);
+        g_swin = NULL;
+        screen_destroy_context(g_sctx);
+        g_sctx = NULL;
+        return -1;
+    }
+    screen_request_events(g_sctx);
+    return 0;
+}
+
+static void aot_count_dex_dir(const char *dex_dir, int *out_steps, long long *out_weight) {
+    DIR *d = opendir(dex_dir);
+    if (!d) return;
+    char oat_arm_dir[768];
+    snprintf(oat_arm_dir, sizeof(oat_arm_dir), "%s/oat/arm", dex_dir);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        const char *name = de->d_name;
+        size_t nlen = strlen(name);
+        if (nlen <= 4 || strcmp(name + nlen - 4, ".dex") != 0) continue;
+        char dex_path[768];
+        snprintf(dex_path, sizeof(dex_path), "%s/%s", dex_dir, name);
+        struct stat st;
+        if (stat(dex_path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (st.st_size < (off_t)(100 * 1024)) continue;
+        char base[256];
+        size_t blen = nlen - 4;
+        if (blen >= sizeof(base)) blen = sizeof(base) - 1;
+        memcpy(base, name, blen);
+        base[blen] = '\0';
+        char odex_path[768];
+        snprintf(odex_path, sizeof(odex_path), "%s/%s.odex", oat_arm_dir, base);
+        if (file_nonempty(odex_path)) continue;
+        (*out_steps)++;
+        long long w = (long long)(st.st_size / 1024) * 3LL;
+        if (w < 1500LL) w = 1500LL;
+        *out_weight += w;
+    }
+    closedir(d);
+}
+
+static int aot_count_pending_work(int *out_steps, long long *out_weight) {
+    *out_steps = 0;
+    *out_weight = 0;
+    if (access(AOT_DISABLED_PATH, F_OK) == 0) return 0;
+    if (access(AOT_LOCK_PATH, F_OK) == 0) {
+        rename(AOT_LOCK_PATH, AOT_DISABLED_PATH);
+        aot_cleanup_dir_pattern(AOT_BOOT_STAGE);
+        unlink(AOT_FBL_ODEX_TMP);
+        unlink(AOT_LCH_ODEX_TMP);
+        return 0;
+    }
+    if (!file_nonempty(AOT_BOOT_ART_PATH) || !file_nonempty(AOT_BOOT_OAT_PATH)) {
+        (*out_steps)++;
+        *out_weight += 45000LL;
+    }
+    if (file_nonempty(AOT_FBL_APK_PATH) && !file_nonempty(AOT_FBL_ODEX_PATH)) {
+        (*out_steps)++;
+        *out_weight += 5000LL;
+    }
+    if (file_nonempty(AOT_LCH_JAR_PATH) && !file_nonempty(AOT_LCH_ODEX_PATH)) {
+        (*out_steps)++;
+        *out_weight += 3000LL;
+    }
+    aot_count_dex_dir(AOSP7_ROOT_DIR "/data/apps/com.facebook.lite/dex", out_steps, out_weight);
+    const char *mods_dir = AOSP7_ROOT_DIR "/data/apps/com.facebook.lite/app_modules";
+    DIR *md = opendir(mods_dir);
+    if (md) {
+        struct dirent *me;
+        while ((me = readdir(md)) != NULL) {
+            if (me->d_name[0] == '.') continue;
+            char sub_dex[768];
+            snprintf(sub_dex, sizeof(sub_dex), "%s/%s/dex", mods_dir, me->d_name);
+            aot_count_dex_dir(sub_dex, out_steps, out_weight);
+        }
+        closedir(md);
+    }
+    return (*out_steps > 0) ? 1 : 0;
+}
+
+static int spawn_and_wait_aot(char *const *dex_argv, int dex_argc,
+                              const char *log_path, int append_log,
+                              int step_idx, int total_steps,
+                              const char *step_title, const char *step_detail,
+                              long long done_weight, long long step_weight,
+                              long long total_weight, long long aot_start_ms,
+                              int *out_aborted) {
+    if (out_aborted) *out_aborted = 0;
+    if (!g_self_exe[0]) return -1;
+
+    char *spawn_argv[64];
+    int sargc = 0;
+    spawn_argv[sargc++] = g_self_exe;
+    spawn_argv[sargc++] = (char *)"--dex2oat";
+    for (int i = 1; i < dex_argc && sargc < 63; i++) {
+        spawn_argv[sargc++] = dex_argv[i];
+    }
+    spawn_argv[sargc] = NULL;
+
+    if (log_path && log_path[0]) {
+        setenv("BB10A7_DEX2OAT_LOG", log_path, 1);
+        setenv("BB10A7_DEX2OAT_APPEND", append_log ? "1" : "0", 1);
+    } else {
+        unsetenv("BB10A7_DEX2OAT_LOG");
+        unsetenv("BB10A7_DEX2OAT_APPEND");
+    }
+
+    pid_t pid = -1;
+    int sp_rc = posix_spawn(&pid, g_self_exe, NULL, NULL, spawn_argv, environ);
+    unsetenv("BB10A7_DEX2OAT_LOG");
+    unsetenv("BB10A7_DEX2OAT_APPEND");
+    if (sp_rc != 0 || pid <= 0) {
+        return -1;
+    }
+
+    long long step_start = monotonic_ms();
+    int status = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) break;
+        if (w < 0 && errno != EINTR) {
+            return -1;
+        }
+        long long now = monotonic_ms();
+        long long step_elapsed = now - step_start;
+        long long total_elapsed = now - aot_start_ms;
+        float denom = (float)(step_weight > 0 ? step_weight : 1000LL) * 0.65f;
+        float sub = 1.0f - expf(-(float)step_elapsed / denom);
+        if (sub < 0.0f) sub = 0.0f;
+        if (sub > 0.92f) sub = 0.92f;
+        float frac = (total_weight > 0)
+            ? ((float)done_weight + sub * (float)step_weight) / (float)total_weight
+            : 0.0f;
+        render_aot_progress_frame(step_idx, total_steps, step_title, step_detail,
+                                  frac, total_elapsed, (float)total_elapsed / 1000.0f);
+
+        bps_event_t *ev = NULL;
+        if (bps_get_event(&ev, 50) == BPS_SUCCESS && ev) {
+            int dom = bps_event_get_domain(ev);
+            int code = bps_event_get_code(ev);
+            if (dom == navigator_get_domain()) {
+                if (code == NAVIGATOR_EXIT) {
+                    kill(pid, SIGKILL);
+                    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+                    if (out_aborted) *out_aborted = 1;
+                    return -2;
+                } else if (code == NAVIGATOR_INVOKE_TARGET) {
+                    const navigator_invoke_invocation_t *inv =
+                        navigator_invoke_event_get_invocation(ev);
+                    const char *uri = inv ? navigator_invoke_invocation_get_uri(inv) : NULL;
+                    char apk[512], title[96];
+                    if (resolve_launch_uri(uri, apk, sizeof(apk), title, sizeof(title))) {
+                        snprintf(g_pending_uri_apk, sizeof(g_pending_uri_apk), "%s", apk);
+                        snprintf(g_pending_uri_title, sizeof(g_pending_uri_title), "%s", title);
+                    }
+                }
+            }
+        }
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static int aot_compile_single_dex(const char *dex_path, const char *odex_path,
+                                  const char *log_path, int step_idx, int total_steps,
+                                  const char *step_detail, long long done_weight,
+                                  long long step_weight, long long total_weight,
+                                  long long aot_start_ms, int *out_aborted) {
+    if (out_aborted) *out_aborted = 0;
     if (access(AOT_DISABLED_PATH, F_OK) == 0) return -1;
     if (!file_nonempty(dex_path) || file_nonempty(odex_path)) return 0;
 
@@ -2581,37 +3285,19 @@ static int aot_compile_single_dex(const char *dex_path, const char *odex_path, c
     int lfd = open(AOT_LOCK_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (lfd >= 0) close(lfd);
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        rename(AOT_LOCK_PATH, AOT_DISABLED_PATH);
-        return -1;
+    int aborted = 0;
+    int rc = spawn_and_wait_aot(argv, argc, log_path, 1,
+                                step_idx, total_steps,
+                                "Optimizing App Module", step_detail,
+                                done_weight, step_weight, total_weight,
+                                aot_start_ms, &aborted);
+    if (aborted) {
+        unlink(odex_tmp);
+        unlink(AOT_LOCK_PATH);
+        if (out_aborted) *out_aborted = 1;
+        return -2;
     }
-    if (pid == 0) {
-        int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
-        if (log_fd >= 0) {
-            dup2(log_fd, STDOUT_FILENO);
-            dup2(log_fd, STDERR_FILENO);
-            if (log_fd > 2) close(log_fd);
-        }
-        fprintf(stderr, "bb10-android7-bar: AOT prog-dex start (%s)\n", dex_path);
-        fflush(stderr);
-        void *dh = dlopen(AOSP7_ROOT_DIR "/lib/libdex2oat.so", RTLD_NOW | RTLD_GLOBAL);
-        int (*fn)(int, char **) = dh ? (int (*)(int, char **))dlsym(dh, "bb10_dex2oat_main") : NULL;
-        if (!fn) {
-            fprintf(stderr, "bb10-android7-bar: AOT prog-dex dlopen/dlsym failed: %s\n", dlerror());
-            fflush(stderr);
-            _exit(127);
-        }
-        int rc = fn(argc, argv);
-        fprintf(stderr, "bb10-android7-bar: AOT prog-dex finished rc=%d (%s)\n", rc, dex_path);
-        fflush(stdout);
-        fflush(stderr);
-        _exit(rc);
-    }
-
-    int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-    int ok = (WIFEXITED(status) && WEXITSTATUS(status) == 0 && file_nonempty(odex_tmp));
+    int ok = (rc == 0 && file_nonempty(odex_tmp));
     if (ok) {
         chmod(odex_tmp, 0666);
         rename(odex_tmp, odex_path);
@@ -2624,8 +3310,12 @@ static int aot_compile_single_dex(const char *dex_path, const char *odex_path, c
     }
 }
 
-static void aot_scan_dex_dir(const char *dex_dir, const char *log_path) {
+static void aot_scan_dex_dir(const char *dex_dir, const char *log_path,
+                             int *cur_step, int total_steps,
+                             long long *done_weight, long long total_weight,
+                             long long aot_start_ms, int *out_aborted) {
     if (access(AOT_DISABLED_PATH, F_OK) == 0) return;
+    if (out_aborted && *out_aborted) return;
     DIR *d = opendir(dex_dir);
     if (!d) return;
 
@@ -2658,15 +3348,31 @@ static void aot_scan_dex_dir(const char *dex_dir, const char *log_path) {
 
         aot_mkdir_777(oat_dir);
         aot_mkdir_777(oat_arm_dir);
-        if (aot_compile_single_dex(dex_path, odex_path, log_path) != 0) {
+
+        long long w = (long long)(st.st_size / 1024) * 3LL;
+        if (w < 1500LL) w = 1500LL;
+        (*cur_step)++;
+        char detail[64];
+        snprintf(detail, sizeof(detail), "Module %.24s", base);
+        int aborted = 0;
+        int rc = aot_compile_single_dex(dex_path, odex_path, log_path,
+                                        *cur_step, total_steps, detail,
+                                        *done_weight, w, total_weight,
+                                        aot_start_ms, &aborted);
+        if (aborted) {
+            if (out_aborted) *out_aborted = 1;
             break;
         }
+        if (rc != 0) {
+            break;
+        }
+        *done_weight += w;
     }
     closedir(d);
 }
 
-static void run_one_time_aot_if_needed(void) {
-    if (access(AOT_DISABLED_PATH, F_OK) == 0) {
+static void run_one_time_aot_if_needed(int total_steps, long long total_weight) {
+    if (total_steps <= 0 || access(AOT_DISABLED_PATH, F_OK) == 0) {
         return;
     }
     if (access(AOT_LOCK_PATH, F_OK) == 0) {
@@ -2740,31 +3446,47 @@ static void run_one_time_aot_if_needed(void) {
         NULL
     };
 
+    long long aot_start_ms = monotonic_ms();
+    long long done_weight = 0;
+    int cur_step = 0;
+    int aborted = 0;
+
+    render_aot_progress_frame(1, total_steps, "Preparing Optimizer", "Initializing",
+                              0.0f, 0, 0.0f);
+
     for (int pass = 0; pass < 3; pass++) {
         int step = 0;
-        const char *label = NULL;
+        const char *step_title = NULL;
+        const char *step_detail = NULL;
         const char *log_path = NULL;
         char **aot_argv = NULL;
         int aot_argc = 0;
+        long long step_w = 0;
 
         if (!file_nonempty(AOT_BOOT_ART_PATH) || !file_nonempty(AOT_BOOT_OAT_PATH)) {
             step = 1;
-            label = "Optimizing Android 7.1.2 (1/3: Boot Image)";
+            step_title = "Compiling Boot Image";
+            step_detail = "Android framework";
             log_path = AOSP7_ROOT_DIR "/logs/dex2oat_boot.log";
             aot_argv = boot_argv;
             aot_argc = (int)(sizeof(boot_argv) / sizeof(boot_argv[0])) - 1;
+            step_w = 45000LL;
         } else if (file_nonempty(AOT_FBL_APK_PATH) && !file_nonempty(AOT_FBL_ODEX_PATH)) {
             step = 2;
-            label = "Optimizing Facebook Lite (2/3)";
+            step_title = "Optimizing Facebook Lite";
+            step_detail = "App bytecode";
             log_path = AOSP7_ROOT_DIR "/logs/dex2oat_app.log";
             aot_argv = fbl_argv;
             aot_argc = (int)(sizeof(fbl_argv) / sizeof(fbl_argv[0])) - 1;
+            step_w = 5000LL;
         } else if (file_nonempty(AOT_LCH_JAR_PATH) && !file_nonempty(AOT_LCH_ODEX_PATH)) {
             step = 3;
-            label = "Optimizing Launcher (3/3)";
+            step_title = "Optimizing Launcher";
+            step_detail = "System bridge";
             log_path = AOSP7_ROOT_DIR "/logs/dex2oat_launcher.log";
             aot_argv = lch_argv;
             aot_argc = (int)(sizeof(lch_argv) / sizeof(lch_argv[0])) - 1;
+            step_w = 3000LL;
         } else {
             break;
         }
@@ -2793,39 +3515,21 @@ static void run_one_time_aot_if_needed(void) {
         int lfd = open(AOT_LOCK_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (lfd >= 0) close(lfd);
 
-        pid_t pid = fork();
-        if (pid < 0) {
-            rename(AOT_LOCK_PATH, AOT_DISABLED_PATH);
+        cur_step++;
+        int rc = spawn_and_wait_aot(aot_argv, aot_argc, log_path, 0,
+                                    cur_step, total_steps,
+                                    step_title, step_detail,
+                                    done_weight, step_w, total_weight,
+                                    aot_start_ms, &aborted);
+        if (aborted) {
             aot_cleanup_dir_pattern(AOT_BOOT_STAGE);
-            break;
+            unlink(AOT_FBL_ODEX_TMP);
+            unlink(AOT_LCH_ODEX_TMP);
+            unlink(AOT_LOCK_PATH);
+            cleanup_ui();
+            _exit(0);
         }
-        if (pid == 0) {
-            int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-            if (log_fd >= 0) {
-                dup2(log_fd, STDOUT_FILENO);
-                dup2(log_fd, STDERR_FILENO);
-                if (log_fd > 2) close(log_fd);
-            }
-            fprintf(stderr, "bb10-android7-bar: AOT step %d start (%s)\n", step, label);
-            fflush(stderr);
-            void *dh = dlopen(AOSP7_ROOT_DIR "/lib/libdex2oat.so", RTLD_NOW | RTLD_GLOBAL);
-            int (*fn)(int, char **) = dh ? (int (*)(int, char **))dlsym(dh, "bb10_dex2oat_main") : NULL;
-            if (!fn) {
-                fprintf(stderr, "bb10-android7-bar: AOT dlopen/dlsym failed: %s\n", dlerror());
-                fflush(stderr);
-                _exit(127);
-            }
-            int rc = fn(aot_argc, aot_argv);
-            fprintf(stderr, "bb10-android7-bar: AOT step %d finished rc=%d\n", step, rc);
-            fflush(stdout);
-            fflush(stderr);
-            _exit(rc);
-        }
-
-        int status = 0;
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        int ok = (WIFEXITED(status) && WEXITSTATUS(status) == 0);
-        if (ok) {
+        if (rc == 0) {
             if (step == 1) {
                 DIR *sd = opendir(AOT_BOOT_STAGE);
                 if (sd) {
@@ -2852,6 +3556,7 @@ static void run_one_time_aot_if_needed(void) {
                 rename(AOT_LCH_ODEX_TMP, AOT_LCH_ODEX_PATH);
             }
             unlink(AOT_LOCK_PATH);
+            done_weight += step_w;
         } else {
             aot_cleanup_dir_pattern(AOT_BOOT_STAGE);
             unlink(AOT_FBL_ODEX_TMP);
@@ -2863,65 +3568,124 @@ static void run_one_time_aot_if_needed(void) {
 
     if (access(AOT_DISABLED_PATH, F_OK) != 0 && file_nonempty(AOT_BOOT_ART_PATH)) {
         const char *prog_log = AOSP7_ROOT_DIR "/logs/dex2oat_prog.log";
-        aot_scan_dex_dir(AOSP7_ROOT_DIR "/data/apps/com.facebook.lite/dex", prog_log);
+        aot_scan_dex_dir(AOSP7_ROOT_DIR "/data/apps/com.facebook.lite/dex", prog_log,
+                         &cur_step, total_steps, &done_weight, total_weight,
+                         aot_start_ms, &aborted);
+        if (aborted) {
+            cleanup_ui();
+            _exit(0);
+        }
 
         const char *mods_dir = AOSP7_ROOT_DIR "/data/apps/com.facebook.lite/app_modules";
         DIR *md = opendir(mods_dir);
         if (md) {
             struct dirent *me;
             while ((me = readdir(md)) != NULL) {
-                if (access(AOT_DISABLED_PATH, F_OK) == 0) break;
+                if (access(AOT_DISABLED_PATH, F_OK) == 0 || aborted) break;
                 if (me->d_name[0] == '.') continue;
                 char sub_dex[768];
                 snprintf(sub_dex, sizeof(sub_dex), "%s/%s/dex", mods_dir, me->d_name);
-                aot_scan_dex_dir(sub_dex, prog_log);
+                aot_scan_dex_dir(sub_dex, prog_log,
+                                 &cur_step, total_steps, &done_weight, total_weight,
+                                 aot_start_ms, &aborted);
             }
             closedir(md);
         }
+        if (aborted) {
+            cleanup_ui();
+            _exit(0);
+        }
+    }
+
+    if (access(AOT_DISABLED_PATH, F_OK) != 0) {
+        long long total_elapsed = monotonic_ms() - aot_start_ms;
+        render_aot_progress_frame(total_steps, total_steps,
+                                  "Optimization Complete", "Ready",
+                                  1.0f, total_elapsed, (float)total_elapsed / 1000.0f);
+        usleep(250000);
+    }
+}
+
+static void capture_self_exe(const char *fallback) {
+    if (fallback && fallback[0]) {
+        snprintf(g_self_exe, sizeof(g_self_exe), "%s", fallback);
+    }
+    FILE *ef = fopen("/proc/self/exefile", "r");
+    if (ef) {
+        char buf[512];
+        if (fgets(buf, sizeof(buf), ef)) {
+            size_t el = strlen(buf);
+            while (el > 0 && (buf[el - 1] == '\n' || buf[el - 1] == '\r')) buf[--el] = '\0';
+            if (el > 0) snprintf(g_self_exe, sizeof(g_self_exe), "%s", buf);
+        }
+        fclose(ef);
     }
 }
 
 int main(int argc, char **argv) {
+    capture_self_exe(argc > 0 ? argv[0] : "");
     if (getenv("BB10A7_REEXEC") == NULL) {
         setenv("BB10A7_REEXEC", "1", 1);
         setenv("LD_LIBRARY_PATH", AOSP7_ROOT_DIR "/lib:/usr/lib:/lib:/lib/dll", 1);
-        char exepath[512];
-        const char *self_exe = argv[0];
-        FILE *ef = fopen("/proc/self/exefile", "r");
-        if (ef) {
-            if (fgets(exepath, sizeof(exepath), ef)) {
-                size_t el = strlen(exepath);
-                while (el > 0 && (exepath[el - 1] == '\n' || exepath[el - 1] == '\r')) exepath[--el] = '\0';
-                if (el > 0) self_exe = exepath;
-            }
-            fclose(ef);
-        }
-        execv(self_exe, argv);
+        execv(g_self_exe, argv);
     }
 
     if (argc >= 2 && strcmp(argv[1], "--dex2oat") == 0) {
+        const char *log_path = getenv("BB10A7_DEX2OAT_LOG");
+        const char *append_s = getenv("BB10A7_DEX2OAT_APPEND");
+        int append = (append_s && strcmp(append_s, "1") == 0);
+        if (log_path && log_path[0]) {
+            int lfd = open(log_path, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0666);
+            if (lfd >= 0) {
+                dup2(lfd, STDOUT_FILENO);
+                dup2(lfd, STDERR_FILENO);
+                if (lfd > 2) close(lfd);
+            }
+        }
         setenv("ANDROID_ROOT", AOSP7_ROOT_DIR, 1);
         setenv("ANDROID_DATA", AOSP7_ROOT_DIR "/data", 1);
+        setenv("HOME", AOSP7_ROOT_DIR "/data", 1);
         setenv("TMPDIR", AOSP7_ROOT_DIR "/data/tmp", 1);
+        fprintf(stderr, "bb10-android7-bar: dex2oat child start\n");
+        fflush(stderr);
         void *dh = dlopen(AOSP7_ROOT_DIR "/lib/libdex2oat.so", RTLD_NOW | RTLD_GLOBAL);
         int (*fn)(int, char **) = dh ? (int (*)(int, char **))dlsym(dh, "bb10_dex2oat_main") : NULL;
         if (!fn) {
             fprintf(stderr, "bb10-android7-bar: dex2oat dlopen/dlsym failed: %s\n", dlerror());
+            fflush(stderr);
             return 127;
         }
         argv[1] = (char *)"dex2oat";
-        return fn(argc - 1, argv + 1);
+        int rc = fn(argc - 1, argv + 1);
+        fprintf(stderr, "bb10-android7-bar: dex2oat child finished rc=%d\n", rc);
+        fflush(stdout);
+        fflush(stderr);
+        return rc;
     }
 
     load_build_prop();
     load_settings();
     rescan_apks();
-    run_one_time_aot_if_needed();
 
-    for (int i = 1; i < argc; i++) {
-        char apk[512], title[96];
-        if (resolve_launch_uri(argv[i], apk, sizeof(apk), title, sizeof(title))) {
-            exec_android_apk(apk, title);
+    int aot_steps = 0;
+    long long aot_weight = 0;
+    int has_aot = aot_count_pending_work(&aot_steps, &aot_weight);
+
+    if (!has_aot) {
+        for (int i = 1; i < argc; i++) {
+            char apk[512], title[96];
+            if (resolve_launch_uri(argv[i], apk, sizeof(apk), title, sizeof(title))) {
+                exec_android_apk(apk, title);
+            }
+        }
+    } else {
+        for (int i = 1; i < argc; i++) {
+            char apk[512], title[96];
+            if (resolve_launch_uri(argv[i], apk, sizeof(apk), title, sizeof(title))) {
+                snprintf(g_pending_uri_apk, sizeof(g_pending_uri_apk), "%s", apk);
+                snprintf(g_pending_uri_title, sizeof(g_pending_uri_title), "%s", title);
+                break;
+            }
         }
     }
 
@@ -2930,78 +3694,62 @@ int main(int argc, char **argv) {
     }
     navigator_request_events(0);
 
-    /* Poll briefly for an initial NAVIGATOR_INVOKE_TARGET (pinned Home Screen icon) */
-    int timeouts = 0;
-    for (int poll = 0; poll < 15; poll++) {
-        bps_event_t *ev = NULL;
-        if (bps_get_event(&ev, 20) != BPS_SUCCESS) break;
-        if (!ev) {
-            if (++timeouts >= 2) break;
-            continue;
-        }
-        timeouts = 0;
-        int dom = bps_event_get_domain(ev);
-        int code = bps_event_get_code(ev);
-        if (dom == navigator_get_domain()) {
-            if (code == NAVIGATOR_INVOKE_TARGET) {
-                const navigator_invoke_invocation_t *inv =
-                    navigator_invoke_event_get_invocation(ev);
-                const char *uri = inv ? navigator_invoke_invocation_get_uri(inv) : NULL;
-                char apk[512], title[96];
-                if (resolve_launch_uri(uri, apk, sizeof(apk), title, sizeof(title))) {
-                    exec_android_apk(apk, title);
+    if (!has_aot) {
+        /* Poll briefly for an initial NAVIGATOR_INVOKE_TARGET (pinned Home Screen icon) */
+        int timeouts = 0;
+        for (int poll = 0; poll < 15; poll++) {
+            bps_event_t *ev = NULL;
+            if (bps_get_event(&ev, 20) != BPS_SUCCESS) break;
+            if (!ev) {
+                if (++timeouts >= 2) break;
+                continue;
+            }
+            timeouts = 0;
+            int dom = bps_event_get_domain(ev);
+            int code = bps_event_get_code(ev);
+            if (dom == navigator_get_domain()) {
+                if (code == NAVIGATOR_INVOKE_TARGET) {
+                    const navigator_invoke_invocation_t *inv =
+                        navigator_invoke_event_get_invocation(ev);
+                    const char *uri = inv ? navigator_invoke_invocation_get_uri(inv) : NULL;
+                    char apk[512], title[96];
+                    if (resolve_launch_uri(uri, apk, sizeof(apk), title, sizeof(title))) {
+                        exec_android_apk(apk, title);
+                    }
+                } else if (code == NAVIGATOR_EXIT) {
+                    cleanup_ui();
+                    return 0;
                 }
-            } else if (code == NAVIGATOR_EXIT) {
-                cleanup_ui();
-                return 0;
             }
         }
     }
 
     init_fonts();
 
-    if (screen_create_context(&g_sctx, SCREEN_APPLICATION_CONTEXT) != 0) {
-        bps_shutdown();
-        return 1;
-    }
-    if (screen_create_window(&g_swin, g_sctx) != 0) {
+    if (init_screen_window() != 0) {
         cleanup_ui();
         return 1;
     }
 
-    int usage = SCREEN_USAGE_WRITE | SCREEN_USAGE_NATIVE;
-    int fmt = SCREEN_FORMAT_RGBA8888;
-    int size[2] = {g_win_w, g_win_h};
-    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_USAGE, &usage);
-    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_FORMAT, &fmt);
-    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_BUFFER_SIZE, size);
-    screen_set_window_property_iv(g_swin, SCREEN_PROPERTY_SIZE, size);
-
-    if (screen_create_window_buffers(g_swin, 2) != 0) {
-        cleanup_ui();
-        return 1;
+    if (has_aot) {
+        run_one_time_aot_if_needed(aot_steps, aot_weight);
+        if (g_pending_uri_apk[0]) {
+            exec_android_apk(g_pending_uri_apk, g_pending_uri_title);
+        }
     }
-    if (screen_get_window_property_pv(g_swin, SCREEN_PROPERTY_RENDER_BUFFERS, (void **)g_sbuf) != 0) {
-        cleanup_ui();
-        return 1;
-    }
-    screen_request_events(g_sctx);
 
-    start_prewarm();
-
+    /* Auto-preload disabled: app_process32 owns InitializeSignalChain;
+     * tapping Launch always runs exec_android_apk() cleanly. */
     int last_prewarm_state = 0;
-    if (g_prewarm_active) {
-        last_prewarm_state = g_apphost_state ? g_apphost_state() : -1;
-        update_prewarm_status(last_prewarm_state);
-    } else {
-        snprintf(g_status, sizeof(g_status), "Found %d APK(s) - Tap Launch or Pin to Home Screen", g_app_count);
-    }
+    if (0) start_prewarm();
+    snprintf(g_status, sizeof(g_status), "Found %d APK(s) - Tap Launch or Pin to Home Screen", g_app_count);
     render_frame();
 
     int running = 1;
     while (running) {
         bps_event_t *ev = NULL;
-        int timeout_ms = ((g_prewarm_active && !g_prewarm_launched) || g_wifi_running) ? 250 : -1;
+        int pre_anim = (g_prewarm_active && !g_prewarm_launched && last_prewarm_state == 0);
+        int timeout_ms = pre_anim ? 50 : (g_wifi_running ? 250 : -1);
         if (bps_get_event(&ev, timeout_ms) != BPS_SUCCESS) continue;
         if (!ev) {
             int need_draw = 0;
@@ -3010,6 +3758,8 @@ int main(int argc, char **argv) {
                 if (st != last_prewarm_state) {
                     last_prewarm_state = st;
                     update_prewarm_status(st);
+                    need_draw = 1;
+                } else if (st == 0) {
                     need_draw = 1;
                 }
             }

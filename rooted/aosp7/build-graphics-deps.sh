@@ -295,3 +295,12 @@ PY
 
 echo "=== Building graphics & font/text libs with ninja -j12 ==="
 ninja -j12 -f "$NINJA_FILE"
+
+echo "=== Stripping graphics & font/text libs into $OUT/stripped ==="
+mkdir -p "$OUT/stripped"
+"$REPO_ROOT/scripts/bbndk-run.sh" '
+set -e
+for lib in libpng.so libjpeg.so libft2.so libharfbuzz_ng.so libminikin.so libskia.so; do
+    ntoarmv7-strip -s "build/aosp7-out/lib/$lib" -o "build/aosp7-out/stripped/$lib"
+done
+'

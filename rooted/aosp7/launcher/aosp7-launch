@@ -22,13 +22,14 @@ export AOSP7_NO_BINDER_POOL=1
 HEAP_MB=176
 DPI=""
 AOT_ENABLED=0
+PERMISSIONS_MODE="grant"
 SETTINGS_CONF="$ROOT/data/settings.conf"
 if [ -f "$SETTINGS_CONF" ]; then
     while IFS='=' read -r k v; do
         case "$k" in
             HEAP_MB)
                 case "$v" in
-                    64|76|96|128|160|176|192|256) HEAP_MB="$v" ;;
+                    64|76|96|128|160|176|192|208|256) HEAP_MB="$v" ;;
                 esac
                 ;;
             DPI)
@@ -41,9 +42,16 @@ if [ -f "$SETTINGS_CONF" ]; then
                     0|1) AOT_ENABLED="$v" ;;
                 esac
                 ;;
+            PERMISSIONS)
+                case "$v" in
+                    0) PERMISSIONS_MODE="restricted" ;;
+                    1) PERMISSIONS_MODE="grant" ;;
+                esac
+                ;;
         esac
     done < "$SETTINGS_CONF"
 fi
+export AOSP7_PERMISSIONS="$PERMISSIONS_MODE"
 if [ -n "$DPI" ]; then
     export AOSP7_DPI="$DPI"
 fi
@@ -129,7 +137,7 @@ if [ "$AOT_ENABLED" = "1" ] && [ "${AOSP7_SKIP_AOT:-0}" != "1" ] && [ -f "$ROOT/
         echo "aosp7-launch: background AOT job started pid=$! log=$AOT_LOG" >&2
     fi
 fi
-unset AOSP7_DEX2OAT_ARGS
+unset AOSP7_DEX2OAT_ARGS 2>/dev/null || true
 
 if [ "$AOT_ENABLED" = "1" ] && [ -f "$AOT_DIR/.aot_ok" ] && [ -f "$AOT_DIR/boot.art" ]; then
     echo "aosp7-launch: exec app_process32 init=${INIT_MB}m heap=${HEAP_MB}m dpi=${DPI:-default} aot=on apk=$1" >&2

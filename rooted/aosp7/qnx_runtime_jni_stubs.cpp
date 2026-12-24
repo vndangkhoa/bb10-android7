@@ -9,6 +9,8 @@
 #include <nativehelper/JNIHelp.h>
 #include <utils/RefBase.h>
 #include "SkMatrix.h"
+#include "SkBitmap.h"
+#include "hwui/Canvas.h"
 
 // Deferred JNI registration stubs for remaining M5 / M6 subsystems (camera, audio, sensors, GL1, GPU HWUI layers).
 int register_android_graphics_BitmapRegionDecoder(JNIEnv*) { return 0; }
@@ -16,8 +18,66 @@ int register_android_graphics_Camera(JNIEnv*) { return 0; }
 int register_android_graphics_Movie(JNIEnv*) { return 0; }
 int register_android_graphics_YuvImage(JNIEnv*) { return 0; }
 
-int register_com_google_android_gles_jni_EGLImpl(JNIEnv*) { return 0; }
-int register_com_google_android_gles_jni_GLImpl(JNIEnv*) { return 0; }
+// AOSP EGL stack is not ported to QNX. Register zero-return EGLImpl natives so
+// apps probing EGL (e.g. Aurora device fingerprint) fail cleanly with no
+// display/configs instead of dying on an unresolved _nativeClassInit.
+// shortcut: no real EGL1 contexts, upgrade when a public EGL1 consumer needs them.
+static jboolean gles_stub_bool(JNIEnv*, jobject, ...) { return JNI_FALSE; }
+static jlong gles_stub_long(JNIEnv*, jobject, ...) { return 0; }
+static jint gles_stub_int(JNIEnv*, jclass, ...) { return 0; }
+static jstring gles_stub_string(JNIEnv*, jobject, ...) { return nullptr; }
+static void gles_stub_void(JNIEnv*, jobject, ...) {}
+static void gles_stub_classinit(JNIEnv*, jclass) {}
+#define GLES_STUB_DISPLAY "Ljavax/microedition/khronos/egl/EGLDisplay;"
+#define GLES_STUB_CONTEXT "Ljavax/microedition/khronos/egl/EGLContext;"
+#define GLES_STUB_CONFIG "Ljavax/microedition/khronos/egl/EGLConfig;"
+#define GLES_STUB_SURFACE "Ljavax/microedition/khronos/egl/EGLSurface;"
+#define GLES_STUB_OBJECT "Ljava/lang/Object;"
+#define GLES_STUB_STRING "Ljava/lang/String;"
+static const JNINativeMethod gEGLImplStubMethods[] = {
+    {"_nativeClassInit", "()V", (void*)gles_stub_classinit},
+    {"eglWaitGL", "()Z", (void*)gles_stub_bool},
+    {"eglInitialize", "(" GLES_STUB_DISPLAY "[I)Z", (void*)gles_stub_bool},
+    {"eglQueryContext", "(" GLES_STUB_DISPLAY GLES_STUB_CONTEXT "I[I)Z", (void*)gles_stub_bool},
+    {"eglQuerySurface", "(" GLES_STUB_DISPLAY GLES_STUB_SURFACE "I[I)Z", (void*)gles_stub_bool},
+    {"eglReleaseThread", "()Z", (void*)gles_stub_bool},
+    {"getInitCount", "(" GLES_STUB_DISPLAY ")I", (void*)gles_stub_int},
+    {"eglChooseConfig", "(" GLES_STUB_DISPLAY "[I[" GLES_STUB_CONFIG "I[I)Z", (void*)gles_stub_bool},
+    {"_eglCreateContext", "(" GLES_STUB_DISPLAY GLES_STUB_CONFIG GLES_STUB_CONTEXT "[I)J", (void*)gles_stub_long},
+    {"eglGetConfigs", "(" GLES_STUB_DISPLAY "[" GLES_STUB_CONFIG "I[I)Z", (void*)gles_stub_bool},
+    {"eglTerminate", "(" GLES_STUB_DISPLAY ")Z", (void*)gles_stub_bool},
+    {"eglCopyBuffers", "(" GLES_STUB_DISPLAY GLES_STUB_SURFACE GLES_STUB_OBJECT ")Z", (void*)gles_stub_bool},
+    {"eglWaitNative", "(I" GLES_STUB_OBJECT ")Z", (void*)gles_stub_bool},
+    {"eglGetError", "()I", (void*)gles_stub_int},
+    {"eglGetConfigAttrib", "(" GLES_STUB_DISPLAY GLES_STUB_CONFIG "I[I)Z", (void*)gles_stub_bool},
+    {"_eglGetDisplay", "(" GLES_STUB_OBJECT ")J", (void*)gles_stub_long},
+    {"_eglGetCurrentContext", "()J", (void*)gles_stub_long},
+    {"_eglGetCurrentDisplay", "()J", (void*)gles_stub_long},
+    {"_eglGetCurrentSurface", "(I)J", (void*)gles_stub_long},
+    {"_eglCreatePbufferSurface", "(" GLES_STUB_DISPLAY GLES_STUB_CONFIG "[I)J", (void*)gles_stub_long},
+    {"_eglCreatePixmapSurface", "(" GLES_STUB_SURFACE GLES_STUB_DISPLAY GLES_STUB_CONFIG GLES_STUB_OBJECT "[I)V", (void*)gles_stub_void},
+    {"_eglCreateWindowSurface", "(" GLES_STUB_DISPLAY GLES_STUB_CONFIG GLES_STUB_OBJECT "[I)J", (void*)gles_stub_long},
+    {"_eglCreateWindowSurfaceTexture", "(" GLES_STUB_DISPLAY GLES_STUB_CONFIG GLES_STUB_OBJECT "[I)J", (void*)gles_stub_long},
+    {"eglDestroyContext", "(" GLES_STUB_DISPLAY GLES_STUB_CONTEXT ")Z", (void*)gles_stub_bool},
+    {"eglDestroySurface", "(" GLES_STUB_DISPLAY GLES_STUB_SURFACE ")Z", (void*)gles_stub_bool},
+    {"eglMakeCurrent", "(" GLES_STUB_DISPLAY GLES_STUB_SURFACE GLES_STUB_SURFACE GLES_STUB_CONTEXT ")Z", (void*)gles_stub_bool},
+    {"eglQueryString", "(" GLES_STUB_DISPLAY "I)" GLES_STUB_STRING, (void*)gles_stub_string},
+    {"eglSwapBuffers", "(" GLES_STUB_DISPLAY GLES_STUB_SURFACE ")Z", (void*)gles_stub_bool},
+};
+int register_com_google_android_gles_jni_EGLImpl(JNIEnv* env) {
+    return jniRegisterNativeMethods(env, "com/google/android/gles_jni/EGLImpl",
+                                    gEGLImplStubMethods, NELEM(gEGLImplStubMethods));
+}
+// GLImpl has ~250 generated gl* natives; only _nativeClassInit is registered so
+// EGLContextImpl construction (via EGLImpl) does not die in <clinit>. Individual
+// gl* calls still fail with UnsatisfiedLinkError, as before this stub existed.
+static const JNINativeMethod gGLImplStubMethods[] = {
+    {"_nativeClassInit", "()V", (void*)gles_stub_classinit},
+};
+int register_com_google_android_gles_jni_GLImpl(JNIEnv* env) {
+    return jniRegisterNativeMethods(env, "com/google/android/gles_jni/GLImpl",
+                                    gGLImplStubMethods, NELEM(gGLImplStubMethods));
+}
 int register_android_opengl_jni_EGLExt(JNIEnv*) { return 0; }
 int register_android_opengl_jni_GLES10(JNIEnv*) { return 0; }
 int register_android_opengl_jni_GLES10Ext(JNIEnv*) { return 0; }
@@ -117,13 +177,28 @@ int register_android_view_DisplayEventReceiver(JNIEnv* env) {
                                     gDisplayEventReceiverMethods, NELEM(gDisplayEventReceiverMethods));
 }
 static jboolean dlc_isAvailable(JNIEnv*, jclass) { return JNI_FALSE; }
-static jlong dlc_create(JNIEnv*, jclass, jint, jint) { return 1; }
-static void dlc_reset(JNIEnv*, jclass, jlong, jint, jint) {}
+// Compose probes RenderNode by recording even on a software View hierarchy.
+// Canvas.save/clip/restore always dereference the native wrapper. Give these
+// probes normal Skia state without allocating a second framebuffer. The Java
+// Canvas finalizer owns the wrapper, including when it leaves the canvas pool.
+static SkBitmap dlc_bounds(jint width, jint height) {
+    SkBitmap bounds;
+    bounds.setInfo(SkImageInfo::MakeUnknown(width > 0 ? width : 0, height > 0 ? height : 0));
+    return bounds;
+}
+static jlong dlc_create(JNIEnv*, jclass, jint width, jint height) {
+    return reinterpret_cast<jlong>(Canvas::create_canvas(dlc_bounds(width, height)));
+}
+static void dlc_reset(JNIEnv*, jclass, jlong ptr, jint width, jint height) {
+    auto* canvas = reinterpret_cast<Canvas*>(ptr);
+    canvas->setBitmap(dlc_bounds(width, height));
+    canvas->setDrawFilter(nullptr);
+}
 static jint dlc_maxTex(JNIEnv*, jclass) { return 4096; }
 static void dlc_noopVoid1(JNIEnv*, jclass, jlong) {}
 static void dlc_noopVoid2(JNIEnv*, jclass, jlong, jlong) {}
 static void dlc_noopVoidBool(JNIEnv*, jclass, jlong, jboolean) {}
-static jlong dlc_finishRecording(JNIEnv*, jclass, jlong) { return 1; }
+static jlong dlc_finishRecording(JNIEnv*, jclass, jlong) { return 0; }
 static void dlc_drawCircle(JNIEnv*, jclass, jlong, jlong, jlong, jlong, jlong) {}
 static void dlc_drawRoundRect(JNIEnv*, jclass, jlong, jlong, jlong, jlong, jlong, jlong, jlong, jlong) {}
 static const JNINativeMethod gDisplayListCanvasMethods[] = {
@@ -549,7 +624,6 @@ int register_android_backup_FileBackupHelperBase(JNIEnv*) { return 0; }
 int register_android_backup_BackupHelperDispatcher(JNIEnv*) { return 0; }
 int register_android_app_backup_FullBackup(JNIEnv*) { return 0; }
 int register_android_os_UEventObserver(JNIEnv*) { return 0; }
-int register_android_util_jar_StrictJarFile(JNIEnv*) { return 0; }
 
 }  // namespace android
 

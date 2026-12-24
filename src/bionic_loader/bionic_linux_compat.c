@@ -1346,6 +1346,7 @@ typedef struct {
     DIR *host_dir;
     bionic_dirent32_t cur;
     int64_t index;
+    int fd; /* second open of the same dir: QNX DIR is opaque, dirfd() reads this */
 } bionic_dir_wrap_t;
 
 static void fill_bionic_dirent(const struct dirent *src, int64_t idx, bionic_dirent32_t *dst) {
@@ -1375,7 +1376,16 @@ void *bionic_opendir(const char *path) {
         return NULL;
     }
     w->host_dir = d;
+    w->fd = open(path, O_RDONLY);
     return w;
+}
+
+int bionic_dirfd(void *dirp) {
+    if (!dirp) {
+        errno = EBADF;
+        return -1;
+    }
+    return ((bionic_dir_wrap_t *)dirp)->fd;
 }
 
 void *bionic_readdir(void *dirp) {
@@ -1410,6 +1420,7 @@ int bionic_closedir(void *dirp) {
     }
     bionic_dir_wrap_t *w = (bionic_dir_wrap_t *)dirp;
     int rc = closedir(w->host_dir);
+    if (w->fd >= 0) close(w->fd);
     free(w);
     return rc;
 }

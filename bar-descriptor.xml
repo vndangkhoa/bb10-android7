@@ -12,12 +12,16 @@
     </initialWindow>
 
     <icon>
+        <image>assets/icon90.png</image>
         <image>assets/icon.png</image>
+        <image>assets/icon144.png</image>
     </icon>
 
     <action system="true">run_native</action>
     <permission>access_shared</permission>
     <permission>access_internet</permission>
+    <permission>post_notification</permission>
+    <permission>run_when_backgrounded</permission>
 
     <invoke-target id="net.vndns.bb10android7.launch">
         <invoke-target-name>BB10 Android 7 Launcher</invoke-target-name>
@@ -32,5 +36,7 @@
 
     <env var="LD_LIBRARY_PATH" value="app/native/lib:/usr/lib/qt4/lib"/>
     <asset path="build/passport-arm/bb10-android7-host" entry="true" type="Qnx/Elf">bb10-android7-host</asset>
+    <asset path="assets/icon90.png">assets/icon90.png</asset>
     <asset path="assets/icon.png">assets/icon.png</asset>
+    <asset path="assets/icon144.png">assets/icon144.png</asset>
 </qnx>

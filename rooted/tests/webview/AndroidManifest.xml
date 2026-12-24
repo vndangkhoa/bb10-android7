@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.bb10.webviewtest">
+    <uses-sdk android:minSdkVersion="25" android:targetSdkVersion="25" />
+    <application android:label="WebView Test" android:theme="@android:style/Theme.Material.Light.NoActionBar"
+        android:hardwareAccelerated="false" android:allowBackup="false">
+        <activity android:name=".Probe" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

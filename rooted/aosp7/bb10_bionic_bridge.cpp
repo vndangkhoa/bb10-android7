@@ -3,6 +3,8 @@
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
 #include <android/log.h>
+#include <android/bitmap.h>
+#include <android/looper.h>
 #include <nativebridge/native_bridge.h>
 
 #include <atomic>
@@ -65,7 +67,17 @@ static int32_t bb10_AAsset_getRemainingLength(AAsset* asset) {
 
 }  // extern "C"
 
-static void RegisterAndroidAssetManagerSymbols() {
+static void RegisterAndroidNdkSymbols() {
+    bionic_register_symbol("ALooper_prepare", reinterpret_cast<void*>(&ALooper_prepare));
+    bionic_register_symbol("ALooper_acquire", reinterpret_cast<void*>(&ALooper_acquire));
+    bionic_register_symbol("ALooper_release", reinterpret_cast<void*>(&ALooper_release));
+    bionic_register_symbol("ALooper_addFd", reinterpret_cast<void*>(&ALooper_addFd));
+    bionic_register_symbol("ALooper_removeFd", reinterpret_cast<void*>(&ALooper_removeFd));
+    bionic_register_symbol("ALooper_wake", reinterpret_cast<void*>(&ALooper_wake));
+    bionic_register_symbol("ALooper_pollOnce", reinterpret_cast<void*>(&ALooper_pollOnce));
+    bionic_register_symbol("AndroidBitmap_getInfo", reinterpret_cast<void*>(&AndroidBitmap_getInfo));
+    bionic_register_symbol("AndroidBitmap_lockPixels", reinterpret_cast<void*>(&AndroidBitmap_lockPixels));
+    bionic_register_symbol("AndroidBitmap_unlockPixels", reinterpret_cast<void*>(&AndroidBitmap_unlockPixels));
     bionic_register_symbol("AAssetManager_fromJava", reinterpret_cast<void*>(&AAssetManager_fromJava));
     bionic_register_symbol("AAssetManager_open", reinterpret_cast<void*>(&AAssetManager_open));
     bionic_register_symbol("AAssetManager_openDir", reinterpret_cast<void*>(&AAssetManager_openDir));
@@ -134,7 +146,7 @@ static bool BridgeInitialize(const android::NativeBridgeRuntimeCallbacks* /*runt
                              const char* instruction_set) {
     std::call_once(g_init_once, []() {
         bionic_set_log_sink(bb10_bionic_log_sink);
-        RegisterAndroidAssetManagerSymbols();
+        RegisterAndroidNdkSymbols();
         std::fprintf(stderr, "BIONIC_BRIDGE_INIT_OK shims=%zu\n", bionic_shim_count());
         DumpHostMap("init");
         std::fflush(stderr);
@@ -171,6 +183,29 @@ static bool BridgeIsSupported(const char* libpath) {
     return ok;
 }
 
+// Chromium probes a temporary pbuffer even when the WebView itself uses
+// software drawing. Keep Android native windows out of the QNX EGL API.
+static bool RegisterWebViewGraphics() {
+    static void* egl = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    static void* gles = dlopen("libGLESv2.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    static const char* const names[] = {
+        "eglGetProcAddress", "eglGetError", "eglQueryString", "eglGetCurrentContext",
+        "eglGetCurrentDisplay", "eglGetCurrentSurface", "eglGetDisplay", "eglInitialize",
+        "eglChooseConfig", "eglCreateContext", "eglCreatePbufferSurface", "eglMakeCurrent",
+        "eglDestroySurface", "eglDestroyContext", "glGetString", "glGetIntegerv"
+    };
+    for (const char* name : names) {
+        void* handle = name[0] == 'e' ? egl : gles;
+        void* proc = handle ? dlsym(handle, name) : nullptr;
+        if (!proc || bionic_register_symbol(name, proc) != 0) {
+            std::fprintf(stderr, "WEBVIEW_GRAPHICS_UNAVAILABLE %s\n", name);
+            return false;
+        }
+    }
+    std::fprintf(stderr, "WEBVIEW_GRAPHICS_READY\n");
+    return true;
+}
+
 static void* BridgeLoadLibrary(const char* libpath, int /*flag*/) {
     if (libpath == nullptr) {
         return nullptr;
@@ -186,6 +221,8 @@ static void* BridgeLoadLibrary(const char* libpath, int /*flag*/) {
         std::string parent = dir_str.substr(0, slash);
         bionic_add_search_path(parent.c_str());
     }
+    if (dir_str.substr(slash == std::string::npos ? 0 : slash + 1) == "libwebviewchromium.so"
+            && !RegisterWebViewGraphics()) return nullptr;
     char errbuf[512];
     errbuf[0] = '\0';
     bionic_handle_t* handle = bionic_dlopen(libpath, errbuf, sizeof(errbuf));

@@ -958,6 +958,21 @@ static int resolve_reloc_symbol(bionic_handle_t *h, uint32_t sym_idx,
         return 0;
     }
 
+    if (strstr(h->path, "webview100") && h->sym_count) {
+        static int reporting;
+        if (!reporting) {
+            reporting = 1;
+            for (size_t i = 1; i < h->sym_count; ++i) {
+                const Elf32_Sym_t *candidate = &h->symtab[i];
+                if (candidate->st_shndx != SHN_UNDEF ||
+                        ELF32_ST_BIND(candidate->st_info) != STB_GLOBAL) continue;
+                uint32_t ignored;
+                if (resolve_reloc_symbol(h, i, &ignored, NULL, NULL, 0) != 0)
+                    fprintf(stderr, "WEBVIEW_MISSING %s\n", h->strtab + candidate->st_name);
+            }
+            reporting = 0;
+        }
+    }
     char msg[256];
     snprintf(msg, sizeof(msg), "unresolved Bionic symbol: %s", name);
     set_err(errbuf, errbuf_sz, msg);
@@ -1593,6 +1608,27 @@ int bionic_dl_iterate_phdr(int (*callback)(void *info, size_t size, void *data),
     }
     return 0;
 }
+
+#ifdef __QNXNTO__
+uintptr_t bionic_guest_exidx(uintptr_t pc, int *count) {
+    *count = 0;
+    for (size_t i = 0; i < g_loaded_count; i++) {
+        bionic_handle_t *m = g_loaded_modules[i];
+        if (!m || !m->phdrs || pc < (uintptr_t)m->base ||
+                pc - (uintptr_t)m->base >= m->map_size) continue;
+        for (uint16_t j = 0; j < m->phnum; ++j) {
+            Elf32_Phdr_t *ph = m->phdrs + j;
+            if (ph->p_type != 0x70000001U) continue; /* PT_ARM_EXIDX */
+            uintptr_t start = m->load_bias + ph->p_vaddr;
+            if (start < (uintptr_t)m->base || ph->p_memsz > m->map_size ||
+                    start - (uintptr_t)m->base > m->map_size - ph->p_memsz) return 0;
+            *count = ph->p_memsz / 8;
+            return start;
+        }
+    }
+    return 0;
+}
+#endif
 
 int bionic_dladdr(const void *addr, void *dl_info) {
     if (!addr || !dl_info) return 0;

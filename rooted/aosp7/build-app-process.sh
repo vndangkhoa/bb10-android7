@@ -157,6 +157,7 @@ jni_srcs = [
     "android_util_Binder.cpp",
     "android_util_EventLog.cpp",
     "android_util_Log.cpp",
+    "android_util_jar_StrictJarFile.cpp",
     "android_util_PathParser.cpp",
     "android_util_Process.cpp",
     "android_util_StringBlock.cpp",
@@ -221,10 +222,10 @@ lines.append(f"build {audio_o}: cxx {audio_in}")
 rt_objs.append(audio_o)
 
 libar_so = os.path.join(LIB, "libandroid_runtime.so")
-lines.append(f"build {libar_so}: link_so {' '.join(rt_objs)} | {LIB}/libhwui.so {LIB}/libskia.so {LIB}/libminikin.so {LIB}/libft2.so {LIB}/libharfbuzz_ng.so {LIB}/libui.so {LIB}/libgui.so {LIB}/libinput.so {LIB}/libhardware.so {LIB}/libsync.so {LIB}/libpng.so {LIB}/libjpeg.so {libegl_so1} {libglesv2_so1} {compat_a}")
+lines.append(f"build {libar_so}: link_so {' '.join(rt_objs)} | {LIB}/libziparchive.so {LIB}/libhwui.so {LIB}/libskia.so {LIB}/libminikin.so {LIB}/libft2.so {LIB}/libharfbuzz_ng.so {LIB}/libui.so {LIB}/libgui.so {LIB}/libinput.so {LIB}/libhardware.so {LIB}/libsync.so {LIB}/libpng.so {LIB}/libjpeg.so {libegl_so1} {libglesv2_so1} {compat_a}")
 lines.append(
     f"  ldflags = -Wl,-soname,libandroid_runtime.so {RPATH_SO} -L{LIB} "
-    f"-lart -landroidfw -lsqlite -lhwui -lskia -lminikin -lft2 -lharfbuzz_ng "
+    f"-lart -landroidfw -lziparchive -lsqlite -lhwui -lskia -lminikin -lft2 -lharfbuzz_ng "
     f"-lui -lgui -linput -lhardware -lsync -lpng -ljpeg {libegl_so1} {libglesv2_so1} "
     f"-lbinder -lutils -lcutils -lbase -llog -lnativehelper "
     f"-licuuc -licui18n -lz -lbionic -lsocket {compat_a} -lm"

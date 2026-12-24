@@ -12,3 +12,4 @@ __pycache__/
 .idea/
 .ninja_log
 data/
+bb10_root_probe.txt

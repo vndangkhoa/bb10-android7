@@ -1056,8 +1056,16 @@ static int shim_open_2(const char *path, int bflags) {
     return fd;
 }
 
+#ifdef __QNXNTO__
+static int web_timerfd_close(int fd); /* defined in bionic_webview_qnx.inc, included below */
+#endif
+
 static int shim_close(int fd) {
+    #ifdef __QNXNTO__
+    return web_timerfd_close(fd);
+#else
     return bionic_compat_close(fd);
+#endif
 }
 
 static ssize_t shim_read(int fd, void *buf, size_t count) {
@@ -1918,9 +1926,10 @@ static int shim_android_log_vprint(int prio, const char *tag, const char *fmt, v
     int n = bb_safe_vsnprintf(msg, sizeof(msg), fmt ? fmt : "", ap);
     if (g_log_sink) {
         g_log_sink(prio, tag ? tag : "Android", msg);
-    } else {
-        fprintf(stderr, "[A/%d/%s] %s\n", prio, tag ? tag : "Android", msg);
     }
+    /* Tee to stderr too: the host sink goes to slog2, which has no reader
+     * tool on BB10; guest CHECK/FATAL lines must reach bar_launch.log. */
+    fprintf(stderr, "[A/%d/%s] %s\n", prio, tag ? tag : "Android", msg);
     return n;
 }
 
@@ -3840,6 +3849,9 @@ static const void *g_sl_iid_record = g_sl_iid_record_obj;
 static const unsigned char g_sl_iid_volume_obj[16] = { 7 };
 static const void *g_sl_iid_volume = g_sl_iid_volume_obj;
 
+#ifdef __QNXNTO__
+#include "bionic_webview_qnx.inc"
+#endif
 #define SHIM_FN(fn) ((void *)(uintptr_t)(fn))
 #define SHIM_DATA(sym) ((void *)(&(sym)))
 
@@ -3852,6 +3864,96 @@ static int g_host_dummy = 0;
 #endif /* BIONIC_REAL_SHIMS */
 
 static const bionic_shim_entry_t g_shims[] = {
+#ifdef __QNXNTO__
+    { "timerfd_create", SHIM_FN(web_timerfd_create) },
+    { "timerfd_settime", SHIM_FN(web_timerfd_settime) },
+    { "__mmap2", SHIM_FN(web_mmap2) },
+    { "__sched_cpucount", SHIM_FN(web_sched_cpucount) },
+    { "dirfd", SHIM_FN(web_dirfd) },
+    { "posix_fadvise", SHIM_FN(web_posix_fadvise) },
+    { "sched_getaffinity", SHIM_FN(web_sched_getaffinity) },
+    { "sched_setaffinity", SHIM_FN(web_sched_setaffinity) },
+    { "timer_delete", SHIM_FN(timer_delete) },
+    { "getopt_long", SHIM_FN(getopt_long) },
+    { "div", SHIM_FN(div) },
+    { "getgrgid", SHIM_FN(getgrgid) },
+    { "if_nametoindex", SHIM_FN(if_nametoindex) },
+    { "pthread_attr_getstacksize", SHIM_FN(pthread_attr_getstacksize) },
+    { "sched_getparam", SHIM_FN(sched_getparam) },
+    { "sigaltstack", SHIM_FN(sigaltstack) },
+    { "daylight", SHIM_DATA(web_daylight) },
+    { "nanf", SHIM_FN(web_nanf) },
+    { "erff", SHIM_FN(erff) },
+    { "fma", SHIM_FN(fma) },
+    { "fmaf", SHIM_FN(fmaf) },
+    { "ilogbf", SHIM_FN(ilogbf) },
+    { "ldexpf", SHIM_FN(ldexpf) },
+    { "llroundf", SHIM_FN(llroundf) },
+    { "iswspace", SHIM_FN(iswspace) },
+    { "optarg", SHIM_DATA(web_optarg) },
+    { "optind", SHIM_DATA(web_optind) },
+    { "__page_size", SHIM_DATA(web_pagesize) },
+    { "_toupper_tab_", SHIM_DATA(web_upper) },
+    { "__fpclassifyd", SHIM_FN(web_fpclassify) },
+    { "__gnu_Unwind_Find_exidx", SHIM_FN(bionic_guest_exidx) },
+    { "__isfinite", SHIM_FN(web_finite) },
+    { "__isfinitef", SHIM_FN(web_finitef) },
+    { "__isinf", SHIM_FN(web_inf) },
+    { "__isinff", SHIM_FN(web_inff) },
+    { "__signbit", SHIM_FN(web_sign) },
+    { "__signbitf", SHIM_FN(web_signf) },
+    { "acosh", SHIM_FN(acosh) },
+    { "acoshf", SHIM_FN(acoshf) },
+    { "asctime", SHIM_FN(asctime) },
+    { "asinh", SHIM_FN(asinh) },
+    { "asinhf", SHIM_FN(asinhf) },
+    { "atanh", SHIM_FN(atanh) },
+    { "atanhf", SHIM_FN(atanhf) },
+    { "bcopy", SHIM_FN(web_bcopy) },
+    { "bsd_signal", SHIM_FN(shim_signal) },
+    { "cbrtf", SHIM_FN(cbrtf) },
+    { "coshf", SHIM_FN(coshf) },
+    { "creat", SHIM_FN(creat) },
+    { "ctime_r", SHIM_FN(ctime_r) },
+    { "erf", SHIM_FN(erf) },
+    { "erfc", SHIM_FN(erfc) },
+    { "freopen", SHIM_FN(web_freopen) },
+    { "getpwuid", SHIM_FN(web_getpwuid) },
+    { "gmtime64_r", SHIM_FN(web_gmtime) },
+    { "hypotf", SHIM_FN(hypotf) },
+    { "inotify_add_watch", SHIM_FN(inotify_add_watch) },
+    { "inotify_init", SHIM_FN(inotify_init) },
+    { "inotify_rm_watch", SHIM_FN(inotify_rm_watch) },
+    { "isblank", SHIM_FN(web_blank) },
+    { "j0", SHIM_FN(web_j0) },
+    { "lgamma", SHIM_FN(lgamma) },
+    { "llrint", SHIM_FN(llrint) },
+    { "localtime64_r", SHIM_FN(web_localtime) },
+    { "logb", SHIM_FN(logb) },
+    { "logbf", SHIM_FN(logbf) },
+    { "lrand48", SHIM_FN(lrand48) },
+    { "mallinfo", SHIM_FN(web_mallinfo) },
+    { "memrchr", SHIM_FN(web_memrchr) },
+    { "mktime64", SHIM_FN(web_mktime) },
+    { "modff", SHIM_FN(modff) },
+    { "nearbyint", SHIM_FN(nearbyint) },
+    { "nearbyintf", SHIM_FN(nearbyintf) },
+    { "pathconf", SHIM_FN(web_pathconf) },
+    { "pthread_cond_timedwait_monotonic_np", SHIM_FN(web_cond_wait) },
+    { "remquo", SHIM_FN(remquo) },
+    { "scalbn", SHIM_FN(scalbn) },
+    { "scalbnf", SHIM_FN(scalbnf) },
+    { "scalbnl", SHIM_FN(scalbnl) },
+    { "sinhf", SHIM_FN(sinhf) },
+    { "srand48", SHIM_FN(srand48) },
+    { "statfs", SHIM_FN(web_statfs) },
+    { "tgamma", SHIM_FN(tgamma) },
+    { "timegm64", SHIM_FN(web_timegm) },
+    { "tmpfile", SHIM_FN(tmpfile) },
+    { "truncf", SHIM_FN(truncf) },
+    { "waitid", SHIM_FN(web_waitid) },
+    { "wcscmp", SHIM_FN(wcscmp) },
+#endif
     /* Bionic runtime & C++ ABI */
     { "__errno", SHIM_FN(shim_errno) },
     { "__cxa_atexit", SHIM_FN(shim_cxa_atexit) },

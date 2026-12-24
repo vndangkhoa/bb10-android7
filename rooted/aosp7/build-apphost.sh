@@ -31,11 +31,18 @@ eval "$BASE_CMD -Dmain=bb10_apphost_main -c '$APP_MAIN_SRC' -o '$OBJ/app_main_li
 echo "=== Compiling bb10_apphost.o ==="
 eval "$BASE_CMD -c '$REPO_ROOT/rooted/aosp7/bb10_apphost.cpp' -o '$OBJ/bb10_apphost.o'"
 
+SIGCHAIN_OBJ="$OUT/obj/app-process/app_process/sigchain_cc.o"
+if [ ! -f "$SIGCHAIN_OBJ" ]; then
+    echo "=== Compiling sigchain.o ==="
+    SIGCHAIN_OBJ="$OBJ/sigchain.o"
+    eval "$BASE_CMD -I'$AOSP/art/sigchainlib' -c '$AOSP/art/sigchainlib/sigchain.cc' -o '$SIGCHAIN_OBJ'"
+fi
+
 CXX_WRAPPER="$REPO_ROOT/rooted/toolchain/qnx-armv7-clang++.sh"
 RPATH_SO='-Wl,--enable-new-dtags -Wl,-rpath,$ORIGIN:/system/lib:/usr/lib'
 
 echo "=== Linking libbb10_apphost.so ==="
-"$CXX_WRAPPER" -shared "$OBJ/app_main_lib.o" "$OBJ/bb10_apphost.o" \
+"$CXX_WRAPPER" -shared "$OBJ/app_main_lib.o" "$OBJ/bb10_apphost.o" "$SIGCHAIN_OBJ" \
     -Wl,-soname,libbb10_apphost.so $RPATH_SO \
     -L"$LIB" -landroid_runtime -lart -lbinder -lutils -lcutils -lbase -llog -lnativehelper -lbionic \
     "$LIB/libqnx_aosp_compat.a" \
@@ -44,5 +51,5 @@ echo "=== Linking libbb10_apphost.so ==="
 "$REPO_ROOT/scripts/bbndk-run.sh" 'ntoarmv7-strip -s build/aosp7-out/lib/libbb10_apphost.so -o build/aosp7-out/stripped/libbb10_apphost.so'
 
 echo "=== Verifying exported symbols in libbb10_apphost.so ==="
-"$REPO_ROOT/scripts/bbndk-run.sh" 'ntoarmv7-nm -D --defined-only build/aosp7-out/stripped/libbb10_apphost.so | grep -E "bb10_apphost|Aosp7ApkLauncher"'
+"$REPO_ROOT/scripts/bbndk-run.sh" 'ntoarmv7-nm -D --defined-only build/aosp7-out/stripped/libbb10_apphost.so | grep -E "bb10_apphost|Aosp7ApkLauncher|SignalChain"'
 ls -l "$LIB/libbb10_apphost.so" "$STRIP/libbb10_apphost.so"

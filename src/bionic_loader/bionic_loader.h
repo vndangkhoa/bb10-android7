@@ -254,6 +254,9 @@ int bionic_fstatat_path(int dirfd, const char *path, bionic_stat32_t *out, int f
 
 /* Dynamic linker introspection & x86 QNX TLS setup */
 int bionic_dl_iterate_phdr(int (*callback)(void *info, size_t size, void *data), void *data);
+#ifdef __QNXNTO__
+uintptr_t bionic_guest_exidx(uintptr_t pc, int *count);
+#endif
 int bionic_dladdr(const void *addr, void *dl_info);
 void *bionic_dl_unwind_find_exidx(const void *pc, int *pcount);
 int bionic_get_ld_library_path(char *buf, size_t buf_sz);
@@ -270,6 +273,7 @@ uint32_t bionic_system_property_area_serial(void);
 
 /* Android 32-bit dirent / DIR* translation */
 void *bionic_opendir(const char *path);
+int bionic_dirfd(void *dirp);
 void *bionic_readdir(void *dirp);
 int bionic_readdir_r(void *dirp, void *entry, void **result);
 int bionic_closedir(void *dirp);

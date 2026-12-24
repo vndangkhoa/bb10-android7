@@ -4,6 +4,7 @@ import android.app.ActivityManager;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.ContentResolver;
+import android.content.ContentProvider;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.IContentProvider;
@@ -29,6 +30,11 @@ import android.graphics.drawable.Drawable;
 import android.hardware.display.DisplayManagerGlobal;
 import android.hardware.display.IDisplayManager;
 import android.net.Uri;
+import android.net.NetworkRequest;
+import android.net.NetworkCapabilities;
+import android.net.ConnectivityManager;
+import android.os.Message;
+import android.os.Messenger;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
@@ -70,6 +76,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Real Context implementation backed by AOSP 7.1.2 AssetManager, Resources,
@@ -79,6 +92,7 @@ import java.util.Set;
 public final class Aosp7HostContext extends Context {
     public interface ActivityStarter {
         void startActivity(Intent intent);
+        boolean finishActivity(IBinder token);
     }
 
     private final PackageParser.Package mParsedPkg;
@@ -99,6 +113,13 @@ public final class Aosp7HostContext extends Context {
     private final PackageManager mPackageManager;
     private final Map<String, SharedPreferences> mPrefsCache = new HashMap<>();
     private final Map<String, SQLiteDatabase> mDbCache = new HashMap<>();
+    private final CopyOnWriteArrayList<DynamicReceiver> mDynamicReceivers = new CopyOnWriteArrayList<>();
+    private final Map<String, android.app.Service> mRunningServices = new ConcurrentHashMap<>();
+    private final Map<ServiceConnection, String> mBoundConns = new ConcurrentHashMap<>();
+    private final Map<Object, ScheduledFuture<?>> mScheduledAlarms = new ConcurrentHashMap<>();
+    private final AtomicInteger mNextStartId = new AtomicInteger(1);
+    private final Handler mMainHandler;
+    private ScheduledExecutorService mAlarmExec;
     private Context mApplicationContext;
 
     private LayoutInflater mInflater;
@@ -109,6 +130,11 @@ public final class Aosp7HostContext extends Context {
     private android.os.storage.StorageManager mStorageManager;
     private android.telephony.TelephonyManager mTelephonyManager;
     private android.media.AudioManager mAudioManager;
+    private android.bluetooth.BluetoothManager mBluetoothManager;
+    private android.view.accessibility.CaptioningManager mCaptioningManager;
+    private android.content.ClipboardManager mClipboardManager;
+    private android.net.wifi.WifiManager mWifiManager;
+    private android.os.BatteryManager mBatteryManager;
     private android.app.NotificationManager mNotificationManager;
     private android.app.AlarmManager mAlarmManager;
     private android.telephony.SubscriptionManager mSubscriptionManager;
@@ -117,6 +143,9 @@ public final class Aosp7HostContext extends Context {
     private android.hardware.SensorManager mSensorManager;
     private android.appwidget.AppWidgetManager mAppWidgetManager;
     private android.os.UserManager mUserManager;
+    private static volatile Aosp7HostContext current;
+    private final HostPackageInstaller installer;
+    void setInstallConfirmation(HostPackageInstaller.Confirmation c) { installer.confirmation = c; }
     private static int sWinW = 1440;
     private static int sWinH = 1440;
 
@@ -128,6 +157,7 @@ public final class Aosp7HostContext extends Context {
     private Resources.Theme mTheme;
     private int mThemeResId;
     private ActivityStarter mStarter;
+    private final HostWebView webView;
 
     public Aosp7HostContext(
             PackageParser.Package parsedPkg,
@@ -155,10 +185,15 @@ public final class Aosp7HostContext extends Context {
         mDbDir.mkdirs();
         mPrefsDir.mkdirs();
         mMainLooper = mainLooper;
+        mMainHandler = new Handler(mainLooper);
         mDefaultDisplay = defaultDisplay;
         mWindowManager = new WindowManagerImpl(this);
         mContentResolver = new HostContentResolver(this);
+        current = this;
+        installer = new HostPackageInstaller(this);
         mPackageManager = buildPackageManager();
+        webView = HostWebView.install(this);
+        getSystemService(NOTIFICATION_SERVICE);
         mThemeResId = (appInfo.theme != 0) ? appInfo.theme : com.android.internal.R.style.Theme_Material_Light;
     }
 
@@ -266,6 +301,49 @@ public final class Aosp7HostContext extends Context {
                         @Override
                         public Object invoke(Object proxy, Method method, Object[] args) {
                             String name = method.getName();
+                            if ("finishActivity".equals(name) && current != null && current.mStarter != null) {
+                                return current.mStarter.finishActivity((IBinder) args[0]);
+                            }
+                            if ("getIntentSender".equals(name) && current != null && args != null) {
+                                if (args[5] == null) return null;
+                                return current.new LocalSender(((Number) args[0]).intValue(), ((Intent[]) args[5])[0], ((Number) args[7]).intValue());
+                            }
+                            if ("sendIntentSender".equals(name) && args != null && args[0] instanceof LocalSender) {
+                                LocalSender sender = (LocalSender) args[0];
+                                sender.deliver(((Number) args[1]).intValue(), (Intent) args[2]);
+                                return 0;
+                            }
+                            if ("setServiceForeground".equals(name) && current != null && args != null && args.length >= 5) {
+                                try {
+                                    int id = ((Number) args[2]).intValue();
+                                    android.app.Notification n = (args[3] instanceof android.app.Notification)
+                                            ? (android.app.Notification) args[3] : null;
+                                    android.app.NotificationManager nm = (android.app.NotificationManager)
+                                            current.getSystemService(NOTIFICATION_SERVICE);
+                                    if (nm != null && id != 0) {
+                                        if (n != null) {
+                                            nm.notify(id, n);
+                                        } else {
+                                            nm.cancel(id);
+                                        }
+                                    }
+                                } catch (Throwable t) {
+                                    System.out.println("SVC_FG_WARN " + t);
+                                }
+                                return null;
+                            }
+                            if ("getMemoryInfo".equals(name) && args != null
+                                    && args[0] instanceof ActivityManager.MemoryInfo) {
+                                // The app can only allocate within its isolated ART heap.
+                                // Reporting empty values leaves cache managers blind to pressure.
+                                ActivityManager.MemoryInfo info = (ActivityManager.MemoryInfo) args[0];
+                                Runtime rt = Runtime.getRuntime();
+                                info.totalMem = rt.maxMemory();
+                                info.availMem = Math.max(0L, info.totalMem - rt.totalMemory() + rt.freeMemory());
+                                info.threshold = info.totalMem / 4;
+                                info.lowMemory = info.availMem <= info.threshold;
+                                return null;
+                            }
                             if ("showSoftInput".equals(name)) {
                                 try { QnxScreenBridge.setVirtualKeyboardVisible(true); } catch (Throwable ignored) {}
                                 return Boolean.TRUE;
@@ -273,6 +351,13 @@ public final class Aosp7HostContext extends Context {
                             if ("hideSoftInputFromWindow".equals(name)) {
                                 try { QnxScreenBridge.setVirtualKeyboardVisible(false); } catch (Throwable ignored) {}
                                 return Boolean.TRUE;
+                            }
+                            if ("getDeviceConfigurationInfo".equals(name)) {
+                                android.content.pm.ConfigurationInfo ci =
+                                        new android.content.pm.ConfigurationInfo();
+                                ci.reqGlEsVersion = 0x20000; // OpenGL ES 2.0 (Adreno 330)
+                                ci.reqTouchScreen = 1;
+                                return ci;
                             }
                             return defaultReturn(method.getReturnType());
                         }
@@ -488,6 +573,7 @@ public final class Aosp7HostContext extends Context {
                 cache.put("mount", mountBinder);
                 cache.put(Context.NETWORK_POLICY_SERVICE, netPolicyBinder);
                 cache.put(Context.INPUT_SERVICE, inputBinder);
+                cache.put(Context.CLIPBOARD_SERVICE, new HostClipboard());
                 cache.put(ContentResolver.CONTENT_SERVICE_NAME, contentBinder);
                 cache.put(Context.APP_OPS_SERVICE, appOpsBinder);
             }
@@ -621,19 +707,34 @@ public final class Aosp7HostContext extends Context {
                         @Override
                         public Object invoke(Object proxy, Method method, Object[] args) {
                             String name = method.getName();
+                            if ("getPackageInstaller".equals(name)) return installer;
                             if ("getPackageInfo".equals(name)) {
                                 String pkg = (args != null && args.length > 0) ? String.valueOf(args[0]) : null;
+                                if (webView != null && webView.provider(pkg) != null) return webView.provider(pkg);
                                 if (mPkgInfo.packageName.equals(pkg)) {
                                     return mPkgInfo;
                                 }
-                                return null;
+                                List<PackageInfo> found = HostPackages.installed(mPkgInfo, pkg, args != null && args.length > 1 ? ((Number) args[1]).intValue() : 0);
+                                return found.isEmpty() ? null : found.get(0);
                             }
                             if ("getApplicationInfo".equals(name)) {
                                 String pkg = (args != null && args.length > 0) ? String.valueOf(args[0]) : null;
+                                if (webView != null && webView.provider(pkg) != null) return webView.provider(pkg).applicationInfo;
                                 if (mAppInfo.packageName.equals(pkg)) {
                                     return mAppInfo;
                                 }
-                                return null;
+                                List<PackageInfo> found = HostPackages.installed(mPkgInfo, pkg, 0);
+                                return found.isEmpty() ? null : found.get(0).applicationInfo;
+                            }
+                            if ("getInstalledPackages".equals(name)) {
+                                int flags = args == null || args.length == 0 ? 0 : ((Number) args[0]).intValue();
+                                return new android.content.pm.ParceledListSlice<>(HostPackages.installed(mPkgInfo, null, flags));
+                            }
+                            if ("getInstalledApplications".equals(name)) {
+                                int flags = args == null || args.length == 0 ? 0 : ((Number) args[0]).intValue();
+                                List<ApplicationInfo> apps = new ArrayList<>();
+                                for (PackageInfo info : HostPackages.installed(mPkgInfo, null, flags)) apps.add(info.applicationInfo);
+                                return new android.content.pm.ParceledListSlice<>(apps);
                             }
                             if ("getActivityInfo".equals(name) && args != null && args.length > 0 && args[0] instanceof ComponentName) {
                                 ComponentName cn = (ComponentName) args[0];
@@ -652,6 +753,7 @@ public final class Aosp7HostContext extends Context {
                             }
                             if ("hasSystemFeature".equals(name) && args != null && args.length > 0) {
                                 String feat = String.valueOf(args[0]);
+                                if (PackageManager.FEATURE_WEBVIEW.equals(feat)) return webView != null;
                                 if (PackageManager.FEATURE_TOUCHSCREEN.equals(feat) ||
                                         PackageManager.FEATURE_SCREEN_PORTRAIT.equals(feat) ||
                                         PackageManager.FEATURE_WIFI.equals(feat)) {
@@ -660,34 +762,30 @@ public final class Aosp7HostContext extends Context {
                                 return Boolean.FALSE;
                             }
                             if ("checkPermission".equals(name) || "checkUidPermission".equals(name)) {
-                                return PackageManager.PERMISSION_GRANTED;
+                                return args != null && args.length > 0 ? HostPermissionPanel.check(Aosp7HostContext.this, String.valueOf(args[0])) : PackageManager.PERMISSION_GRANTED;
                             }
                             if ("resolveIntent".equals(name) && args != null && args.length > 0 && args[0] instanceof Intent) {
                                 Intent intent = (Intent) args[0];
-                                ComponentName cn = intent.getComponent();
-                                ResolveInfo ri = new ResolveInfo();
-                                if (mParsedPkg != null && !mParsedPkg.activities.isEmpty()) {
-                                    for (PackageParser.Activity a : mParsedPkg.activities) {
-                                        if (cn == null || a.className.equals(cn.getClassName())) {
-                                            ri.activityInfo = a.info;
-                                            return ri;
-                                        }
-                                    }
+                                int flags = args.length > 2 && args[2] instanceof Number ? ((Number) args[2]).intValue() : 0;
+                                if (mParsedPkg != null) for (PackageParser.Activity a : mParsedPkg.activities) {
+                                    if (!matchesActivity(a, intent, flags)) continue;
+                                    ResolveInfo ri = new ResolveInfo();
+                                    ri.activityInfo = a.info;
+                                    return ri;
                                 }
+                                if (isExternalWebIntent(intent)) return chromeBerryResolveInfo();
                                 return null;
                             }
                             if ("getServiceInfo".equals(name) && args != null && args.length > 0 && args[0] instanceof ComponentName) {
                                 ComponentName cn = (ComponentName) args[0];
-                                if (mParsedPkg != null) {
-                                    for (PackageParser.Service s : mParsedPkg.services) {
-                                        if (s.className.equals(cn.getClassName())) return s.info;
+                                int flags = args.length > 1 && args[1] instanceof Number ? ((Number) args[1]).intValue() : 0;
+                                if (mParsedPkg != null && getPackageName().equals(cn.getPackageName())) {
+                                    for (PackageParser.Service service : mParsedPkg.services) {
+                                        if (service.className.equals(cn.getClassName()))
+                                            return PackageParser.generateServiceInfo(service, flags, new android.content.pm.PackageUserState(), 0);
                                     }
                                 }
-                                android.content.pm.ServiceInfo si = new android.content.pm.ServiceInfo();
-                                si.packageName = cn.getPackageName();
-                                si.name = cn.getClassName();
-                                si.applicationInfo = mAppInfo;
-                                return si;
+                                return null;
                             }
                             if ("getReceiverInfo".equals(name) && args != null && args.length > 0 && args[0] instanceof ComponentName) {
                                 ComponentName cn = (ComponentName) args[0];
@@ -725,11 +823,14 @@ public final class Aosp7HostContext extends Context {
                                 ComponentName cn = intent != null ? intent.getComponent() : null;
                                 if ("queryIntentActivities".equals(name) && mParsedPkg != null) {
                                     for (PackageParser.Activity a : mParsedPkg.activities) {
-                                        if (cn != null && cn.getClassName().equals(a.className)) {
+                                        if (intent != null && matchesActivity(a, intent, args.length > 2 && args[2] instanceof Number ? ((Number) args[2]).intValue() : 0)) {
                                             ResolveInfo ri = new ResolveInfo();
                                             ri.activityInfo = a.info;
                                             list.add(ri);
                                         }
+                                    }
+                                    if (list.isEmpty() && isExternalWebIntent(intent)) {
+                                        list.add(chromeBerryResolveInfo());
                                     }
                                 } else if ("queryIntentServices".equals(name) && mParsedPkg != null) {
                                     for (PackageParser.Service s : mParsedPkg.services) {
@@ -962,42 +1063,322 @@ public final class Aosp7HostContext extends Context {
     @Override public void startActivities(Intent[] intents, Bundle options) { startActivities(intents); }
     @Override public void startIntentSender(IntentSender intent, Intent fillInIntent, int flagsMask, int flagsValues, int extraFlags) {}
     @Override public void startIntentSender(IntentSender intent, Intent fillInIntent, int flagsMask, int flagsValues, int extraFlags, Bundle options) {}
-    @Override public void sendBroadcast(Intent intent) {}
-    @Override public void sendBroadcast(Intent intent, String receiverPermission) {}
-    @Override public void sendBroadcastMultiplePermissions(Intent intent, String[] receiverPermissions) {}
-    @Override public void sendBroadcast(Intent intent, String receiverPermission, Bundle options) {}
-    @Override public void sendBroadcast(Intent intent, String receiverPermission, int appOp) {}
-    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission) {}
-    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
-    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission, Bundle options, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
-    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission, int appOp, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
-    @Override public void sendBroadcastAsUser(Intent intent, UserHandle user) {}
-    @Override public void sendBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission) {}
-    @Override public void sendBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, int appOp) {}
-    @Override public void sendOrderedBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
-    @Override public void sendOrderedBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, int appOp, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
-    @Override public void sendOrderedBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, int appOp, Bundle options, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
-    @Override public void sendStickyBroadcast(Intent intent) {}
-    @Override public void sendStickyOrderedBroadcast(Intent intent, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
+    static boolean isExternalWebIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction())) return false;
+        Uri data = intent.getData();
+        if (data == null) return false;
+        String scheme = data.getScheme();
+        return "http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme);
+    }
+
+    private static ResolveInfo chromeBerryResolveInfo() {
+        ResolveInfo ri = new ResolveInfo();
+        ActivityInfo ai = new ActivityInfo();
+        ApplicationInfo appInfo = new ApplicationInfo();
+        appInfo.packageName = "io.github.zsavajji.chromeberry";
+        ai.packageName = "io.github.zsavajji.chromeberry";
+        ai.name = "io.github.zsavajji.chromeberry.Browser";
+        ai.exported = true;
+        ai.enabled = true;
+        ai.applicationInfo = appInfo;
+        ri.activityInfo = ai;
+        return ri;
+    }
+
+    private boolean matchesActivity(PackageParser.Activity activity, Intent intent, int flags) {
+        if (intent.getPackage() != null && !getPackageName().equals(intent.getPackage())) return false;
+        ComponentName component = intent.getComponent();
+        if (component != null)
+            return getPackageName().equals(component.getPackageName()) && activity.className.equals(component.getClassName());
+        if (activity.intents == null) return false;
+        for (PackageParser.ActivityIntentInfo filter : activity.intents) {
+            if ((flags & PackageManager.MATCH_DEFAULT_ONLY) != 0 && !filter.hasCategory(Intent.CATEGORY_DEFAULT)) continue;
+            if (filter.match(getContentResolver(), intent, true, "BB10") >= 0) return true;
+        }
+        return false;
+    }
+    private final class LocalSender extends android.content.IIntentSender.Stub {
+        final int type, flags;
+        final Intent base;
+        boolean used;
+        LocalSender(int type, Intent intent, int flags) {
+            this.type = type; this.base = new Intent(intent); this.flags = flags;
+        }
+        public void send(int code, Intent intent, String resolvedType,
+                android.content.IIntentReceiver finished, String permission, Bundle options) {
+            deliver(code, intent);
+        }
+        synchronized void deliver(int code, Intent fill) {
+            if (used && (flags & android.app.PendingIntent.FLAG_ONE_SHOT) != 0) return;
+            used = true;
+            Intent result = new Intent(base);
+            if (fill != null && (flags & android.app.PendingIntent.FLAG_IMMUTABLE) == 0)
+                result.fillIn(fill, 0);
+            mMainHandler.post(() -> {
+                if (type == android.app.ActivityManager.INTENT_SENDER_BROADCAST) sendBroadcast(result);
+                else if (type == android.app.ActivityManager.INTENT_SENDER_ACTIVITY) startActivity(result);
+                else if (type == android.app.ActivityManager.INTENT_SENDER_SERVICE) startService(result);
+            });
+        }
+    }
+
+    private static final class DynamicReceiver {
+        final BroadcastReceiver receiver;
+        final IntentFilter filter;
+        final Handler scheduler;
+        DynamicReceiver(BroadcastReceiver receiver, IntentFilter filter, Handler scheduler) {
+            this.receiver = receiver;
+            this.filter = filter;
+            this.scheduler = scheduler;
+        }
+    }
+
+    private String resolveServiceClass(Intent intent) {
+        if (intent == null || mParsedPkg == null) return null;
+        ComponentName component = intent.getComponent();
+        if (component != null) {
+            if (!getPackageName().equals(component.getPackageName())) return null;
+            return component.getClassName();
+        }
+        String pkg = intent.getPackage();
+        if (pkg != null && !getPackageName().equals(pkg)) return null;
+        if (mParsedPkg.services != null) {
+            for (PackageParser.Service svc : mParsedPkg.services) {
+                if (svc.intents == null) continue;
+                for (PackageParser.ServiceIntentInfo filter : svc.intents) {
+                    if (filter.match(getContentResolver(), intent, true, "BB10") >= 0) {
+                        return svc.className;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private android.app.Service ensureService(String clsName) {
+        android.app.Service existing = mRunningServices.get(clsName);
+        if (existing != null) return existing;
+        try {
+            Class<?> cls = mClassLoader.loadClass(clsName);
+            Object inst = cls.newInstance();
+            if (!(inst instanceof android.app.Service)) {
+                System.out.println("SVC_WARN not a Service: " + clsName);
+                return null;
+            }
+            android.app.Service svc = (android.app.Service) inst;
+            android.app.Application appObj = (mApplicationContext instanceof android.app.Application)
+                    ? (android.app.Application) mApplicationContext : null;
+            svc.attach(this,
+                    android.app.ActivityThread.currentActivityThread(),
+                    clsName,
+                    new android.os.Binder(),
+                    appObj,
+                    android.app.ActivityManagerNative.getDefault());
+            mRunningServices.put(clsName, svc);
+            svc.onCreate();
+            System.out.println("SVC_START class=" + clsName);
+            return svc;
+        } catch (Throwable t) {
+            mRunningServices.remove(clsName);
+            System.out.println("SVC_WARN class=" + clsName + " err=" + t);
+            return null;
+        }
+    }
+
+    private synchronized ScheduledExecutorService alarmExecutor() {
+        if (mAlarmExec == null) {
+            mAlarmExec = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "HostAlarms");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        return mAlarmExec;
+    }
+
+    @Override public void sendBroadcast(Intent intent) {
+        if (intent == null) return;
+        ComponentName component = intent.getComponent();
+        if (component != null && !getPackageName().equals(component.getPackageName())) return;
+        final Intent copy = new Intent(intent);
+        for (DynamicReceiver dr : mDynamicReceivers) {
+            if (dr.filter == null) continue;
+            if (dr.filter.match(getContentResolver(), copy, true, "BB10") >= 0) {
+                Handler h = dr.scheduler != null ? dr.scheduler : mMainHandler;
+                h.post(() -> {
+                    try {
+                        dr.receiver.onReceive(this, new Intent(copy));
+                    } catch (Throwable t) {
+                        System.err.println("DYN_BROADCAST_WARN " + t);
+                    }
+                });
+            }
+        }
+        if (mParsedPkg == null || mParsedPkg.receivers == null) return;
+        for (PackageParser.Activity receiver : mParsedPkg.receivers) {
+            boolean match = component != null && component.getClassName().equals(receiver.className);
+            if (component == null && receiver.intents != null) {
+                for (PackageParser.ActivityIntentInfo filter : receiver.intents) {
+                    if (filter.match(getContentResolver(), copy, true, "BB10") >= 0) { match = true; break; }
+                }
+            }
+            if (!match) continue;
+            try {
+                BroadcastReceiver instance = (BroadcastReceiver) mClassLoader.loadClass(receiver.className).newInstance();
+                instance.onReceive(this, new Intent(copy));
+            } catch (Throwable e) { System.err.println("BROADCAST_WARN " + e); }
+        }
+    }
+    @Override public void sendBroadcast(Intent intent, String receiverPermission) { sendBroadcast(intent); }
+    @Override public void sendBroadcastMultiplePermissions(Intent intent, String[] receiverPermissions) { sendBroadcast(intent); }
+    @Override public void sendBroadcast(Intent intent, String receiverPermission, Bundle options) { sendBroadcast(intent); }
+    @Override public void sendBroadcast(Intent intent, String receiverPermission, int appOp) { sendBroadcast(intent); }
+    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission) { sendBroadcast(intent); }
+    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
+    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission, Bundle options, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
+    @Override public void sendOrderedBroadcast(Intent intent, String receiverPermission, int appOp, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
+    @Override public void sendBroadcastAsUser(Intent intent, UserHandle user) { sendBroadcast(intent); }
+    @Override public void sendBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission) { sendBroadcast(intent); }
+    @Override public void sendBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, int appOp) { sendBroadcast(intent); }
+    @Override public void sendOrderedBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
+    @Override public void sendOrderedBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, int appOp, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
+    @Override public void sendOrderedBroadcastAsUser(Intent intent, UserHandle user, String receiverPermission, int appOp, Bundle options, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
+    @Override public void sendStickyBroadcast(Intent intent) { sendBroadcast(intent); }
+    @Override public void sendStickyOrderedBroadcast(Intent intent, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
     @Override public void removeStickyBroadcast(Intent intent) {}
-    @Override public void sendStickyBroadcastAsUser(Intent intent, UserHandle user) {}
-    @Override public void sendStickyBroadcastAsUser(Intent intent, UserHandle user, Bundle options) {}
-    @Override public void sendStickyOrderedBroadcastAsUser(Intent intent, UserHandle user, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) {}
+    @Override public void sendStickyBroadcastAsUser(Intent intent, UserHandle user) { sendBroadcast(intent); }
+    @Override public void sendStickyBroadcastAsUser(Intent intent, UserHandle user, Bundle options) { sendBroadcast(intent); }
+    @Override public void sendStickyOrderedBroadcastAsUser(Intent intent, UserHandle user, BroadcastReceiver resultReceiver, Handler scheduler, int initialCode, String initialData, Bundle initialExtras) { sendBroadcast(intent); }
     @Override public void removeStickyBroadcastAsUser(Intent intent, UserHandle user) {}
-    @Override public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) { return null; }
-    @Override public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, String broadcastPermission, Handler scheduler) { return null; }
-    @Override public Intent registerReceiverAsUser(BroadcastReceiver receiver, UserHandle user, IntentFilter filter, String broadcastPermission, Handler scheduler) { return null; }
-    @Override public void unregisterReceiver(BroadcastReceiver receiver) {}
-    @Override public ComponentName startService(Intent service) { return null; }
-    @Override public boolean stopService(Intent service) { return false; }
-    @Override public ComponentName startServiceAsUser(Intent service, UserHandle user) { return null; }
-    @Override public boolean stopServiceAsUser(Intent service, UserHandle user) { return false; }
-    @Override public boolean bindService(Intent service, ServiceConnection conn, int flags) { return false; }
-    @Override public void unbindService(ServiceConnection conn) {}
+    @Override public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) {
+        return registerReceiver(receiver, filter, null, null);
+    }
+    @Override public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter, String broadcastPermission, Handler scheduler) {
+        if (receiver != null && filter != null) {
+            for (DynamicReceiver dr : mDynamicReceivers) {
+                if (dr.receiver == receiver && dr.filter == filter) return null;
+            }
+            mDynamicReceivers.add(new DynamicReceiver(receiver, filter, scheduler));
+        }
+        return null;
+    }
+    @Override public Intent registerReceiverAsUser(BroadcastReceiver receiver, UserHandle user, IntentFilter filter, String broadcastPermission, Handler scheduler) {
+        return registerReceiver(receiver, filter, broadcastPermission, scheduler);
+    }
+    @Override public void unregisterReceiver(BroadcastReceiver receiver) {
+        if (receiver == null) return;
+        for (DynamicReceiver dr : mDynamicReceivers) {
+            if (dr.receiver == receiver) mDynamicReceivers.remove(dr);
+        }
+    }
+    @Override public ComponentName startService(Intent service) {
+        String clsName = resolveServiceClass(service);
+        if (clsName == null) return null;
+        final Intent req = new Intent(service);
+        final ComponentName cn = new ComponentName(getPackageName(), clsName);
+        req.setComponent(cn);
+        Runnable task = () -> {
+            android.app.Service svc = ensureService(clsName);
+            if (svc != null) {
+                try {
+                    svc.onStartCommand(req, 0, mNextStartId.getAndIncrement());
+                } catch (Throwable t) {
+                    System.out.println("SVC_CMD_WARN class=" + clsName + " err=" + t);
+                }
+            }
+        };
+        if (Looper.myLooper() == mMainLooper) task.run();
+        else mMainHandler.post(task);
+        return cn;
+    }
+    @Override public boolean stopService(Intent service) {
+        String clsName = resolveServiceClass(service);
+        if (clsName == null) return false;
+        android.app.Service svc = mRunningServices.remove(clsName);
+        if (svc == null) return false;
+        Runnable task = () -> {
+            try { svc.onDestroy(); } catch (Throwable t) { System.out.println("SVC_STOP_WARN class=" + clsName + " err=" + t); }
+        };
+        if (Looper.myLooper() == mMainLooper) task.run();
+        else mMainHandler.post(task);
+        return true;
+    }
+    @Override public ComponentName startServiceAsUser(Intent service, UserHandle user) { return startService(service); }
+    @Override public boolean stopServiceAsUser(Intent service, UserHandle user) { return stopService(service); }
+    @Override public boolean bindService(Intent service, ServiceConnection conn, int flags) {
+        if (conn == null) return false;
+        String clsName = resolveServiceClass(service);
+        if (clsName == null) return false;
+        final Intent req = new Intent(service);
+        final ComponentName cn = new ComponentName(getPackageName(), clsName);
+        req.setComponent(cn);
+        mBoundConns.put(conn, clsName);
+        mMainHandler.post(() -> {
+            android.app.Service svc = ensureService(clsName);
+            if (svc == null) return;
+            try {
+                IBinder binder = svc.onBind(req);
+                if (binder != null) {
+                    conn.onServiceConnected(cn, binder);
+                }
+            } catch (Throwable t) {
+                System.out.println("SVC_BIND_WARN class=" + clsName + " err=" + t);
+            }
+        });
+        return true;
+    }
+    @Override public void unbindService(ServiceConnection conn) {
+        if (conn == null) return;
+        String clsName = mBoundConns.remove(conn);
+        if (clsName == null) return;
+        android.app.Service svc = mRunningServices.get(clsName);
+        if (svc != null) {
+            mMainHandler.post(() -> {
+                try { svc.onUnbind(new Intent()); } catch (Throwable t) { System.out.println("SVC_UNBIND_WARN class=" + clsName + " err=" + t); }
+            });
+        }
+    }
     @Override public boolean startInstrumentation(ComponentName className, String profileFile, Bundle arguments) { return false; }
 
     @Override
     public Object getSystemService(String name) {
+        if (INPUT_SERVICE.equals(name)) return android.hardware.input.InputManager.getInstance();
+        if (VIBRATOR_SERVICE.equals(name)) return android.os.NullVibrator.getInstance();
+        if (BLUETOOTH_SERVICE.equals(name)) {
+            // Android's BluetoothManager returns a null adapter on a host without a radio service.
+            if (mBluetoothManager == null) mBluetoothManager = new android.bluetooth.BluetoothManager(this);
+            return mBluetoothManager;
+        }
+        if (CAPTIONING_SERVICE.equals(name)) {
+            if (mCaptioningManager == null)
+                mCaptioningManager = new android.view.accessibility.CaptioningManager(this);
+            return mCaptioningManager;
+        }
+        if (CLIPBOARD_SERVICE.equals(name)) {
+            if (mClipboardManager == null)
+                mClipboardManager = new android.content.ClipboardManager(this, new Handler(mMainLooper));
+            return mClipboardManager;
+        }
+        if (BATTERY_SERVICE.equals(name)) {
+            if (mBatteryManager == null) mBatteryManager = new android.os.BatteryManager();
+            return mBatteryManager;
+        }
+        if (WIFI_SERVICE.equals(name)) {
+            if (mWifiManager == null) {
+                Class<?> type = android.net.wifi.IWifiManager.class;
+                android.net.wifi.IWifiManager service = (android.net.wifi.IWifiManager) Proxy.newProxyInstance(
+                        type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+                            switch (method.getName()) {
+                                case "getConnectionInfo": return new android.net.wifi.WifiInfo();
+                                case "getWifiEnabledState": return android.net.wifi.WifiManager.WIFI_STATE_UNKNOWN;
+                                case "getScanResults": return java.util.Collections.emptyList();
+                                default: return defaultReturn(method.getReturnType());
+                            }
+                        });
+                mWifiManager = new android.net.wifi.WifiManager(this, service, mMainLooper);
+            }
+            return mWifiManager;
+        }
         if (WINDOW_SERVICE.equals(name)) {
             return mWindowManager;
         }
@@ -1073,6 +1454,17 @@ public final class Aosp7HostContext extends Context {
                             Context.class, ipmCls, Handler.class);
                     ctor.setAccessible(true);
                     mPowerManager = ctor.newInstance(this, ipmProxy, new Handler(mMainLooper));
+                    // BB10 owns suspension. There is no Android Doze controller.
+                    Class<?> idle = Class.forName("android.os.IDeviceIdleController");
+                    Object controller = Proxy.newProxyInstance(idle.getClassLoader(),
+                            new Class<?>[]{idle}, (proxy, method, args) -> {
+                                if ("isPowerSaveWhitelistApp".equals(method.getName())
+                                        || "isPowerSaveWhitelistExceptIdleApp".equals(method.getName()))
+                                    return getPackageName().equals(args[0]);
+                                return defaultReturn(method.getReturnType());
+                            });
+                    setFieldIfPresent(android.os.PowerManager.class, mPowerManager,
+                            "mIDeviceIdleController", controller);
                 } catch (Throwable ignored) {}
             }
             return mPowerManager;
@@ -1098,9 +1490,44 @@ public final class Aosp7HostContext extends Context {
                             icmCls.getClassLoader(),
                             new Class<?>[]{ icmCls },
                             new InvocationHandler() {
+                                final java.util.concurrent.atomic.AtomicInteger nextRequest =
+                                        new java.util.concurrent.atomic.AtomicInteger();
+                                final Map<NetworkRequest, Messenger> listeners =
+                                        new java.util.concurrent.ConcurrentHashMap<>();
+                                private void notifyNetwork(NetworkRequest request, Messenger to, int event) {
+                                    Message msg = Message.obtain();
+                                    msg.what = event;
+                                    msg.getData().putParcelable("NetworkRequest", request);
+                                    msg.getData().putParcelable("Network", wifiNet);
+                                    msg.getData().putParcelable("NetworkCapabilities", new NetworkCapabilities(wifiCaps));
+                                    try { to.send(msg); }
+                                    catch (android.os.RemoteException e) { listeners.remove(request); }
+                                }
                                 @Override
                                 public Object invoke(Object proxy, Method method, Object[] args) {
                                     String m = method.getName();
+                                    if ("listenForNetwork".equals(m) || "requestNetwork".equals(m)) {
+                                        NetworkCapabilities need = (NetworkCapabilities) args[0];
+                                        Messenger recipient = (Messenger) args[1];
+                                        NetworkRequest request = new NetworkRequest(
+                                                need == null ? new NetworkCapabilities() : new NetworkCapabilities(need),
+                                                -1, nextRequest.incrementAndGet(),
+                                                "listenForNetwork".equals(m) ? NetworkRequest.Type.LISTEN :
+                                                need == null ? NetworkRequest.Type.TRACK_DEFAULT : NetworkRequest.Type.REQUEST);
+                                        listeners.put(request, recipient);
+                                        if (need == null || need.satisfiedByNetworkCapabilities(wifiCaps)) {
+                                            notifyNetwork(request, recipient, ConnectivityManager.CALLBACK_AVAILABLE);
+                                            notifyNetwork(request, recipient, ConnectivityManager.CALLBACK_CAP_CHANGED);
+                                        }
+                                        return request;
+                                    }
+                                    if ("releaseNetworkRequest".equals(m)) {
+                                        NetworkRequest request = (NetworkRequest) args[0];
+                                        Messenger recipient = listeners.remove(request);
+                                        if (recipient != null) notifyNetwork(request, recipient,
+                                                ConnectivityManager.CALLBACK_RELEASED);
+                                        return null;
+                                    }
                                     if ("getActiveNetworkInfo".equals(m) || "getNetworkInfo".equals(m)
                                             || "getActiveNetworkInfoForUid".equals(m)
                                             || "getNetworkInfoForUid".equals(m)
@@ -1194,13 +1621,23 @@ public final class Aosp7HostContext extends Context {
             if (mNotificationManager == null) {
                 try {
                     Class<?> inmCls = Class.forName("android.app.INotificationManager");
+                    final HubNotifications hub = new HubNotifications(this, mMainLooper);
                     Object inmProxy = Proxy.newProxyInstance(
                             inmCls.getClassLoader(),
                             new Class<?>[]{ inmCls },
                             new InvocationHandler() {
                                 @Override
                                 public Object invoke(Object proxy, Method method, Object[] args) {
-                                    if ("areNotificationsEnabled".equals(method.getName())) return Boolean.TRUE;
+                                    String op = method.getName();
+                                    if ("areNotificationsEnabled".equals(op)
+                                            || "areNotificationsEnabledForPackage".equals(op)) return Boolean.TRUE;
+                                    if ("getPackageImportance".equals(op)) return 3;
+                                    if ("enqueueNotificationWithTag".equals(op)
+                                            || "cancelNotificationWithTag".equals(op)
+                                            || "cancelAllNotifications".equals(op)) {
+                                        hub.onCall(op, args);
+                                        return null;
+                                    }
                                     if (android.content.pm.ParceledListSlice.class.equals(method.getReturnType())) {
                                         return new android.content.pm.ParceledListSlice(new ArrayList<Object>());
                                     }
@@ -1209,7 +1646,7 @@ public final class Aosp7HostContext extends Context {
                             });
                     Field f = android.app.NotificationManager.class.getDeclaredField("sService");
                     f.setAccessible(true);
-                    if (f.get(null) == null) f.set(null, inmProxy);
+                    f.set(null, inmProxy);
                     Constructor<android.app.NotificationManager> ctor =
                             android.app.NotificationManager.class.getDeclaredConstructor(Context.class, Handler.class);
                     ctor.setAccessible(true);
@@ -1224,12 +1661,60 @@ public final class Aosp7HostContext extends Context {
             if (mAlarmManager == null) {
                 try {
                     Class<?> iamCls = Class.forName("android.app.IAlarmManager");
+                    final Class<?> completeCls = Class.forName("android.app.IAlarmCompleteListener");
+                    final Object completeStub = Proxy.newProxyInstance(
+                            completeCls.getClassLoader(),
+                            new Class<?>[]{ completeCls },
+                            (p, m, a) -> defaultReturn(m.getReturnType()));
                     Object iamProxy = Proxy.newProxyInstance(
                             iamCls.getClassLoader(),
                             new Class<?>[]{ iamCls },
                             new InvocationHandler() {
                                 @Override
                                 public Object invoke(Object proxy, Method method, Object[] args) {
+                                    String opName = method.getName();
+                                    if ("set".equals(opName) && args != null && args.length >= 8) {
+                                        int type = ((Number) args[1]).intValue();
+                                        long triggerAt = ((Number) args[2]).longValue();
+                                        long interval = ((Number) args[4]).longValue();
+                                        final android.app.PendingIntent pi = (args[6] instanceof android.app.PendingIntent)
+                                                ? (android.app.PendingIntent) args[6] : null;
+                                        final Object listener = args[7];
+                                        final Object key = pi != null ? (Object) pi : listener;
+                                        if (key == null) return null;
+                                        long now = (type == 2 || type == 3)
+                                                ? android.os.SystemClock.elapsedRealtime()
+                                                : System.currentTimeMillis();
+                                        long delayMs = Math.max(0L, triggerAt - now);
+                                        ScheduledFuture<?> prev = mScheduledAlarms.remove(key);
+                                        if (prev != null) prev.cancel(false);
+                                        Runnable fire = () -> {
+                                            try {
+                                                if (pi != null) {
+                                                    pi.send();
+                                                } else if (listener != null) {
+                                                    Method doAlarm = listener.getClass().getMethod("doAlarm", completeCls);
+                                                    doAlarm.invoke(listener, completeStub);
+                                                }
+                                            } catch (Throwable t) {
+                                                System.out.println("ALARM_WARN " + t);
+                                            }
+                                        };
+                                        ScheduledExecutorService exec = alarmExecutor();
+                                        ScheduledFuture<?> fut = (interval > 0)
+                                                ? exec.scheduleWithFixedDelay(fire, delayMs, Math.max(15000L, interval), TimeUnit.MILLISECONDS)
+                                                : exec.schedule(fire, delayMs, TimeUnit.MILLISECONDS);
+                                        mScheduledAlarms.put(key, fut);
+                                        return null;
+                                    }
+                                    if ("remove".equals(opName) && args != null && args.length >= 2) {
+                                        Object key = args[0] != null ? args[0] : args[1];
+                                        if (key != null) {
+                                            ScheduledFuture<?> prev = mScheduledAlarms.remove(key);
+                                            if (prev != null) prev.cancel(false);
+                                        }
+                                        return null;
+                                    }
                                     return defaultReturn(method.getReturnType());
                                 }
                             });
@@ -1462,6 +1947,13 @@ public final class Aosp7HostContext extends Context {
     }
 
     @Override public String getSystemServiceName(Class<?> serviceClass) {
+        if (android.hardware.input.InputManager.class.equals(serviceClass)) return INPUT_SERVICE;
+        if (android.bluetooth.BluetoothManager.class.equals(serviceClass)) return BLUETOOTH_SERVICE;
+        if (android.view.accessibility.CaptioningManager.class.equals(serviceClass)) return CAPTIONING_SERVICE;
+        if (android.content.ClipboardManager.class.equals(serviceClass)) return CLIPBOARD_SERVICE;
+        if (android.os.BatteryManager.class.equals(serviceClass)) return BATTERY_SERVICE;
+        if (android.os.Vibrator.class.equals(serviceClass)) return VIBRATOR_SERVICE;
+        if (android.net.wifi.WifiManager.class.equals(serviceClass)) return WIFI_SERVICE;
         if (WindowManager.class.equals(serviceClass)) return WINDOW_SERVICE;
         if (LayoutInflater.class.equals(serviceClass)) return LAYOUT_INFLATER_SERVICE;
         if (android.hardware.display.DisplayManager.class.equals(serviceClass)) return DISPLAY_SERVICE;
@@ -1483,11 +1975,11 @@ public final class Aosp7HostContext extends Context {
         return null;
     }
 
-    @Override public int checkPermission(String permission, int pid, int uid) { return PackageManager.PERMISSION_GRANTED; }
-    @Override public int checkPermission(String permission, int pid, int uid, IBinder callerToken) { return PackageManager.PERMISSION_GRANTED; }
-    @Override public int checkCallingPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
-    @Override public int checkCallingOrSelfPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
-    @Override public int checkSelfPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
+    @Override public int checkPermission(String permission, int pid, int uid) { return HostPermissionPanel.check(this, permission); }
+    @Override public int checkPermission(String permission, int pid, int uid, IBinder callerToken) { return HostPermissionPanel.check(this, permission); }
+    @Override public int checkCallingPermission(String permission) { return HostPermissionPanel.check(this, permission); }
+    @Override public int checkCallingOrSelfPermission(String permission) { return HostPermissionPanel.check(this, permission); }
+    @Override public int checkSelfPermission(String permission) { return HostPermissionPanel.check(this, permission); }
     @Override public void enforcePermission(String permission, int pid, int uid, String message) {}
     @Override public void enforceCallingPermission(String permission, String message) {}
     @Override public void enforceCallingOrSelfPermission(String permission, String message) {}
@@ -1505,7 +1997,9 @@ public final class Aosp7HostContext extends Context {
 
     @Override public Context createPackageContext(String packageName, int flags) { return this; }
     @Override public Context createPackageContextAsUser(String packageName, int flags, UserHandle user) { return this; }
-    @Override public Context createApplicationContext(ApplicationInfo application, int flags) { return this; }
+    @Override public Context createApplicationContext(ApplicationInfo application, int flags) {
+        return webView == null ? this : webView.forApplication(application, this);
+    }
     public Context createUserContext(UserHandle user) { return this; }
     @Override public int getUserId() { return 0; }
     @Override public Context createConfigurationContext(Configuration overrideConfiguration) { return this; }
@@ -1521,8 +2015,11 @@ public final class Aosp7HostContext extends Context {
 
     private static final class HostContentResolver extends ContentResolver {
         private final IContentProvider mProviderProxy;
-        HostContentResolver(Context context) {
+        private final Aosp7HostContext host;
+        private final Map<String, IContentProvider> providers = new HashMap<>();
+        HostContentResolver(Aosp7HostContext context) {
             super(context);
+            host = context;
             mProviderProxy = (IContentProvider) Proxy.newProxyInstance(
                     IContentProvider.class.getClassLoader(),
                     new Class<?>[]{ IContentProvider.class },
@@ -1532,13 +2029,45 @@ public final class Aosp7HostContext extends Context {
                             if ("call".equals(method.getName())) {
                                 return new Bundle();
                             }
+                            if ("query".equals(method.getName()) && args != null && args.length > 3
+                                    && args[3] instanceof String[]) {
+                                // Aurora on API 25 gates session installs on
+                                // Settings.Secure["install_non_market_apps"] == 1.
+                                android.database.MatrixCursor cur =
+                                        new android.database.MatrixCursor(new String[]{"name", "value"});
+                                String[] sel = (String[]) args[3];
+                                if (sel.length > 0 && "install_non_market_apps".equals(sel[0])) {
+                                    cur.addRow(new Object[]{sel[0], "1"});
+                                }
+                                return cur;
+                            }
                             return defaultReturn(method.getReturnType());
                         }
                     });
         }
-        @Override protected IContentProvider acquireProvider(Context c, String name) { return mProviderProxy; }
+        @Override protected synchronized IContentProvider acquireProvider(Context c, String name) {
+            IContentProvider ready = providers.get(name);
+            if (ready != null) return ready;
+            if (host.mParsedPkg != null) for (PackageParser.Provider entry : host.mParsedPkg.providers) {
+                if (entry.info.authority == null) continue;
+                for (String authority : entry.info.authority.split(";")) {
+                    if (!name.equals(authority)) continue;
+                    try {
+                        ContentProvider provider = (ContentProvider) host.mClassLoader.loadClass(entry.className).newInstance();
+                        android.content.pm.ProviderInfo info = PackageParser.generateProviderInfo(
+                                entry, PackageManager.GET_META_DATA, new android.content.pm.PackageUserState(), 0);
+                        provider.attachInfo(host, info);
+                        IContentProvider transport = provider.getIContentProvider();
+                        for (String alias : entry.info.authority.split(";")) providers.put(alias, transport);
+                        System.out.println("PROVIDER_READY " + name);
+                        return transport;
+                    } catch (Throwable error) { System.err.println("PROVIDER_WARN " + name + " " + error); }
+                }
+            }
+            return mProviderProxy;
+        }
         @Override public boolean releaseProvider(IContentProvider icp) { return true; }
-        @Override protected IContentProvider acquireUnstableProvider(Context c, String name) { return mProviderProxy; }
+        @Override protected IContentProvider acquireUnstableProvider(Context c, String name) { return acquireProvider(c, name); }
         @Override public boolean releaseUnstableProvider(IContentProvider icp) { return true; }
         @Override public void unstableProviderDied(IContentProvider icp) {}
     }
@@ -1575,6 +2104,12 @@ public final class Aosp7HostContext extends Context {
                     char t = raw.charAt(0);
                     String v = raw.substring(2);
                     if (t == 'S') mMap.put(k, v);
+                    else if (t == 'T') {
+                        java.util.Set<String> set = new java.util.HashSet<>();
+                        org.json.JSONArray arr = new org.json.JSONArray(v);
+                        for (int i = 0; i < arr.length(); i++) set.add(arr.optString(i));
+                        mMap.put(k, set);
+                    }
                     else if (t == 'I') mMap.put(k, Integer.parseInt(v));
                     else if (t == 'L') mMap.put(k, Long.parseLong(v));
                     else if (t == 'F') mMap.put(k, Float.parseFloat(v));
@@ -1590,6 +2125,11 @@ public final class Aosp7HostContext extends Context {
                 for (Map.Entry<String, Object> e : mMap.entrySet()) {
                     Object val = e.getValue();
                     if (val instanceof String) p.setProperty(e.getKey(), "S:" + val);
+                    else if (val instanceof java.util.Set) {
+                        org.json.JSONArray arr = new org.json.JSONArray();
+                        for (Object o : (java.util.Set<?>) val) arr.put(String.valueOf(o));
+                        p.setProperty(e.getKey(), "T:" + arr.toString());
+                    }
                     else if (val instanceof Integer) p.setProperty(e.getKey(), "I:" + val);
                     else if (val instanceof Long) p.setProperty(e.getKey(), "L:" + val);
                     else if (val instanceof Float) p.setProperty(e.getKey(), "F:" + val);

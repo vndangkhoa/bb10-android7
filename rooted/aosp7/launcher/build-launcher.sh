@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# build-launcher.sh - Compile QnxScreenBridge + Aosp7HostContext + Aosp7ApkLauncher into aosp7-launcher.jar
+# Build the Android 7 launcher used by the BB10 host.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 OUT="$REPO_ROOT/build/aosp7-out"
@@ -24,10 +24,12 @@ CP="$OUT/classes/core-all:$OUT/classes/core-oj:$OUT/classes/core-libart:$OUT/cla
 
 echo "=== Compiling AOSP 7.1.2 APK Launcher Java sources ==="
 javac --release 8 -cp "$CP" -d "$CLS" \
-    "$REPO_ROOT/rooted/aosp7/launcher/QnxScreenBridge.java" \
-    "$REPO_ROOT/rooted/aosp7/launcher/Aosp7HostContext.java" \
-    "$REPO_ROOT/rooted/aosp7/launcher/Aosp7ApkLauncher.java"
+    "$REPO_ROOT/rooted/aosp7/launcher/"*.java
 
 echo "=== Packaging $JAR via d8 --min-api 25 ==="
-"$D8" --min-api 25 --output "$JAR" $(find "$CLS" -name '*.class')
+# Keep the dex uncompressed as on the Passport, so ART can map it directly.
+mkdir -p "$CLS/dex"
+"$D8" --min-api 25 --output "$CLS/dex" $(find "$CLS" -name '*.class')
+jar c0Mf "$CLS/launcher.jar" -C "$CLS/dex" .
+"$(dirname "$D8")/zipalign" -f 4 "$CLS/launcher.jar" "$JAR"
 ls -lh "$JAR"

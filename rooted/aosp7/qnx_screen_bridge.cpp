@@ -1,5 +1,7 @@
 // qnx_screen_bridge.cpp - Live QNX Screen window, EGL/Skia GPU & framebuffer, and input bridge for AOSP 7.1.2 on BB10
 #include <screen/screen.h>
+#include <bps/notification.h>
+#include <bps/navigator_invoke.h>
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <jni.h>
@@ -18,6 +20,10 @@
 #include <SkCanvas.h>
 #include "hwui/Canvas.h"
 
+void bb10_video_start();
+void bb10_video_stop(JNIEnv*);
+bool bb10_video_draw(JNIEnv*, GrContext*, SkCanvas*, jobject, const SkRect&, const SkPaint*);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -27,6 +33,8 @@ struct QnxScreenWindowHandle {
     screen_context_t ctx;
     screen_window_t win;
     screen_event_t ev;
+    int keypad_id;
+    screen_device_t keypad_device;
     int width;
     int height;
     int buf_count;
@@ -298,6 +306,36 @@ static int set_win_title(screen_window_t win, const char* title) {
 #endif
 }
 
+JNIEXPORT jboolean JNICALL
+Java_org_bb10_aosp7_QnxScreenBridge_nativeGetDisplaySize(JNIEnv* env, jclass, jintArray jout2) {
+    if (!jout2 || env->GetArrayLength(jout2) < 2) return JNI_FALSE;
+    screen_context_t ctx = nullptr;
+    if (screen_create_context(&ctx, SCREEN_APPLICATION_CONTEXT) != 0 || !ctx) {
+        return JNI_FALSE;
+    }
+    int dpy_w = 0, dpy_h = 0;
+    int dpy_count = 0;
+    if (screen_get_context_property_iv(ctx, SCREEN_PROPERTY_DISPLAY_COUNT, &dpy_count) == 0 && dpy_count > 0) {
+        screen_display_t* dpys = (screen_display_t*)calloc((size_t)dpy_count, sizeof(screen_display_t));
+        if (dpys) {
+            if (screen_get_context_property_pv(ctx, SCREEN_PROPERTY_DISPLAYS, (void**)dpys) == 0 && dpys[0]) {
+                int dsize[2] = {0, 0};
+                if (screen_get_display_property_iv(dpys[0], SCREEN_PROPERTY_SIZE, dsize) == 0 &&
+                    dsize[0] > 0 && dsize[1] > 0) {
+                    dpy_w = dsize[0];
+                    dpy_h = dsize[1];
+                }
+            }
+            free(dpys);
+        }
+    }
+    screen_destroy_context(ctx);
+    if (dpy_w <= 0 || dpy_h <= 0) return JNI_FALSE;
+    jint out[2] = { dpy_w, dpy_h };
+    env->SetIntArrayRegion(jout2, 0, 2, out);
+    return JNI_TRUE;
+}
+
 JNIEXPORT jlong JNICALL
 Java_org_bb10_aosp7_QnxScreenBridge_nativeCreateWindow(
         JNIEnv* env, jclass /*clazz*/, jint reqWidth, jint reqHeight, jstring jtitle) {
@@ -416,6 +454,7 @@ Java_org_bb10_aosp7_QnxScreenBridge_nativeCreateWindow(
         h->height = actual_size[1];
     }
 
+    h->keypad_id = -1;
     screen_create_event(&h->ev);
     return (jlong)(uintptr_t)h;
 }
@@ -618,24 +657,66 @@ static jint screen_get_event_decoded(
         int touch_id = 0;
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_SOURCE_POSITION, pos);
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_TOUCH_ID, &touch_id);
+        int physical[2] = {pos[0], pos[1]};
+        screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_POSITION, physical);
+        screen_device_t device = nullptr;
+        screen_get_event_property_pv(h->ev, SCREEN_PROPERTY_DEVICE, (void**)&device);
+        if (type == SCREEN_EVENT_MTOUCH_TOUCH && h->width == 1440 && h->height == 1440) {
+            char name[128] = {};
+            if (device) screen_get_device_property_cv(device, SCREEN_PROPERTY_ID_STRING,
+                                                      sizeof(name) - 1, name);
+            // Windermere's second sensor is named touch_keypad. Its screen
+            // coordinates are below the LCD on the stock Passport mapping.
+            if (strstr(name, "keypad") || strstr(name, "touch_keyboard") ||
+                    physical[1] >= h->height || pos[1] >= h->height) {
+                h->keypad_id = touch_id;
+                h->keypad_device = device;
+            }
+        }
+        if (h->keypad_id >= 0 && h->keypad_id == touch_id && device == h->keypad_device) {
+            out[4] = 1;
+            pos[0] = physical[0];
+            pos[1] = physical[1];
+            if (type == SCREEN_EVENT_MTOUCH_RELEASE) h->keypad_id = -1;
+        }
         out[1] = touch_id;
         out[2] = pos[0];
         out[3] = pos[1];
+    } else if (type == SCREEN_EVENT_GESTURE || type == SCREEN_EVENT_JOG) {
+        int delta[2] = {};
+        screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_DISPLACEMENT, delta);
+        out[2] = delta[0];
+        out[3] = delta[1];
+        if (type == SCREEN_EVENT_GESTURE)
+            screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_SYM, &out[4]);
+        else if (!out[3])
+            screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_JOG_COUNT, &out[3]);
     } else if (type == SCREEN_EVENT_POINTER) {
         int pos[2] = {0, 0};
         int buttons = 0;
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_SOURCE_POSITION, pos);
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_BUTTONS, &buttons);
+        screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_MOUSE_WHEEL, &out[4]);
         out[1] = buttons;
         out[2] = pos[0];
         out[3] = pos[1];
     } else if (type == SCREEN_EVENT_KEYBOARD) {
-        int flags = 0, sym = 0, scan = 0, cap = 0;
+        int flags = 0, sym = 0, scan = 0, cap = 0, mods = 0, alt_sym = 0;
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_KEY_FLAGS, &flags);
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_KEY_SYM, &sym);
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_KEY_SCAN, &scan);
         screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_KEY_CAP, &cap);
-        out[1] = flags;
+        screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_KEY_MODIFIERS, &mods);
+#ifdef SCREEN_PROPERTY_KEY_ALTERNATE_SYM
+        screen_get_event_property_iv(h->ev, SCREEN_PROPERTY_KEY_ALTERNATE_SYM, &alt_sym);
+#endif
+        if ((mods & 0x0C0C) != 0 && alt_sym >= 0x20 && alt_sym <= 0x7E &&
+            (sym == 0 || (sym >= 'a' && sym <= 'z') || (sym >= 'A' && sym <= 'Z'))) {
+            sym = alt_sym;
+        } else if (sym == 0 && cap >= 0x20 && cap <= 0x7E) {
+            sym = cap;
+        }
+        out[1] = (flags & 0xFFFF) | ((mods & 0xFFFF) << 16);
         out[2] = scan;
         out[3] = cap;
         out[4] = sym;
@@ -662,6 +743,138 @@ JNIEXPORT jlong JNICALL
 Java_org_bb10_aosp7_QnxScreenBridge_nativeGetGpuCanvasWrapper(JNIEnv*, jclass, jlong handle) {
     QnxScreenWindowHandle* h = (QnxScreenWindowHandle*)(uintptr_t)handle;
     return (h && h->gpu_enabled && h->hwui_canvas) ? (jlong)(uintptr_t)h->hwui_canvas : 0;
+}
+
+static int ensure_bps_thread_init() {
+    static pthread_once_t s_bps_key_once = PTHREAD_ONCE_INIT;
+    static pthread_key_t s_bps_key;
+    pthread_once(&s_bps_key_once, []() { pthread_key_create(&s_bps_key, nullptr); });
+    if (!pthread_getspecific(s_bps_key)) {
+        if (bps_initialize() != BPS_SUCCESS) {
+            return errno ? -errno : -EIO;
+        }
+        pthread_setspecific(s_bps_key, (void*)1);
+    }
+    return 0;
+}
+
+static int invoke_open_url(const char* url, const char* target) {
+    navigator_invoke_invocation_t* inv = nullptr;
+    if (navigator_invoke_invocation_create(&inv) != BPS_SUCCESS || !inv) {
+        return errno ? -errno : -EIO;
+    }
+    int rc = navigator_invoke_invocation_set_action(inv, "bb.action.VIEW");
+    if (rc == BPS_SUCCESS) rc = navigator_invoke_invocation_set_uri(inv, url);
+    if (rc == BPS_SUCCESS && target && target[0]) {
+        rc = navigator_invoke_invocation_set_target(inv, target);
+    }
+    if (rc == BPS_SUCCESS) rc = navigator_invoke_invocation_send(inv);
+    int saved_err = errno;
+    navigator_invoke_invocation_destroy(inv);
+    if (rc == BPS_SUCCESS) return 0;
+    return saved_err ? -saved_err : -EIO;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_bb10_aosp7_QnxScreenBridge_nativeOpenUrl(JNIEnv* env, jclass, jstring jurl) {
+    if (!jurl) return -EINVAL;
+    const char* raw = env->GetStringUTFChars(jurl, nullptr);
+    if (!raw) return -ENOMEM;
+    bool is_http = (strncasecmp(raw, "http://", 7) == 0);
+    bool is_https = (strncasecmp(raw, "https://", 8) == 0);
+    if (!is_http && !is_https) {
+        env->ReleaseStringUTFChars(jurl, raw);
+        return -EINVAL;
+    }
+    char host[128] = {};
+    const char* hp = raw + (is_https ? 8 : 7);
+    size_t hi = 0;
+    while (hp[hi] && hp[hi] != '/' && hp[hi] != '?' && hp[hi] != '#' && hi + 1 < sizeof(host)) {
+        host[hi] = hp[hi];
+        hi++;
+    }
+    int init_rc = ensure_bps_thread_init();
+    if (init_rc != 0) {
+        env->ReleaseStringUTFChars(jurl, raw);
+        fprintf(stderr, "QnxScreenBridge: openUrl bps_initialize failed rc=%d\n", init_rc);
+        fflush(stderr);
+        return init_rc;
+    }
+    const char* target = "io.github.zsavajji.chromeberry";
+    int rc = invoke_open_url(raw, target);
+    if (rc != 0) {
+        target = "default";
+        rc = invoke_open_url(raw, nullptr);
+    }
+    env->ReleaseStringUTFChars(jurl, raw);
+    fprintf(stderr, "QnxScreenBridge: openUrl target=%s scheme=%s host=%s rc=%d\n",
+            target, is_https ? "https" : "http", host, rc);
+    fflush(stderr);
+    return rc;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_bb10_aosp7_QnxScreenBridge_nativeHub(JNIEnv* env, jclass, jstring id,
+        jstring label, jbyteArray body, jstring uri) {
+    if (!id || !label || !uri) return -EINVAL;
+    char text[1536] = {};
+    if (body) {
+        int n = env->GetArrayLength(body);
+        if (n < 1 || n > (int)sizeof(text)) return -EINVAL;
+        env->GetByteArrayRegion(body, 0, n, reinterpret_cast<jbyte*>(text));
+        text[n - 1] = 0;
+    }
+    int init_rc = ensure_bps_thread_init();
+    if (init_rc != 0) {
+        fprintf(stderr, "QnxScreenBridge: nativeHub bps_initialize failed rc=%d\n", init_rc);
+        fflush(stderr);
+        return init_rc;
+    }
+    notification_message_t* msg = nullptr;
+    int rc = notification_message_create(&msg);
+    if (rc == BPS_SUCCESS) {
+        const char* key = env->GetStringUTFChars(id, nullptr);
+        rc = key ? notification_message_set_item_id(msg, key) : -1;
+        if (key) env->ReleaseStringUTFChars(id, key);
+        if (rc == BPS_SUCCESS && !body) {
+            rc = notification_delete(msg);
+        } else if (rc == BPS_SUCCESS) {
+            const char* title = env->GetStringUTFChars(label, nullptr);
+            rc = title ? notification_message_set_title(msg, title) : -1;
+            if (title) env->ReleaseStringUTFChars(label, title);
+            if (!rc) rc = notification_message_set_subtitle(msg, text);
+            if (!rc) rc = notification_message_set_invocation_target(msg, "net.vndns.bb10android7.launch");
+            if (!rc) rc = notification_message_set_invocation_action(msg, "bb.action.OPEN");
+            if (!rc) {
+                const char* dest = env->GetStringUTFChars(uri, nullptr);
+                rc = dest ? notification_message_set_invocation_payload_uri(msg, dest) : -1;
+                if (dest) env->ReleaseStringUTFChars(uri, dest);
+            }
+            if (!rc) rc = notification_notify(msg);
+        }
+        notification_message_destroy(&msg);
+    }
+    if (rc != BPS_SUCCESS) {
+        fprintf(stderr, "QnxScreenBridge: nativeHub failed rc=%d errno=%d (%s)\n",
+                rc, errno, strerror(errno));
+        fflush(stderr);
+        return errno ? -errno : -EIO;
+    }
+    return 0;
+}
+
+JNIEXPORT void JNICALL
+Java_org_bb10_aosp7_QnxScreenBridge_nativeEnableVideo(JNIEnv*, jclass) {
+    bb10_video_start();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_bb10_aosp7_QnxScreenBridge_nativeDrawVideo(JNIEnv* env, jclass, jlong handle,
+        jobject bitmap, jint left, jint top, jint right, jint bottom, jlong paint) {
+    auto* h = reinterpret_cast<QnxScreenWindowHandle*>(handle);
+    if (!h || !h->gpu_enabled || eglGetCurrentContext() != h->egl_ctx) return JNI_FALSE;
+    return bb10_video_draw(env, h->gr_ctx, h->sk_surface->getCanvas(), bitmap,
+            SkRect::MakeLTRB(left, top, right, bottom), reinterpret_cast<const SkPaint*>(paint));
 }
 
 JNIEXPORT jint JNICALL
@@ -697,9 +910,10 @@ Java_org_bb10_aosp7_QnxScreenBridge_nativeGpuSwap(JNIEnv*, jclass, jlong handle)
 }
 
 JNIEXPORT void JNICALL
-Java_org_bb10_aosp7_QnxScreenBridge_nativeDestroyWindow(JNIEnv*, jclass, jlong handle) {
+Java_org_bb10_aosp7_QnxScreenBridge_nativeDestroyWindow(JNIEnv* env, jclass, jlong handle) {
     QnxScreenWindowHandle* h = (QnxScreenWindowHandle*)(uintptr_t)handle;
     if (!h) return;
+    bb10_video_stop(env);
     destroy_egl_skia_gpu(h);
     if (h->ev) screen_destroy_event(h->ev);
     if (!h->adopted) {
